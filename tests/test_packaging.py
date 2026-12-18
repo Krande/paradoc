@@ -3,10 +3,14 @@
 import fnmatch
 import pathlib
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _manifest_includes():
+    if not (ROOT / "MANIFEST.in").is_file() or not (ROOT / "src" / "paradoc").is_dir():
+        pytest.skip("needs the source checkout: MANIFEST.in and src/paradoc")
     for line in (ROOT / "MANIFEST.in").read_text().splitlines():
         line = line.strip()
         if line.startswith("include "):
