@@ -1,15 +1,9 @@
 """Test that source file tracking enables proper image resolution from nested directories."""
 
-from paradoc import OneDoc
 
-
-def test_source_tracking_in_ast(files_dir, tmp_path):
+def test_source_tracking_in_ast(doc_lorum_ast):
     """Test that AST blocks are annotated with source file information."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_source_tracking")
-
-    exporter = one.get_ast()
-    ast = exporter.build_ast()
+    ast = doc_lorum_ast
 
     blocks = ast.get("blocks", [])
 
@@ -28,13 +22,10 @@ def test_source_tracking_in_ast(files_dir, tmp_path):
         ), f"Source file should be a markdown file: {source_info['source_file']}"
 
 
-def test_image_extraction_with_source_context(files_dir, tmp_path):
+def test_image_extraction_with_source_context(doc_lorum_exporter, doc_lorum_ast):
     """Test that images are extracted with their source directory context."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_image_context")
-
-    exporter = one.get_ast()
-    ast = exporter.build_ast()
+    exporter = doc_lorum_exporter
+    ast = doc_lorum_ast
     manifest, sections = exporter.slice_sections(ast)
 
     # Check that we can extract images with source context
@@ -57,12 +48,9 @@ def test_image_extraction_with_source_context(files_dir, tmp_path):
                     assert len(source_dir) > 0, "Source directory should not be empty for relative images"
 
 
-def test_no_source_markers_in_final_ast(files_dir, tmp_path):
+def test_no_source_markers_in_final_ast(doc_lorum_ast):
     """Test that HTML comment markers are removed from the final AST."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_no_markers")
-    exporter = one.get_ast()
-    ast = exporter.build_ast()
+    ast = doc_lorum_ast
 
     blocks = ast.get("blocks", [])
 

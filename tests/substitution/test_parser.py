@@ -64,49 +64,25 @@ class TestParseBody:
 
 
 class TestParseRejects:
-    def test_positional_args(self):
-        with pytest.raises(SubstitutionError, match="positional"):
-            parse_substitution_body("x(1, 2)")
-
-    def test_expression_value(self):
-        with pytest.raises(SubstitutionError, match="literal"):
-            parse_substitution_body("x(k=1+2)")
-
-    def test_name_lookup_value(self):
-        with pytest.raises(SubstitutionError, match="literal"):
-            parse_substitution_body("x(k=other_var)")
-
-    def test_call_value(self):
-        with pytest.raises(SubstitutionError, match="literal"):
-            parse_substitution_body("x(k=foo())")
-
-    def test_starargs(self):
-        with pytest.raises(SubstitutionError):
-            parse_substitution_body("x(*[1])")
-
-    def test_kwargs_double_splat(self):
-        with pytest.raises(SubstitutionError, match=r"\*\*kwargs"):
-            parse_substitution_body("x(**d)")
-
-    def test_unclosed_args(self):
-        with pytest.raises(SubstitutionError, match="unclosed"):
-            parse_substitution_body("x(k=1")
-
-    def test_duplicate_kwarg(self):
-        with pytest.raises(SubstitutionError, match="duplicate"):
-            parse_substitution_body("x(k=1, k=2)")
-
-    def test_empty_fmtspec(self):
-        with pytest.raises(SubstitutionError, match="empty format"):
-            parse_substitution_body("x:")
-
-    def test_garbage_trailing(self):
-        with pytest.raises(SubstitutionError, match="trailing"):
-            parse_substitution_body("x.y(k=1) garbage")
-
-    def test_unparseable(self):
-        with pytest.raises(SubstitutionError):
-            parse_substitution_body("123_starts_with_digit")
+    @pytest.mark.parametrize(
+        "body, match",
+        [
+            pytest.param("x(1, 2)", "positional", id="positional_args"),
+            pytest.param("x(k=1+2)", "literal", id="expression_value"),
+            pytest.param("x(k=other_var)", "literal", id="name_lookup_value"),
+            pytest.param("x(k=foo())", "literal", id="call_value"),
+            pytest.param("x(*[1])", None, id="starargs"),
+            pytest.param("x(**d)", r"\*\*kwargs", id="kwargs_double_splat"),
+            pytest.param("x(k=1", "unclosed", id="unclosed_args"),
+            pytest.param("x(k=1, k=2)", "duplicate", id="duplicate_kwarg"),
+            pytest.param("x:", "empty format", id="empty_fmtspec"),
+            pytest.param("x.y(k=1) garbage", "trailing", id="garbage_trailing"),
+            pytest.param("123_starts_with_digit", None, id="unparseable"),
+        ],
+    )
+    def test_rejected(self, body, match):
+        with pytest.raises(SubstitutionError, match=match):
+            parse_substitution_body(body)
 
 
 class TestFindSubstitutions:
