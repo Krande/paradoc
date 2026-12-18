@@ -17,19 +17,30 @@ def _find_vendored_embed() -> Path | None:
 
     Walks upward from this file looking for
     ``src/frontend/vendor/ada-viewer/index.js`` — the same artifact the
-    SPA inlines at build time. Found when the figure-source filter
-    runs from a paradoc workspace clone (the only context that compiles
-    figures today). Returns ``None`` when paradoc is installed without
-    the source tree, letting the chromium helper fall back to its own
-    adapy default path so the error message remains the actionable one
-    (run ``npm run build:embed`` in src/frontend/).
+    SPA inlines at build time. That file is part of the source tree only
+    (it is not shipped in the installed package), so it is found when the
+    figure-source filter runs from a paradoc workspace clone.
+
+    From an installed package this returns ``None``, with a warning that says so: the chromium helper
+    then uses adapy's own embed bundle, and if adapy has none the render fails with adapy's error
+    (build it with ``npm run build:embed`` in adapy's ``src/frontend/``) and the poster falls back to
+    the trimesh render.
     """
     here = Path(__file__).resolve()
     for parent in here.parents:
         candidate = parent / "src" / "frontend" / "vendor" / "ada-viewer" / "index.js"
         if candidate.is_file():
             return candidate
+    logger.warning(
+        "paradoc's vendored ada-viewer embed (src/frontend/vendor/ada-viewer/index.js) is only in a source "
+        "checkout, not in an installed package; the chromium poster uses adapy's own embed bundle instead."
+    )
     return None
+
+
+def _preset_dict(preset) -> dict | None:
+    """The preset as the plain dict adapy's offscreen renderers take (same field names as the model)."""
+    return None if preset is None else preset.model_dump(exclude={"name"})
 
 
 @register_filter
@@ -39,6 +50,9 @@ class CADModelFileFilter(FigureSourceFilter):
     def render(self, spec, *, key):
         if not isinstance(spec, CADModelFile):
             raise TypeError(f"CADModelFileFilter received non-CAD spec: {type(spec).__name__}")
+
+        # Fail on an unknown camera preset before any (slow) rendering.
+        preset = self._resolve_camera_preset(spec.camera_pos, self.doc_root)
 
         source_path = Path(spec.source_inp)
         if not source_path.is_absolute():
@@ -76,13 +90,13 @@ class CADModelFileFilter(FigureSourceFilter):
             else:
                 # Render from the glb directly using the chosen backend.
                 # Falls back silently to a missing PNG if rendering fails.
-                self._render_png_from_glb(glb_path, png_path, renderer=spec.renderer)
+                self._render_png_from_glb(glb_path, png_path, renderer=spec.renderer, preset=preset)
         else:
             self._render_with_adapy(
                 source_path,
                 glb_path,
                 png_path,
-                spec.camera_pos,
+                preset,
                 renderer=spec.renderer,
             )
 
@@ -112,6 +126,7 @@ class CADModelFileFilter(FigureSourceFilter):
         png_out: Path,
         *,
         renderer: str = "pygfx",
+        preset=None,
     ) -> None:
         """Render a PNG straight from an existing GLB.
 
@@ -140,6 +155,7 @@ class CADModelFileFilter(FigureSourceFilter):
                 glb_to_image_via_browser(
                     glb_in,
                     embed_bundle=embed_bundle,
+                    preset=_preset_dict(preset),
                 ).save(png_out)
                 return
             except Exception as exc:  # pragma: no cover - exercised manually
@@ -174,7 +190,7 @@ class CADModelFileFilter(FigureSourceFilter):
         source: Path,
         glb_out: Path,
         png_out: Path,
-        camera_pos: str,
+        preset,
         *,
         renderer: str = "pygfx",
     ) -> None:
@@ -184,13 +200,9 @@ class CADModelFileFilter(FigureSourceFilter):
         import lazily so test environments without adapy can still parse
         markdown and run unrelated tests.
 
-        ``renderer`` picks the offscreen backend for the static PNG:
-
-        * ``"pygfx"`` (default) — fast wgpu render, `camera` argument
-          honored.
-        * ``"chromium"`` — drives the production embed in headless
-          Chromium and screenshots the canvas. `camera` is ignored;
-          the embed applies the bundle's ``camera_pos`` preset itself.
+        The poster is framed by ``preset`` (a :class:`paradoc.camera.CameraPreset`) with either
+        backend: ``renderer="chromium"`` drives the production embed in headless Chromium, any
+        other value uses adapy's default offscreen renderer.
         """
         try:
             import ada
@@ -211,37 +223,40 @@ class CADModelFileFilter(FigureSourceFilter):
         assembly.to_gltf(glb_out)
 
         # Static PNG for Word/PDF/HTML — adapy returns a PIL Image.
-        if renderer == "chromium":
-            image = assembly.render_offscreen(backend="chromium")
-        else:
-            camera = self._build_camera_for_assembly(assembly, camera_pos)
-            image = assembly.render_offscreen(camera=camera)
-        image.save(png_out)
+        self._render_png_with_preset(glb_out, png_out, preset, renderer=renderer)
 
-    def _build_camera_for_assembly(self, assembly, camera_pos: str):
-        """Translate a paradoc preset name into an adapy Camera object.
+    @staticmethod
+    def _resolve_camera_preset(camera_pos: str, doc_root: Path | None = None):
+        """The :class:`CameraPreset` named ``camera_pos`` (built-in, or custom in ``paradoc.toml``).
 
-        We import adapy + paradoc presets lazily here so the figure_sources
-        package stays importable without adapy installed.
+        An unknown name is an error naming the valid ones: silently drawing a different view than the
+        one asked for would put a wrong picture in the document.
         """
-        from paradoc.camera.presets import BUILTIN_PRESETS
+        from paradoc.camera.presets import load_camera_presets
 
-        preset = BUILTIN_PRESETS.get(camera_pos)
+        toml = doc_root / "paradoc.toml" if doc_root is not None else None
+        presets = load_camera_presets(toml)
+        preset = presets.get(camera_pos)
         if preset is None:
-            # Unknown name — fall back to a sensible default to avoid hard
-            # failure at build time. The frontend viewer will still respect
-            # the literal string.
-            preset = BUILTIN_PRESETS["iso_3"]
+            raise ValueError(f"unknown camera_pos {camera_pos!r}; valid presets: {', '.join(sorted(presets))}")
+        return preset
 
-        try:
-            from ada.visit.colors import Camera  # type: ignore  # noqa: F401
-        except ImportError:
+    def _render_png_with_preset(self, glb: Path, png_out: Path, preset, *, renderer: str) -> None:
+        """Render ``glb`` framed by ``preset`` with adapy's offscreen renderer and save it as a PNG."""
+        preset_dict = _preset_dict(preset)
+        if renderer == "chromium":
+            from ada.visit.rendering.chromium_offscreen_utils import (
+                glb_to_image_via_browser,
+            )
+
+            image = glb_to_image_via_browser(glb, embed_bundle=_find_vendored_embed(), preset=preset_dict)
+        else:
             try:
-                from ada.geom import Camera  # type: ignore  # noqa: F401
-            except ImportError:
-                return None  # adapy will pick a default
-
-        # The paradoc preset is bbox-relative; adapy's Camera typically takes
-        # explicit positions. We pass camera as None and let adapy autoframe;
-        # the paradoc preset is applied client-side on the glb.
-        return None
+                from ada.visit.rendering.offscreen import glb_to_image
+            except ImportError as exc:
+                raise RuntimeError(
+                    "the installed ada-py cannot frame a poster with a camera preset; "
+                    "install a newer ada-py (it needs ada.visit.rendering.offscreen.glb_to_image)."
+                ) from exc
+            image = glb_to_image(glb, backend="auto", preset=preset_dict)
+        image.save(png_out)

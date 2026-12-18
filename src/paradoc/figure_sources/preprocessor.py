@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
+from ..exceptions import error_placeholder
 from .models import FigureSourceSpec, create_figure_source
 
 FIGURE_SOURCE_RE = re.compile(
@@ -115,12 +116,17 @@ def preprocess_markdown(
     text: str,
     *,
     render_block: Callable[[FigureSourceSpec], str],
+    on_error: Callable[[Exception, str], str] | None = None,
 ) -> str:
     """Rewrite each figure-source block by calling `render_block(spec)`.
 
     `render_block` is what wires the preprocessor into the rest of the
     pipeline: paradoc passes a callable that runs the appropriate filter
     and returns the markdown to splice in.
+
+    A block whose body does not parse (or whose ``render_block`` raises) is replaced by a visible
+    placeholder. ``on_error(exc, body)`` returns that placeholder, so the caller can also record the
+    failure; the default is the plain placeholder.
     """
     out: list[str] = []
     last = 0
@@ -131,7 +137,10 @@ def preprocess_markdown(
             spec = create_figure_source(data)
             replacement = render_block(spec)
         except Exception as exc:
-            replacement = f"<!-- paradoc:figure ERROR: {exc} -->\n" f"`figure-source error: {exc}`"
+            if on_error is not None:
+                replacement = on_error(exc, body)
+            else:
+                replacement = error_placeholder("figure-source block", body.splitlines()[0] if body else "", str(exc))
         out.append(replacement)
         last = end
     out.append(text[last:])

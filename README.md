@@ -56,12 +56,30 @@ instead, pass
 Make sure you activate the conda environment you installed `paradoc` in. Then run
 
 ```bash
-paradoc . "my-doc" --auto-open
+paradoc build . --name my-doc --auto-open
 ```
 
-_(for now the variable substitution scheme is not implemented in the cli)_
+`paradoc build <doc_dir>` runs the document's task DAG (`tasks.py`) and compiles the document to the
+outputs listed in its `paradoc.toml`. `--name` sets the output file stem (default: the directory name),
+`--work-dir` where the build is written (default: `temp/<doc>`), and `--profile` picks a
+`[build.<profile>]` table. `--auto-open` opens the result when the build is done.
+`--no-compile` runs only the task DAG, and `--bind-filters` additionally binds the filters
+(it has no effect without `--no-compile`).
 
-Use `paradoc --help` to see all available options.
+If a figure, plot or filter call fails, the build still writes every output, with a visible
+`[paradoc build error]` placeholder where the block would be, and then exits with status 1.
+
+Other commands: `paradoc dev <doc_dir>` (build, serve and live-reload), `paradoc publish <doc_dir>`
+(compile and upload to a running `paradoc-serve`).
+
+The older single-shot compile, without the task DAG, is the `paradoc` command inside the `paradoc`
+group (hence the repeated name):
+
+```bash
+paradoc paradoc paradoc . my-doc --export-format html --auto-open
+```
+
+Use `paradoc --help` and `paradoc <command> --help` to see all available options.
 
 ### Usage as a python module
 

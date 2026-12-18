@@ -31,6 +31,7 @@ from .db import (
 )
 from .db.plot_renderer import PlotRenderer
 from .equations import Equation
+from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .pandoc_helper import ensure_pandoc_path
 from .utils import get_list_of_files
@@ -227,8 +228,14 @@ class OneDoc:
         else:
             self.shelf_base_url = os.environ.get("PARADOC_SHELF_BASE_URL", "").strip()
 
-        # Initialize database manager at source_dir/data.db
-        db_path = self.source_dir / "data.db"
+        # The database lives in the work directory so compiling never modifies the source tree. A
+        # `data.db` in the source directory is an input (e.g. built by a populate script): it seeds the
+        # work copy whenever it is newer.
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        db_path = self.work_dir / "data.db"
+        source_db = self.source_dir / "data.db"
+        if source_db.is_file() and (not db_path.exists() or source_db.stat().st_mtime > db_path.stat().st_mtime):
+            shutil.copy2(source_db, db_path)
         self.db_manager = DbManager(db_path)
 
         # Initialize plot renderer with caching
@@ -244,6 +251,9 @@ class OneDoc:
         # Track table key usage to ensure unique keys when tables are reused with different filters/sorts
         self._table_key_usage_count: Dict[str, int] = {}
         self._plot_key_usage_count: Dict[str, int] = {}
+
+        # Blocks that failed in the current build; compile() raises BuildFailed at the end if any.
+        self.build_errors: list[BlockError] = []
 
         self._setup(create_dirs, clean_build_dir)
 
@@ -493,7 +503,14 @@ class OneDoc:
             os.makedirs(dist_file.parent, exist_ok=True)
             shutil.copy(fp, dist_file)
 
-        self.metadata_file = self.source_dir / "metadata.yaml" if metadata_file is None else pathlib.Path(metadata_file)
+        # A metadata file of the document's own is used as is; otherwise a default one is generated in the
+        # build directory (never in the source tree).
+        if metadata_file is not None:
+            self.metadata_file = pathlib.Path(metadata_file)
+        elif (self.source_dir / "metadata.yaml").exists():
+            self.metadata_file = self.source_dir / "metadata.yaml"
+        else:
+            self.metadata_file = self.build_dir / "metadata.yaml"
 
         if not self.metadata_file.exists():
             with open(self.metadata_file, "w") as f:
@@ -507,7 +524,8 @@ class OneDoc:
                 f.write('tblPrefix: "Table"\n')  # Keep for backwards compatibility
                 if self.use_default_html_style is True:
                     f.write("stylesheet: style.css\n")
-            css_style = self.source_dir / "style.css"
+            # A style.css of the document's own was copied into the build directory above.
+            css_style = self.build_dir / "style.css"
             if css_style.exists() is False:
                 shutil.copy(MY_DEFAULT_HTML_CSS, css_style)
 
@@ -517,7 +535,7 @@ class OneDoc:
         auto_open=False,
         metadata_file=None,
         export_format: ExportFormats | str = ExportFormats.DOCX,
-        send_to_frontend=False,
+        send_to_frontend=None,
         update_docx_with_com=True,
         **kwargs,
     ) -> WordExporter | PdfExporter | None:
@@ -536,8 +554,8 @@ class OneDoc:
         :type metadata_file: str, optional
         :param export_format: The format in which to export the report.
         :type export_format: ExportFormats | str
-        :param send_to_frontend: Whether to send the exported HTML document to a frontend service.
-            Applicable only when export_format is HTML.
+        :param send_to_frontend: Deprecated and ignored (it never had an effect). Call
+            :meth:`OneDoc.send_to_frontend` to send the document to a frontend.
         :type send_to_frontend: bool, optional
         :param update_docx_with_com: Specifies whether to perform certain DOCX updates using COM.
             Applicable only for DOCX export.
@@ -548,6 +566,16 @@ class OneDoc:
         :return: None
         :rtype: NoneType
         """
+
+        if send_to_frontend is not None:
+            import warnings
+
+            warnings.warn(
+                "OneDoc.compile(send_to_frontend=...) has no effect and will be removed; "
+                "call OneDoc.send_to_frontend() instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
         if isinstance(export_format, str):
             export_format = ExportFormats(export_format)
@@ -608,7 +636,12 @@ class OneDoc:
             shutil.copy(dest_file, self.output_dir)
 
         if auto_open is True:
-            os.startfile(dest_file)
+            from .open_file import open_file
+
+            open_file(dest_file)
+
+        if self.build_errors:
+            raise BuildFailed(self.build_errors)
 
         return converter
 
@@ -784,7 +817,7 @@ class OneDoc:
             except Exception as e:
 
                 logger.error(f'Failed to render plot "{key_clean}": {e}')
-                return f"[Error rendering plot: {key_clean}]"
+                return self._record_block_error("plot", key_clean, e)
 
         # Now copy cached PNG to output locations
         plot_filename = f"{unique_key}.png"
@@ -1020,6 +1053,7 @@ class OneDoc:
         # Reset table and plot key usage counters for each compilation
         self._table_key_usage_count.clear()
         self._plot_key_usage_count.clear()
+        self.build_errors.clear()
 
         # Discover filter instances from <source_dir>/filters.py once per build.
         self._discover_filters_once()
@@ -1263,7 +1297,7 @@ class OneDoc:
                 raw = filter_inst.render(spec, key=key)
             except Exception as exc:
                 logger.error(f"figure-source filter failed for key {key!r}: {exc}")
-                return f"<!-- paradoc:figure ERROR: {exc} -->"
+                return self._record_block_error("figure-source block", key, exc)
 
             # Filters return either a single entry, or a list of entries.
             # Entries are RenderResult (one figure) or MarkdownChunk (raw
@@ -1325,7 +1359,18 @@ class OneDoc:
 
             return "\n\n".join(markdown_parts)
 
-        return preprocess_markdown(md_text, render_block=_render_block)
+        def _on_error(exc: Exception, body: str) -> str:
+            name = body.splitlines()[0] if body else "<empty>"
+            logger.error(f"figure-source block {name!r} could not be parsed: {exc}")
+            return self._record_block_error("figure-source block", name, exc)
+
+        return preprocess_markdown(md_text, render_block=_render_block, on_error=_on_error)
+
+    def _record_block_error(self, kind: str, name: str, exc) -> str:
+        """Collect a failed block and return the visible placeholder markdown for it."""
+        message = str(exc) or type(exc).__name__
+        self.build_errors.append(BlockError(kind, name, message))
+        return error_placeholder(kind, name, message)
 
     def _allocate_figure_source_key(self, source_type: str) -> str:
         """Assign a unique key per (source_type, occurrence) within a build."""

@@ -141,7 +141,7 @@ def test_onedoc_db_location(files_dir, tmp_path):
     one = OneDoc(test_dir, work_dir=tmp_path / "work")
 
     # Check that database does NOT exist yet (lazy initialization)
-    db_path = test_dir / "data.db"
+    db_path = tmp_path / "work" / "data.db"
     assert not db_path.exists(), "Database should NOT be created until data is written"
 
     # Now add data to the database

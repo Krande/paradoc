@@ -1,4 +1,7 @@
-"""`paradoc paradoc <src_dir> <name>` — legacy single-shot compile.
+"""`paradoc paradoc paradoc <src_dir> <name>` — legacy single-shot compile.
+
+The command is registered as `paradoc` inside the `paradoc` group of the top-level `paradoc` app, so
+the real invocation repeats the name three times.
 
 Pre-task-runner entry point. Most callers should switch to
 `paradoc build <doc_id>` instead. Kept here in its own module so the
@@ -11,18 +14,20 @@ from __future__ import annotations
 
 import typer
 
-app = typer.Typer(add_completion=False, help="Legacy compile command (pre-task-runner).")
+app = typer.Typer(
+    add_completion=False, help="Legacy compile command (pre-task-runner): `paradoc paradoc paradoc <src_dir> <name>`."
+)
 
 
 @app.command("paradoc")
 def main(
     source_dir: str,
     report_name: str,
-    auto_open: bool = False,
-    work_dir: str = "temp",
-    export_format: str = "docx",
+    auto_open: bool = typer.Option(False, help="Open the compiled document when done."),
+    work_dir: str = typer.Option("temp", help="Directory the build is written to."),
+    export_format: str = typer.Option("docx", help="Output format: docx, pdf, html or odt."),
 ) -> None:
-    """Compile a OneDoc bundle from a source directory.
+    """Compile a OneDoc bundle from a source directory (invoked as `paradoc paradoc paradoc ...`).
 
     Most callers should use `paradoc build <doc_id>` instead, which
     routes through the paradoc.tasks DAG (cache, fanout, profiles).
@@ -34,4 +39,10 @@ def main(
 
     fmt = ExportFormats(export_format) if isinstance(export_format, str) else export_format
     one = OneDoc(source_dir, work_dir=work_dir)
-    one.compile(report_name, auto_open=auto_open, export_format=fmt)
+    from paradoc.exceptions import BuildFailed
+
+    try:
+        one.compile(report_name, auto_open=auto_open, export_format=fmt)
+    except BuildFailed as exc:
+        typer.secho(f"output written, but {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)

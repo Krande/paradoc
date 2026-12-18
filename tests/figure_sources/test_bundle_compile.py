@@ -278,3 +278,77 @@ def test_docstore_serves_compiled_bundle(tmp_path):
     assert meta.format == "glb"
     assert meta.camera_pos == "iso_3"
     assert meta.size > 0
+
+
+class _FailingStubFilter(FigureSourceFilter):
+    figure_source = "stub_test_source"
+
+    def render(self, spec, *, key):
+        raise RuntimeError("renderer exploded")
+
+
+def _failing_doc(tmp_path):
+    test_dir = tmp_path / "doc"
+    main_dir = test_dir / "00-main"
+    main_dir.mkdir(parents=True)
+    (main_dir / "test.md").write_text(
+        "# Test\n\n<!-- paradoc:figure\nfigure_source: stub_test_source\nfigure_title: Stub Figure\n-->\n\nAfter.\n"
+    )
+    return test_dir
+
+
+@pytest.mark.parametrize("fmt", ["html", "docx"])
+def test_failing_block_shows_placeholder_and_fails_the_build(tmp_path, monkeypatch, fmt):
+    from paradoc.exceptions import BuildFailed
+    from paradoc.figure_sources.filters import base as filters_base
+
+    monkeypatch.setitem(filters_base._REGISTRY, "stub_test_source", _FailingStubFilter)
+    one = OneDoc(_failing_doc(tmp_path), work_dir=tmp_path / "work")
+    with pytest.raises(BuildFailed) as info:
+        one.compile("MyDoc", export_format=fmt)
+
+    assert [(e.kind, e.name) for e in info.value.errors] == [("figure-source block", "stub_test_source_1")]
+    assert "renderer exploded" in str(info.value)
+    # The other blocks were still built and the output exists.
+    assert (tmp_path / "work" / "_dist" / f"MyDoc.{fmt}").exists()
+    md_out = (tmp_path / "work" / "_build" / "00-main" / "test.md").read_text()
+    assert "**[paradoc build error]**" in md_out
+    assert "stub_test_source_1" in md_out and "renderer exploded" in md_out
+    assert "After." in md_out
+
+
+def test_unparsable_block_is_recorded(tmp_path):
+    from paradoc.exceptions import BuildFailed
+
+    d = tmp_path / "doc"
+    (d / "00-main").mkdir(parents=True)
+    (d / "00-main" / "t.md").write_text("<!-- paradoc:figure\nfigure_source: no_such_source\n-->\n")
+    one = OneDoc(d, work_dir=tmp_path / "work")
+    with pytest.raises(BuildFailed):
+        one.compile("MyDoc", export_format="html")
+    assert one.build_errors and one.build_errors[0].name == "figure_source: no_such_source"
+
+
+def test_passing_document_has_no_errors(tmp_path):
+    d = tmp_path / "doc"
+    (d / "00-main").mkdir(parents=True)
+    (d / "00-main" / "t.md").write_text("# Plain\n\nJust text.\n")
+    one = OneDoc(d, work_dir=tmp_path / "work")
+    one.compile("MyDoc", export_format="html")
+    assert one.build_errors == []
+    assert "paradoc build error" not in (tmp_path / "work" / "_build" / "00-main" / "t.md").read_text()
+
+
+def test_compile_cli_exits_non_zero_when_a_block_fails(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from paradoc.cli.compile import app
+    from paradoc.figure_sources.filters import base as filters_base
+
+    monkeypatch.setitem(filters_base._REGISTRY, "stub_test_source", _FailingStubFilter)
+    src = _failing_doc(tmp_path)
+    result = CliRunner().invoke(
+        app, [str(src), "MyDoc", "--work-dir", str(tmp_path / "work"), "--export-format", "html"]
+    )
+    assert result.exit_code == 1
+    assert (tmp_path / "work" / "_dist" / "MyDoc.html").exists()

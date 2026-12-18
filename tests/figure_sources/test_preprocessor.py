@@ -98,5 +98,5 @@ def test_preprocess_error_in_block_does_not_kill_render():
         return "OK"
 
     out = preprocess_markdown(md, render_block=render)
-    assert "ERROR" in out
+    assert "paradoc build error" in out
     assert "rest of doc" in out
