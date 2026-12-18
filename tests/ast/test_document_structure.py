@@ -1,15 +1,9 @@
 """Test the DocumentStructureExtractor on the doc_lorum example document."""
 
-from paradoc import OneDoc
 
-
-def test_document_structure_basic(files_dir, tmp_path):
+def test_document_structure_basic(doc_lorum_structure):
     """Test basic document structure extraction on doc_lorum document."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_doc_structure")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Validate the extracted data
     stats = structure.validate()
@@ -41,13 +35,9 @@ def test_document_structure_basic(files_dir, tmp_path):
     print(f"  Cross-references: {stats['total_cross_references']}")
 
 
-def test_section_hierarchy(files_dir, tmp_path):
+def test_section_hierarchy(doc_lorum_structure):
     """Test section hierarchy and navigation."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_section_hierarchy")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Test root sections
     assert len(structure.root_sections) > 0, "Expected root sections"
@@ -91,13 +81,9 @@ def test_section_hierarchy(files_dir, tmp_path):
         print(f"  Section {root.number}: {root.title} ({len(root.children)} children)")
 
 
-def test_section_content(files_dir, tmp_path):
+def test_section_content(doc_lorum_structure):
     """Test that sections contain paragraphs, figures, tables, and equations."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_section_content")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Count content across all sections
     total_paragraphs = sum(len(s.paragraphs) for s in structure.sections)
@@ -136,13 +122,9 @@ def test_section_content(files_dir, tmp_path):
     print(f"  Cross-references in sections: {total_crossrefs_in_sections}")
 
 
-def test_section_navigation_methods(files_dir, tmp_path):
+def test_section_navigation_methods(doc_lorum_structure):
     """Test section navigation helper methods."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_section_navigation")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Test get_all_descendants
     if structure.root_sections:
@@ -182,13 +164,9 @@ def test_section_navigation_methods(files_dir, tmp_path):
     print("\n[OK] Section navigation methods test passed!")
 
 
-def test_cross_references_in_sections(files_dir, tmp_path):
+def test_cross_references_in_sections(doc_lorum_structure):
     """Test that cross-references are properly assigned to sections."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_crossrefs_in_sections")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Find sections with cross-references
     sections_with_crossrefs = [s for s in structure.sections if s.cross_references]
@@ -226,13 +204,9 @@ def test_cross_references_in_sections(files_dir, tmp_path):
     print(f"  Sections with cross-references: {len(sections_with_crossrefs)}")
 
 
-def test_structure_lookup_methods(files_dir, tmp_path):
+def test_structure_lookup_methods(doc_lorum_structure):
     """Test DocumentStructure lookup methods."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_structure_lookup")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Test get_section_by_id
     if structure.sections:
@@ -270,13 +244,9 @@ def test_structure_lookup_methods(files_dir, tmp_path):
     print(f"  Main sections: {len(main_sections)}")
 
 
-def test_specific_figures_tables_equations(files_dir, tmp_path):
+def test_specific_figures_tables_equations(doc_lorum_structure):
     """Test that specific known figures, tables, and equations are found."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_specific_items")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Test specific figures
     assert "fig:historical_trends" in structure.figures, "Expected 'historical_trends' figure"
@@ -303,13 +273,9 @@ def test_specific_figures_tables_equations(files_dir, tmp_path):
     print("  Found specific figures, tables, and equations")
 
 
-def test_section_source_tracking(files_dir, tmp_path):
+def test_section_source_tracking(doc_lorum_structure):
     """Test that sections track their source files."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_source_tracking")
-
-    # Get document structure
-    structure = one.get_document_structure()
+    structure = doc_lorum_structure
 
     # Check that sections have source file information
     sections_with_source = [s for s in structure.sections if s.source_file]

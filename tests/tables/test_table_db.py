@@ -83,52 +83,28 @@ def test_db_manager_delete_table(tmp_path):
         assert "table_to_delete" not in db.list_tables()
 
 
-def test_parse_table_reference_simple():
-    """Test parsing simple table reference."""
-    key, annotation = parse_table_reference("{{__my_table__}}")
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("{{__my_table__}}", None),
+        ("{{__my_table__}}{tbl:index:no}", {"show_index": False}),
+        ("{{__my_table__}}{tbl:sortby:column_a}", {"sort_by": "column_a", "sort_ascending": True}),
+        ("{{__my_table__}}{tbl:sortby:column_a:desc}", {"sort_by": "column_a", "sort_ascending": False}),
+        (
+            "{{__my_table__}}{tbl:index:no;sortby:col_b;filter:.*test.*}",
+            {"show_index": False, "sort_by": "col_b", "filter_pattern": ".*test.*"},
+        ),
+    ],
+)
+def test_parse_table_reference(text, expected):
+    key, annotation = parse_table_reference(text)
 
     assert key == "my_table"
-    assert annotation is None
-
-
-def test_parse_table_reference_with_annotation():
-    """Test parsing table reference with annotation."""
-    key, annotation = parse_table_reference("{{__my_table__}}{tbl:index:no}")
-
-    assert key == "my_table"
-    assert annotation is not None
-    assert annotation.show_index is False
-
-
-def test_parse_table_reference_with_sortby():
-    """Test parsing table reference with sortby annotation."""
-    key, annotation = parse_table_reference("{{__my_table__}}{tbl:sortby:column_a}")
-
-    assert key == "my_table"
-    assert annotation is not None
-    assert annotation.sort_by == "column_a"
-    assert annotation.sort_ascending is True
-
-
-def test_parse_table_reference_with_sortby_desc():
-    """Test parsing table reference with descending sort."""
-    key, annotation = parse_table_reference("{{__my_table__}}{tbl:sortby:column_a:desc}")
-
-    assert key == "my_table"
-    assert annotation is not None
-    assert annotation.sort_by == "column_a"
-    assert annotation.sort_ascending is False
-
-
-def test_parse_table_reference_multiple_options():
-    """Test parsing table reference with multiple options."""
-    key, annotation = parse_table_reference("{{__my_table__}}{tbl:index:no;sortby:col_b;filter:.*test.*}")
-
-    assert key == "my_table"
-    assert annotation is not None
-    assert annotation.show_index is False
-    assert annotation.sort_by == "col_b"
-    assert annotation.filter_pattern == ".*test.*"
+    if expected is None:
+        assert annotation is None
+    else:
+        for name, value in expected.items():
+            assert getattr(annotation, name) == value
 
 
 def test_table_annotation_from_string():

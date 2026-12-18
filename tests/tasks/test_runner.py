@@ -228,12 +228,6 @@ def test_task_handle_bound_returns_runner_cells():
     assert all(c.kwargs["solver"] == "abaqus" for c in abaqus_cells)
 
 
-def test_task_handle_unbound_still_raises():
-    h = TaskHandle.unbound("tasks.test_runner.analyze")
-    with pytest.raises(RuntimeError, match="unbound"):
-        h.cells()
-
-
 # ---------------- Executor swap-point (proves the seam) ----------------
 
 

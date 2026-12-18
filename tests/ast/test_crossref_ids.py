@@ -1,7 +1,5 @@
 """Test that cross-reference IDs for figures, tables, and equations are properly exported in the AST."""
 
-from paradoc import OneDoc
-
 
 def find_blocks_by_type(blocks, block_type):
     """Recursively find all blocks of a given type in the AST."""
@@ -56,13 +54,9 @@ def extract_id_from_attrs(attrs):
     return ""
 
 
-def test_figure_ids_in_ast(files_dir, tmp_path):
+def test_figure_ids_in_ast(doc_lorum_ast):
     """Test that figures with IDs are properly exported to AST."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_figure_ids")
-
-    exporter = one.get_ast()
-    ast = exporter.build_ast()
+    ast = doc_lorum_ast
 
     blocks = ast.get("blocks", [])
 
@@ -93,13 +87,9 @@ def test_figure_ids_in_ast(files_dir, tmp_path):
     assert "fig:historical_trends" in figure_ids, f"Expected 'fig:historical_trends' in figure IDs, found: {figure_ids}"
 
 
-def test_table_ids_in_ast(files_dir, tmp_path):
+def test_table_ids_in_ast(doc_lorum_ast):
     """Test that tables with IDs are properly exported to AST."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_table_ids")
-
-    exporter = one.get_ast()
-    ast = exporter.build_ast()
+    ast = doc_lorum_ast
 
     blocks = ast.get("blocks", [])
 
@@ -152,13 +142,9 @@ def test_table_ids_in_ast(files_dir, tmp_path):
     assert "tbl:current_metrics" in table_ids, f"Expected 'tbl:current_metrics' in table IDs, found: {table_ids}"
 
 
-def test_equation_ids_in_ast(files_dir, tmp_path):
+def test_equation_ids_in_ast(doc_lorum_ast):
     """Test that equations with IDs are properly exported to AST."""
-    source = files_dir / "doc_lorum"
-    one = OneDoc(source, work_dir=tmp_path / "test_equation_ids")
-
-    exporter = one.get_ast()
-    ast = exporter.build_ast()
+    ast = doc_lorum_ast
 
     blocks = ast.get("blocks", [])
 
