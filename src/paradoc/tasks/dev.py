@@ -253,7 +253,7 @@ async def serve_and_watch(
 
     # Initial build.
     logger.info(f"initial build of {doc_root.name}...")
-    _, one = build_document(doc_root, profile=profile, no_cache=no_cache, work_dir=work_dir)
+    _, one = build_document(doc_root, profile=profile, no_cache=no_cache, work_dir=work_dir, fail_on_block_errors=False)
     bundle_dir = _resolve_bundle_dir(one)
     logger.info(f"bundle at {bundle_dir}")
 
@@ -333,7 +333,9 @@ async def _rebuild_loop(
         logger.info("rebuilding...")
         t0 = time.monotonic()
         try:
-            _, one = build_document(doc_root, profile=profile, no_cache=no_cache, work_dir=work_dir)
+            _, one = build_document(
+                doc_root, profile=profile, no_cache=no_cache, work_dir=work_dir, fail_on_block_errors=False
+            )
         except Exception as exc:  # noqa: BLE001
             logger.error(f"rebuild failed: {exc}", exc_info=True)
             continue

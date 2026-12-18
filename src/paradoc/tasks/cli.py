@@ -59,8 +59,8 @@ def build(
     bind_filters: bool = typer.Option(
         False,
         "--bind-filters",
-        help="(legacy) Discover + bind filters without compiling. "
-        "`--compile` is now the default and does this automatically.",
+        help="(legacy) With --no-compile: also discover and bind the filters after running the task DAG. "
+        "Has no effect otherwise, because a normal build (compiling) binds the filters itself.",
     ),
     no_compile: bool = typer.Option(
         False,
@@ -79,7 +79,7 @@ def build(
         "--work-dir",
         help="OneDoc work directory. Defaults to temp/<doc>.",
     ),
-    auto_open: bool = typer.Option(False, "--auto-open"),
+    auto_open: bool = typer.Option(False, "--auto-open", help="Open the compiled document when the build is done."),
 ) -> None:
     """Execute the task DAG for `<doc_id>` and compile the document."""
     _configure_logging(verbose)
@@ -150,15 +150,21 @@ def build(
         from .orchestrator import build_document
 
         typer.echo("delegating to build_document for compile...")
-        new_runner, one = build_document(
-            doc_root,
-            profile=profile,
-            output_name=output_name,
-            no_cache=no_cache,
-            cache_dir=cache_dir,
-            work_dir=work_dir,
-            auto_open=auto_open,
-        )
+        from paradoc.exceptions import BuildFailed
+
+        try:
+            new_runner, one = build_document(
+                doc_root,
+                profile=profile,
+                output_name=output_name,
+                no_cache=no_cache,
+                cache_dir=cache_dir,
+                work_dir=work_dir,
+                auto_open=auto_open,
+            )
+        except BuildFailed as exc:
+            typer.secho(f"compile: output written, but {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
         typer.echo(
             f"runner: {new_runner.cache_hits} cache hit"
             f"{'s' if new_runner.cache_hits != 1 else ''}, "

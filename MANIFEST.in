@@ -4,8 +4,7 @@ include src/paradoc/resources/default_style.css
 include src/paradoc/resources/template.docx
 include src/paradoc/resources/template_blank.docx
 include src/paradoc/frontend/resources/frontend.zip
-include src/paradoc/frontend/resources/frontend.hash
 include src/paradoc/io/html/js/*.js
 include src/paradoc/io/pdf/*.css
-include src/paradoc/svg/templates/*.svg
-include src/paradoc/svg/templates/titleblocks/*.svg
+include src/paradoc/io/word/compose/templates/*.xml
+include src/paradoc/serve/migrations/*.sql

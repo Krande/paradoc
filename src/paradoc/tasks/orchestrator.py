@@ -21,6 +21,8 @@ import logging
 from pathlib import Path
 from typing import Any, Optional
 
+from paradoc.exceptions import BuildFailed
+
 from .cache import TaskCache
 from .config import StaticExportConfig, build_executor_from_config, load_task_config
 from .context import BuildContext
@@ -77,6 +79,7 @@ def build_document(
     compile: bool = True,
     runner_hooks: Optional[dict] = None,
     pdf_overrides: Optional[dict] = None,
+    fail_on_block_errors: bool = True,
 ):
     """Run the task DAG and compile the document.
 
@@ -110,6 +113,11 @@ def build_document(
         Values merged (recursively) over the profile's `[build.<profile>.pdf]` table, eg
         `{"document": {"revision": "B"}}` to print another revision without editing
         paradoc.toml.
+
+    fail_on_block_errors : bool
+        A block that fails (a figure source, a plot, a filter call) never stops the build: the output
+        shows a visible placeholder for it. With True (the default) `BuildFailed` is raised once every
+        output is written; pass False to get the result back anyway (the errors are on `OneDoc.build_errors`).
 
     Returns
     -------
@@ -226,16 +234,27 @@ def build_document(
         else:
             formats = []
 
+        failed_blocks: list = []
         for fmt in formats:
             if isinstance(fmt, str) and fmt == "static":
                 _dispatch_static(one, doc_root, config.static)
+                failed_blocks.extend(e for e in one.build_errors if e not in failed_blocks)
                 continue
             compile_kwargs: dict[str, Any] = {"auto_open": auto_open}
             if fmt is not None:
                 compile_kwargs["export_format"] = fmt
             if str(getattr(fmt, "value", fmt)) == "pdf" and config.pdf is not None:
                 compile_kwargs["pdf_config"] = config.pdf
-            one.compile(name, **compile_kwargs)
+            try:
+                one.compile(name, **compile_kwargs)
+            except BuildFailed as exc:
+                # Every output is still written (with visible placeholders); report the failure at the end.
+                for err in exc.errors:
+                    if err not in failed_blocks:
+                        failed_blocks.append(err)
+
+        if failed_blocks and fail_on_block_errors:
+            raise BuildFailed(failed_blocks)
 
         return runner, one
     finally:
