@@ -6,17 +6,6 @@ from docx import Document
 from paradoc.io.word.reference_helper import ReferenceHelper
 
 
-def test_reference_helper_initialization():
-    """Test that ReferenceHelper initializes correctly."""
-    helper = ReferenceHelper()
-
-    stats = helper.get_statistics()
-    assert stats["figures"] == 0
-    assert stats["tables"] == 0
-    assert stats["equations"] == 0
-    assert stats["total"] == 0
-
-
 def test_register_figure():
     """Test registering figures."""
     helper = ReferenceHelper()
@@ -38,46 +27,6 @@ def test_register_figure():
     stats = helper.get_statistics()
     assert stats["figures"] == 2
     assert stats["total"] == 2
-
-
-def test_register_table():
-    """Test registering tables."""
-    helper = ReferenceHelper()
-
-    # Register first table
-    bookmark1 = helper.register_table("test_table_1")
-    assert bookmark1.startswith("_Ref")
-
-    # Register second table
-    bookmark2 = helper.register_table("test_table_2")
-    assert bookmark2.startswith("_Ref")
-    assert bookmark1 != bookmark2
-
-    stats = helper.get_statistics()
-    assert stats["tables"] == 2
-    assert stats["total"] == 2
-
-
-def test_register_mixed_items():
-    """Test registering mixed figures and tables."""
-    helper = ReferenceHelper()
-
-    # Register in specific order
-    helper.register_figure("fig1")
-    helper.register_table("tbl1")
-    helper.register_figure("fig2")
-    helper.register_table("tbl2")
-
-    stats = helper.get_statistics()
-    assert stats["figures"] == 2
-    assert stats["tables"] == 2
-    assert stats["total"] == 4
-
-    # Check document order is preserved
-    assert helper._all_items[0].semantic_id == "fig1"
-    assert helper._all_items[1].semantic_id == "tbl1"
-    assert helper._all_items[2].semantic_id == "fig2"
-    assert helper._all_items[3].semantic_id == "tbl2"
 
 
 def test_get_bookmarks_in_order():

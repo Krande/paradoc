@@ -77,126 +77,6 @@ def _wait_for_interactive(page):
     page.locator('input[placeholder*="Filter"]').first.wait_for(state="visible", timeout=15000)
 
 
-def test_table_static_interactive_buttons_exist(
-    doc_with_table, page, wait_for_frontend, frontend_resources_dir, ws_server
-):
-    """Test that Static and Interactive buttons are rendered for tables in the frontend."""
-    from paradoc.frontend.frontend_handler import FrontendHandler
-
-    # Capture console logs
-    console_logs = []
-    page.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"))
-
-    # Use FrontendHandler to extract frontend without opening browser
-    frontend_handler = FrontendHandler(doc_with_table, host="localhost", port=13579)
-
-    # Mock the open_frontend method to prevent opening browser windows
-    with patch.object(frontend_handler, "open_frontend", return_value=True):
-        assert frontend_handler.ensure_frontend_extracted(), "Failed to extract frontend"
-
-    # Navigate to the frontend with Playwright (headless)
-    index_html = frontend_resources_dir / "index.html"
-    assert index_html.exists(), f"Frontend HTML not found at {index_html}"
-
-    # Send document via WebSocket (without auto-opening browser)
-    exporter = doc_with_table.get_ast()
-
-    # Navigate to the page first
-    page.goto(f"file:///{index_html.as_posix()}")
-    wait_for_frontend(page)
-
-    # Now send the document (frontend is already loaded in Playwright)
-    exporter.send_to_frontend(embed_images=True, use_static_html=False, auto_open_frontend=False)
-
-    # Wait for the document to be loaded and rendered
-    _wait_for_table(page)
-
-    # Debug: Print console logs
-    print("\n=== CONSOLE LOGS ===")
-    for log in console_logs:
-        print(log)
-    print("=== END CONSOLE LOGS ===\n")
-
-    # Debug: Check docId via JavaScript
-    doc_id = page.evaluate(
-        "() => { const ctx = window; return ctx.__REACT_CONTEXT__ ? ctx.__REACT_CONTEXT__.docId : 'unknown'; }"
-    )
-    print(f"DocId from page context: {doc_id}")
-
-    # Debug: Check if table data exists in IndexedDB
-    table_exists = page.evaluate(
-        """
-        async () => {
-            const dbName = 'paradoc-cache';
-            const storeName = 'tables';
-            
-            return new Promise((resolve) => {
-                const req = indexedDB.open(dbName, 3);
-                req.onsuccess = () => {
-                    const db = req.result;
-                    const tx = db.transaction(storeName, 'readonly');
-                    const store = tx.objectStore(storeName);
-                    const getAllReq = store.getAllKeys();
-                    getAllReq.onsuccess = () => {
-                        const keys = getAllReq.result;
-                        db.close();
-                        resolve({ exists: true, keys: keys });
-                    };
-                    getAllReq.onerror = () => {
-                        db.close();
-                        resolve({ exists: false, error: 'Failed to get keys' });
-                    };
-                };
-                req.onerror = () => resolve({ exists: false, error: 'Failed to open DB' });
-            });
-        }
-    """
-    )
-    print(f"Table data in IndexedDB: {table_exists}")
-
-    # Debug: Check if any tables exist at all
-    all_tables = page.locator("table")
-    print(f"Found {all_tables.count()} table elements")
-
-    # Debug: Get table ID
-    if all_tables.count() > 0:
-        table_id = all_tables.first.get_attribute("id")
-        print(f"Table ID: {table_id}")
-
-    # Debug: Check for any divs with 'relative' class
-    relative_divs = page.locator("div.relative")
-    print(f"Found {relative_divs.count()} div.relative elements")
-
-    # Debug: Check for div.relative.group
-    interactive_divs = page.locator("div.relative.group")
-    print(f"Found {interactive_divs.count()} div.relative.group elements")
-
-    # Look for the table element with the interactive wrapper
-    # The InteractiveTable component renders a div with class "relative group"
-    table_container = page.locator("div.relative.group").first
-
-    # Hover over the table to reveal the Static/Interactive buttons
-    table_container.hover()
-
-    # Wait for the button container to appear
-    button_container = page.locator("div.absolute.top-2.right-2")
-    button_container.wait_for(state="visible", timeout=5000)
-
-    # Check that both Static and Interactive buttons exist
-    static_button = page.locator('button:has-text("Static")')
-    interactive_button = page.locator('button:has-text("Interactive")')
-
-    assert static_button.count() > 0, "Static button not found"
-    assert interactive_button.count() > 0, "Interactive button not found"
-
-    # Verify the buttons have the cursor-pointer class (from style requirements)
-    static_btn_classes = static_button.first.get_attribute("class")
-    assert "cursor-pointer" in static_btn_classes, "Static button should have cursor-pointer class"
-
-    interactive_btn_classes = interactive_button.first.get_attribute("class")
-    assert "cursor-pointer" in interactive_btn_classes, "Interactive button should have cursor-pointer class"
-
-
 def test_table_toggle_between_static_and_interactive(
     doc_with_table, page, wait_for_frontend, frontend_resources_dir, ws_server
 ):
@@ -237,8 +117,12 @@ def test_table_toggle_between_static_and_interactive(
     static_classes = static_button.get_attribute("class")
     assert "bg-blue-600" in static_classes, "Static button should be active initially"
 
-    # Click Interactive button
+    # Both buttons show a pointer cursor
     interactive_button = page.locator('button:has-text("Interactive")').first
+    for button in (static_button, interactive_button):
+        assert "cursor-pointer" in button.get_attribute("class"), "Mode buttons should have cursor-pointer class"
+
+    # Click Interactive button
     interactive_button.click()
 
     # Wait for the mode to change

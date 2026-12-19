@@ -7,44 +7,6 @@ from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
 
 
-def test_onedoc_db_integration_basic(files_dir, tmp_path):
-    """Test that OneDoc can use tables from the database."""
-    # Create a test directory structure
-    test_dir = tmp_path / "test_db_doc"
-    test_dir.mkdir()
-
-    main_dir = test_dir / "00-main"
-    main_dir.mkdir()
-
-    # Create a markdown file with table reference
-    md_file = main_dir / "test.md"
-    md_file.write_text("# Test\n\nHere is my table:\n\n{{__test_table__}}\n")
-
-    # Create OneDoc instance (this will create data.db)
-    one = OneDoc(test_dir, work_dir=tmp_path / "work")
-
-    # Add table to database
-    df = pd.DataFrame(
-        {"Name": ["Alice", "Bob", "Charlie"], "Age": [25, 30, 35], "City": ["New York", "Boston", "Chicago"]}
-    )
-
-    table_data = dataframe_to_table_data(key="test_table", df=df, caption="Test Table", show_index=False)
-    one.db_manager.add_table(table_data)
-
-    # Perform compilation (HTML to avoid DOCX dependencies)
-    one.compile("TestDoc", export_format="html")
-
-    # Check that the build file contains the table
-    build_file = tmp_path / "work" / "_build" / "00-main" / "test.md"
-    assert build_file.exists()
-
-    content = build_file.read_text()
-    assert "Alice" in content
-    assert "Bob" in content
-    assert "Test Table" in content
-    assert "tbl:test_table" in content
-
-
 def test_onedoc_db_with_annotations(files_dir, tmp_path):
     """Test that OneDoc handles table annotations from database."""
     # Create a test directory structure

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pandas as pd
 
 from paradoc import OneDoc
@@ -32,7 +34,8 @@ def test_new_syntax_resolves_db_table(tmp_path):
     assert "Caption for test_table" in text
 
 
-def test_new_and_legacy_syntax_produce_same_output(tmp_path):
+def test_new_and_legacy_syntax_produce_same_output(tmp_path, caplog):
+    """Both syntaxes build the same markdown; the legacy one is flagged as deprecated."""
     one_new = _make_doc(tmp_path / "new", "# X\n\n${ t }\n")
     _add_test_table(one_new, key="t")
     one_new.compile("New", export_format="html")
@@ -40,10 +43,12 @@ def test_new_and_legacy_syntax_produce_same_output(tmp_path):
 
     one_old = _make_doc(tmp_path / "old", "# X\n\n{{__t__}}\n")
     _add_test_table(one_old, key="t")
-    one_old.compile("Old", export_format="html")
+    with caplog.at_level(logging.WARNING):
+        one_old.compile("Old", export_format="html")
     old_text = (tmp_path / "old" / "work" / "_build" / "00-main" / "test.md").read_text()
 
     assert new_text == old_text
+    assert any("Deprecated legacy substitution" in r.message for r in caplog.records)
 
 
 def test_kwargs_translate_to_table_annotation(tmp_path):
@@ -57,21 +62,9 @@ def test_kwargs_translate_to_table_annotation(tmp_path):
 
 
 def test_unresolved_substitution_left_as_is(tmp_path, caplog):
-    import logging
-
     one = _make_doc(tmp_path, "# X\n\n${ unknown_thing }\n")
     with caplog.at_level(logging.WARNING):
         one.compile("Out", export_format="html")
     text = (tmp_path / "work" / "_build" / "00-main" / "test.md").read_text()
     assert "${ unknown_thing }" in text
     assert any("Unresolved substitution" in r.message for r in caplog.records)
-
-
-def test_legacy_syntax_emits_deprecation(tmp_path, caplog):
-    import logging
-
-    one = _make_doc(tmp_path, "# X\n\n{{__t__}}\n")
-    _add_test_table(one, key="t")
-    with caplog.at_level(logging.WARNING):
-        one.compile("Out", export_format="html")
-    assert any("Deprecated legacy substitution" in r.message for r in caplog.records)
