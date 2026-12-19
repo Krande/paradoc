@@ -12,14 +12,15 @@ name: Review Pull Request
 # where Dependabot can see it -- receives only GITHUB_TOKEN, and does not need
 # `contents: write`.
 #
-# pull_request_target so the job (and GITHUB_TOKEN) can comment and label even on
-# fork PRs. It checks out the BASE ref only and never runs any PR-head code.
+# Plain pull_request (GitHub stopped starting pull_request_target workflows here on
+# 2026-12-03): a fork PR's token is read-only, so its sticky comment may not post.
+# It checks out the BASE ref only and never runs any PR-head code.
 # `labeled` is a trigger as well as `unlabeled`, so adding a release label re-runs
 # the check the PR is merged on.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, edited, labeled, unlabeled]
+  pull_request:
+    types: [opened, synchronize, edited, labeled, unlabeled, reopened]
     branches: [main, develop]
 
 permissions:
@@ -38,11 +39,11 @@ jobs:
       - name: Checkout base ref (full history for the version calc)
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref }}   # base branch — never the untrusted PR head
+          ref: ${{ github.event.pull_request.base.ref }}   # base branch — never the PR head
           fetch-depth: 0
 
       - name: Review the PR (checks + sticky comment); fails if a check fails
-        uses: Krande/deputy@v0.12.0
+        uses: Krande/deputy@v0.13.0
         with:
           command: pr-review
           github-token: ${{ secrets.GITHUB_TOKEN }}
