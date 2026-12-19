@@ -26,19 +26,18 @@ name: Create Tag on PR Merge
 #   * Do not enable "Do not allow bypassing the above settings" in branch
 #     protection, or the deploy-key push is rejected and no tag is created.
 
+# Since 2026-12-03 GitHub won't start pull_request_target workflows here (startup_failure), so this runs on the
+# push the merge makes, as deputy >= 0.12 supports: it finds the merged PR from the pushed commit.
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   contents: write
   pull-requests: read
 
-# One release at a time, and never cancel one. For pull_request_target, github.sha
-# is the BASE branch tip, so every PR closed against the same main commit shares it;
-# a sha-keyed group with cancel-in-progress can kill the run that had the merge to
-# release. Queue on a fixed key instead; the non-merged runs skip in ~1s.
+# One release at a time, and never cancel one: a queued run for a later merge must
+# still get its turn. Queue on a fixed key; pushes with nothing to release skip in seconds.
 concurrency:
   group: release-main
   cancel-in-progress: false
@@ -46,7 +45,6 @@ concurrency:
 jobs:
   tag:
     name: Tag release
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main (full history; deploy-key auth so the push bypasses protection and triggers CI)
@@ -62,7 +60,7 @@ jobs:
           git config user.email "semantic-release@users.noreply.github.com"
 
       - name: Tag + release per the PR's release label
-        uses: Krande/deputy@v0.12.0
+        uses: Krande/deputy@v0.13.0
         with:
           command: tag-on-merge
           github-token: ${{ secrets.GITHUB_TOKEN }}
