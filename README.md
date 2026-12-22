@@ -15,11 +15,14 @@ Install using
 mamba install paradoc
 ```
 
-_(Note! If you want to export to pdf you need to have latex installed (which on windows can be included using))_
+_(Note! Exporting to PDF with LaTeX needs a LaTeX engine. [Tectonic](https://tectonic-typesetting.github.io/) is on
+conda-forge for Windows, Linux and macOS, and downloads the TeX files a document needs the first time it needs them)_
 
 ```
-mamba install paradoc miktex
+mamba install paradoc tectonic
 ```
+
+An installed `xelatex` (MiKTeX, TeX Live) is used before Tectonic; `PARADOC_PDF_ENGINE` picks the engine explicitly.
 
 OpenDocument (`.odt`) export needs nothing beyond pandoc: `one.compile(name, export_format="odt")`.
 

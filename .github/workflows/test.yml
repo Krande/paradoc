@@ -27,14 +27,17 @@ jobs:
           environments: test
           cache: true
 
-      # tectonic (the Linux PDF engine) fetches the TeX packages a document needs on first use
+      # tectonic (the PDF engine of both runners) fetches the TeX files a document needs on first use
       # into its per-user cache; without this, every run re-downloads them (~1 min of the PDF
-      # test). Keyed on the lock, so a tectonic upgrade starts a fresh cache.
+      # test) and fails when the download does. Keyed on the lock, so a tectonic upgrade starts a
+      # fresh cache.
       - name: Cache tectonic's TeX files
-        if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
-          path: ~/.cache/Tectonic
+          # The folder on Linux, then on Windows; only the runner's own one exists.
+          path: |
+            ~/.cache/Tectonic
+            ~/AppData/Local/TectonicProject/Tectonic
           key: tectonic-${{ runner.os }}-${{ hashFiles('pixi.lock') }}
           restore-keys: tectonic-${{ runner.os }}-
 
