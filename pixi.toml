@@ -194,7 +194,7 @@ pytest-playwright = "*"
 [feature.prod.target.win-64.dependencies]
 pywin32 = "*"
 types-pywin32 = "*"
-miktex = ">=24.4,<25"
+tectonic = ">=0.17.0,<0.18"
 
 [feature.test-core.dependencies]
 pytest = "*"

@@ -8,11 +8,14 @@ side, references to them -- built as the web reader's AST, DOCX, ODT and PDF. Ea
 * figure and table captions numbered per top-level heading: "Figure 1.1", "Table A.1", with an
   uncaptioned table taking no number (a LaTeX longtable steps the counter regardless);
 * references reading the same number as the caption they point at.
+
+The PDF must also draw both figures.
 """
 
-import base64
 import re
+import struct
 import zipfile
+import zlib
 
 import pytest
 
@@ -20,9 +23,21 @@ from paradoc import OneDoc
 from paradoc.exceptions import LatexNotInstalled
 from paradoc.numbering import heading_numbers, label_chapters, number_headings
 
-PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
-)
+
+def _png(width: int, height: int) -> bytes:
+    """A plain grey PNG of the given size."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)  # 8-bit greyscale
+    rows = (b"\x00" + b"\x80" * width) * height  # each row: filter byte, then pixels
+    chunks = chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunks
+
+
+#: Pixel size of each figure. They differ so that the PDF's images can be told apart.
+FIGURE_SIZES = {"a.png": (40, 20), "b.png": (60, 30)}
 
 MAIN = """# Introduction
 
@@ -85,7 +100,7 @@ def _one(tmp_path) -> OneDoc:
     for sub, md, png in (("00-main", MAIN, "a.png"), ("01-app", APP, "b.png")):
         d = src / sub
         (d / "images").mkdir(parents=True)
-        (d / "images" / png).write_bytes(PNG)
+        (d / "images" / png).write_bytes(_png(*FIGURE_SIZES[png]))
         (d / "content.md").write_text(md, encoding="utf-8")
     return OneDoc(src, work_dir=tmp_path / "work")
 
@@ -226,6 +241,22 @@ def test_odt(tmp_path):
     assert "appendix" not in " ".join(paragraphs)  # the raw LaTeX marker is not printed
 
 
+def _drawn_images(reader, content, resources) -> list[tuple[int, int]]:
+    """The pixel size of each image a content stream draws, including through form XObjects."""
+    from pypdf.generic import ContentStream
+
+    sizes = []
+    for operands, operator in ContentStream(content, reader).operations:
+        if operator != b"Do":
+            continue
+        xobject = resources["/XObject"][operands[0]].get_object()
+        if xobject["/Subtype"] == "/Image":
+            sizes.append((xobject["/Width"], xobject["/Height"]))
+        else:
+            sizes += _drawn_images(reader, xobject, xobject.get("/Resources", resources))
+    return sizes
+
+
 def test_pdf(tmp_path):
     pypdf = pytest.importorskip("pypdf")
     from paradoc.io.pdf.exporter import resolve_pdf_engine
@@ -244,6 +275,9 @@ def test_pdf(tmp_path):
         assert re.sub(r"\s+", "", expected) in squeezed, (expected, text)
     # No running count anywhere: a figure or table number without its chapter part.
     assert not re.search(r"(Figure|Table)\s+\d+(?![.\d])", text), text
+    # A caption can be typeset without its figure: each image must be drawn, once.
+    drawn = [size for page in reader.pages for size in _drawn_images(reader, page.get_contents(), page["/Resources"])]
+    assert sorted(drawn) == sorted(FIGURE_SIZES.values())
 
 
 DOCX_HEADING_STYLES = {
