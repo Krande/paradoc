@@ -55,7 +55,10 @@ frontend = { features = ["frontend"], no-default-feature = true }
 docs = { features = ["docs", "test-core"], no-default-feature = true }
 
 [feature.prod.dependencies]
-pandoc = "==3.8.2"
+# These two pins must match: pandoc has to be the exact version this pandoc-crossref build was
+# compiled with (`pandoc-crossref --version` says which), or every conversion warns about it.
+# The solver won't catch a mismatch: conda-forge's pandoc-crossref accepts a wider pandoc range.
+pandoc = "==3.8.2.1"
 pandoc-crossref = "==0.3.22"
 pypandoc = "==1.15"
 python-docx = "*"
