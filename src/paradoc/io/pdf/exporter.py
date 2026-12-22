@@ -89,9 +89,9 @@ def describe_engine_failure(engine: str, output: str) -> str:
 
 #: Fonts the operating system itself provides that cover Greek and super/subscripts. pandoc's
 #: LaTeX default, Latin Modern, has neither: a report writing "ρ = 7850 kg/m³" or "L⁴" loses
-#: those characters. Other TeX fonts are no answer -- conda-forge's MiKTeX ships only Latin
-#: Modern and fetches anything else from the network -- whereas xelatex and tectonic both load
-#: system fonts, and these are present on a stock install of each platform.
+#: those characters. Other TeX fonts are no answer -- MiKTeX and tectonic fetch the ones they do
+#: not have from the network -- whereas xelatex and tectonic both load system fonts, and these
+#: are present on a stock install of each platform.
 _SYSTEM_FONTS = {
     "win32": ("Cambria", "Consolas"),
     "darwin": ("Times New Roman", "Menlo"),

@@ -76,7 +76,6 @@ watchdog = "*"
 plotly = "*"
 python-kaleido = "*"
 pydantic = ">=2.0"
-playwright = "*"
 pypdf = "*"
 pillow = ">=12.3.0,<13"
 
@@ -150,9 +149,10 @@ pyquaternion = "*"
 # playwright Python package + chromium binary (installed via the
 # `playwright-install` task below) so the figure-source `renderer:
 # chromium` option can spin up headless chrome and screenshot the
-# production adapy embed. Conda-forge ships only the Node SDK under
-# `node_modules`, hence the pypi entry.
-playwright = "*"
+# production adapy embed. From PyPI because the wheel carries both the
+# Python bindings and their driver (conda-forge's `playwright` is only the
+# Node driver). Keep the pin in step with `feature.test-core`.
+playwright = "==1.66.1"
 
 [feature.examples-figs.tasks]
 # Pull the chromium binary playwright drives so the populate script's
@@ -187,12 +187,14 @@ httpx = ">=0.27"
 cryptography = "*"
 
 [feature.test-core.pypi-dependencies]
+# Keep the pin in step with `feature.examples-figs`.
+playwright = "==1.66.1"
 pytest-playwright = "*"
 
 [feature.prod.target.win-64.dependencies]
 pywin32 = "*"
 types-pywin32 = "*"
-miktex = ">=24.4,<25"
+tectonic = ">=0.17.0,<0.18"
 
 [feature.test-core.dependencies]
 pytest = "*"
