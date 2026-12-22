@@ -40,6 +40,53 @@ def resolve_pdf_engine() -> str:
     )
 
 
+def describe_engine_failure(engine: str, output: str) -> str:
+    """The message for a failed PDF engine: its name and actual error first, then all of ``output``.
+
+    pandoc's own message starts with whatever was written to stderr first, usually a warning, and
+    test summaries, CI annotations and logs often show only the first line.
+    """
+    text = re.sub(r'\APandoc died with exitcode "\d+" during conversion: ', "", output)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+
+    def first(pattern: str) -> int | None:
+        return next((i for i, line in enumerate(lines) if re.search(pattern, line)), None)
+
+    if (i := first(r"^!(pdfTeX error:| )")) is not None:  # LaTeX: the error, then where it is
+        found = [lines[i]]
+        for line in lines[i + 1 :]:
+            if line.startswith("! "):
+                break
+            if re.match(r"l\.\d+", line):
+                found.append(line)
+                break
+    elif (i := first(r"^thread .* panicked at ")) is not None:  # Rust: the message follows
+        found = []
+        for line in lines[i + 1 :]:
+            if re.match(r"note:|stack backtrace|Error producing PDF", line):
+                break
+            found.append(line)
+        found = ["panic: " + " ".join(found)] if found else [lines[i]]
+    elif (i := first(r"^error:")) is not None:  # tectonic
+        found = [lines[i]]
+        if i + 1 < len(lines) and lines[i + 1].startswith("caused by:"):
+            found.append(lines[i + 1])
+    elif (  # MiKTeX: a package or file it cannot install or find
+        i := first(
+            r"(?i)^(?!.*warning).*("
+            r"(package|file)\b.*(not found|(could not|cannot|can't|couldn't) (be )?(found|installed))"
+            r"|(could not|cannot|can't|couldn't) (find|install)\b.*\b(package|file))"
+        )
+    ) is not None:
+        found = [lines[i]]
+    else:
+        noise = r"(?i)^(\[WARNING\]|warning\b|note:|Error producing PDF)|\bwarning:"
+        found = [line for line in lines if not re.search(noise, line)][-2:] or lines[-1:] or ["no output"]
+
+    name = pathlib.Path(engine).stem
+    return f"PDF engine {name} failed: {' '.join(found)}\n\n{output}"
+
+
 #: Fonts the operating system itself provides that cover Greek and super/subscripts. pandoc's
 #: LaTeX default, Latin Modern, has neither: a report writing "ρ = 7850 kg/m³" or "L⁴" loses
 #: those characters. Other TeX fonts are no answer -- conda-forge's MiKTeX ships only Latin
@@ -253,24 +300,31 @@ class PdfExporter:
         md_app_str = "\n".join(built(md) for md in one.md_files_app)
         combined_str = md_main_str + app_str + md_app_str
 
-        pypandoc.convert_text(
-            combined_str,
-            one.FORMATS.PDF,
-            outputfile=str(dest_file),
-            format="markdown",
-            extra_args=[
-                "-M2GB",
-                "+RTS",
-                "-K64m",
-                "-RTS",
-                f"--pdf-engine={resolve_pdf_engine()}",
-                f"--resource-path={out_dir}",
-                f"--metadata-file={one.metadata_file}",
-                *crossref_args(one.chapter_numbering),
-                *pandoc_args(cfg, one.metadata_file, out_dir, one.chapter_numbering),
-            ],
-            # The same pandoc-crossref pass as the HTML and the web reader (chapter labels first).
-            # The table filter runs after pandoc-crossref, which numbers the table captions.
-            filters=[*crossref_filters(one.chapter_numbering), str(table_filter(cfg, out_dir))],
-        )
+        engine = resolve_pdf_engine()
+        try:
+            pypandoc.convert_text(
+                combined_str,
+                one.FORMATS.PDF,
+                outputfile=str(dest_file),
+                format="markdown",
+                extra_args=[
+                    "-M2GB",
+                    "+RTS",
+                    "-K64m",
+                    "-RTS",
+                    f"--pdf-engine={engine}",
+                    f"--resource-path={out_dir}",
+                    f"--metadata-file={one.metadata_file}",
+                    *crossref_args(one.chapter_numbering),
+                    *pandoc_args(cfg, one.metadata_file, out_dir, one.chapter_numbering),
+                ],
+                # The same pandoc-crossref pass as the HTML and the web reader (chapter labels first).
+                # The table filter runs after pandoc-crossref, which numbers the table captions.
+                filters=[*crossref_filters(one.chapter_numbering), str(table_filter(cfg, out_dir))],
+            )
+        except RuntimeError as e:
+            # 43 is pandoc's exit code for a failed PDF engine; anything else is not the engine's.
+            if not str(e).startswith('Pandoc died with exitcode "43"'):
+                raise
+            raise RuntimeError(describe_engine_failure(engine, str(e))) from e
         print(f'Successfully exported PDF to "{dest_file}"')
