@@ -252,6 +252,10 @@ class OneDoc:
         self._table_key_usage_count: Dict[str, int] = {}
         self._plot_key_usage_count: Dict[str, int] = {}
 
+        # What the current preparation entered in `tables` and `figures` for database tables and plots:
+        # (registry, key, entry, the entry it replaced or None). See _forget_generated.
+        self._generated: list[tuple[dict, str, Table | Figure, Table | Figure | None]] = []
+
         # Blocks that failed in the current build; compile() raises BuildFailed at the end if any.
         self.build_errors: list[BlockError] = []
 
@@ -441,11 +445,7 @@ class OneDoc:
         """
         output_dir = pathlib.Path(output_dir)
 
-        # Prepare compilation (variable substitution, etc.)
-        self._prep_compilation(metadata_file=metadata_file)
-        self._perform_variable_substitution()
-
-        # Get AST exporter and export to static files
+        # get_ast prepares the build directory and substitutes the variables.
         ast_exporter = self.get_ast(metadata_file=metadata_file)
         return ast_exporter.export_to_static_files(
             output_dir=output_dir,
@@ -724,7 +724,7 @@ class OneDoc:
         # Create and store Table object for DOCX export compatibility
         # Store with unique_key (including usage count suffix) to handle multiple instances
         table_obj = Table(name=unique_key, df=df, caption=table_data.caption, link_name_override=unique_key)
-        self.tables[unique_key] = table_obj
+        self._register_generated(self.tables, unique_key, table_obj)
 
         return tbl_str
 
@@ -856,9 +856,10 @@ class OneDoc:
             from paradoc.common import Figure
 
             file_path_str = f"images/{plot_filename}"
-            self.figures[caption] = Figure(
+            figure = Figure(
                 name=unique_key, caption=caption, reference=fig_id, file_path=file_path_str, md_instance=mdf
             )
+            self._register_generated(self.figures, caption, figure)
 
         return img_markdown
 
@@ -1054,6 +1055,7 @@ class OneDoc:
         self._table_key_usage_count.clear()
         self._plot_key_usage_count.clear()
         self.build_errors.clear()
+        self._forget_generated()
 
         # Discover filter instances from <source_dir>/filters.py once per build.
         self._discover_filters_once()
@@ -1185,6 +1187,28 @@ class OneDoc:
 
             with open(mdf.build_file, "w", encoding="utf-8") as f:
                 f.write(md_str)
+
+    def _register_generated(self, registry: dict, key: str, entry: Table | Figure) -> None:
+        """Enter a database table or plot in ``registry`` (`tables` or `figures`) for this preparation."""
+        self._generated.append((registry, key, entry, registry.get(key)))
+        registry[key] = entry
+
+    def _forget_generated(self) -> None:
+        """Take out what the previous preparation entered, and put back what it replaced.
+
+        Runs at the start of a preparation: the exporters read the entries after it. Left in place, they
+        made the output depend on earlier builds. A database table `load` used twice is entered as `load`
+        and `load_1`, and the next preparation found that `load_1` ahead of a variable of the same name. An
+        entry that is no longer the one the preparation made has been set by the caller since, and stays.
+        """
+        for registry, key, entry, replaced in reversed(self._generated):
+            if registry.get(key) is not entry:
+                continue
+            if replaced is None:
+                del registry[key]
+            else:
+                registry[key] = replaced
+        self._generated.clear()
 
     def _apply_conditions(self, md_str: str, mdf: MarkDownFile) -> str:
         """Keep the branch of each `<!-- if ref -->` ... `<!-- endif -->` its reference's truth says
