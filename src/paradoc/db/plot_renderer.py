@@ -33,7 +33,7 @@ class PlotRenderer:
             cache_dir: Optional directory for caching rendered figures (unused, kept for API compatibility)
         """
         self._custom_functions: Dict[str, Callable] = {}
-        # Note: Caching is now handled at the document level using PNG+timestamp files
+        # Note: Caching is now handled at the document level (OneDoc._plot_png)
         # This parameter is kept for backward compatibility but not used
 
     def register_custom_function(self, name: str, func: Callable) -> None:
@@ -126,7 +126,7 @@ class PlotRenderer:
 
     def _create_figure(self, plot_data: PlotData) -> Any:
         """
-        Create a plotly figure from PlotData with timestamp-based caching.
+        Create a plotly figure from PlotData.
 
         Args:
             plot_data: PlotData instance
@@ -223,23 +223,3 @@ class PlotRenderer:
             raise ValueError(f"Unsupported plot type: {plot_data.plot_type}")
 
         return fig
-
-    def _get_plot_spec_dict(self, plot_data: PlotData) -> Dict[str, Any]:
-        """
-        Convert PlotData to a complete specification dictionary for hashing.
-
-        This includes all data and styling that affects the rendered output.
-        """
-        spec = {
-            "plot_type": plot_data.plot_type,
-            "data": plot_data.data,
-            "caption": plot_data.caption,
-            "width": plot_data.width,
-            "height": plot_data.height,
-            "metadata": plot_data.metadata,
-        }
-
-        if plot_data.plot_type == "custom":
-            spec["custom_function_name"] = plot_data.custom_function_name
-
-        return spec

@@ -77,6 +77,7 @@ def test_images_resolve_against_the_search_dirs(tmp_path):
     img = PIL.new("RGB", (200, 100), "white")
     img.paste((0, 0, 0), (80, 40, 120, 60))
     img.save(a / "images" / "plot.png")
+    img.paste((255, 0, 0), (80, 40, 120, 60))
     img.save(tmp_path / "src" / "assets" / "poster.png")
     body = (
         '<img src="images/plot.png"><img src="../assets/poster.png"><img src="missing.png"><img src="https://x/y.png">'
