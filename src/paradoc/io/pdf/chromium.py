@@ -37,7 +37,6 @@ from __future__ import annotations
 import base64
 import functools
 import glob
-import hashlib
 import html
 import logging
 import mimetypes
@@ -210,7 +209,7 @@ def resolve_images(
     images are cropped of their uniform background margin into it first. Returns the HTML and
     the sources that were not found.
     """
-    from paradoc.io.pdf.exporter import trim_whitespace
+    from paradoc.io.pdf.exporter import cropped_image
 
     missing: list[str] = []
 
@@ -226,12 +225,7 @@ def resolve_images(
             missing.append(src)
             return m.group(0)
         if crop_dir is not None and path.suffix.lower() in _TRIMMABLE:
-            crop_dir.mkdir(parents=True, exist_ok=True)
-            stat = path.stat()
-            digest = hashlib.sha1(f"{path}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()[:16]
-            cropped = crop_dir / f"{digest}{path.suffix.lower()}"
-            if cropped.is_file() or trim_whitespace(path, cropped, trim_padding):
-                path = cropped
+            path = cropped_image(path, crop_dir, trim_padding)
         return f"{m.group(1)}{html.escape(path.as_uri())}{m.group(3)}"
 
     return _IMG_SRC_RE.sub(replace, body), missing
@@ -529,6 +523,7 @@ class ChromiumPdfExporter:
 
     def build_html(self, out_dir: pathlib.Path) -> tuple[str, list[Heading]]:
         from paradoc.io.html.exporter import HTMLExporter
+        from paradoc.io.pdf.exporter import remove_unused_crops
         from paradoc.utils import copy_figures_to_dist
 
         one, cfg = self.one_doc, self.config
@@ -538,6 +533,8 @@ class ChromiumPdfExporter:
         body = layout_tables(body, cfg.table_col_widths, cfg.table_short_cell_chars)
         crop = out_dir / "_pdf_images" if cfg.figure_trim_whitespace else None
         body, missing = resolve_images(body, self._search_dirs(out_dir), crop, cfg.figure_trim_padding)
+        if crop is not None:
+            remove_unused_crops(crop, body)
         for src in missing:
             logger.warning(f"PDF export: image not found: {src}")
         self._missing_images = missing

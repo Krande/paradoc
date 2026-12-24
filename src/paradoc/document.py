@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import pathlib
 import shutil
+import tempfile
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional
 
@@ -251,6 +254,9 @@ class OneDoc:
         # Track table key usage to ensure unique keys when tables are reused with different filters/sorts
         self._table_key_usage_count: Dict[str, int] = {}
         self._plot_key_usage_count: Dict[str, int] = {}
+
+        # The pictures the current build has rendered or found valid, by _plot_id. See _plot_png.
+        self._build_plots: Dict[str, pathlib.Path] = {}
 
         # What the current preparation entered in `tables` and `figures` for database tables and plots:
         # (registry, key, entry, the entry it replaced or None). See _forget_generated.
@@ -728,10 +734,84 @@ class OneDoc:
 
         return tbl_str
 
+    @property
+    def _plot_cache_dir(self) -> pathlib.Path:
+        return self.work_dir / ".paradoc_cache" / "rendered_plots"
+
+    @staticmethod
+    def _plot_id(plot_data, width: int, height: int) -> str:
+        """What tells one plot picture from another within a build: the stored plot and the size."""
+        # Not sort_keys: the order of the columns decides which one is x.
+        spec = [plot_data.key, plot_data.plot_type, plot_data.custom_function_name, plot_data.data, width, height]
+        return hashlib.sha256(json.dumps(spec).encode("utf-8")).hexdigest()
+
+    def _plot_png(self, plot_data, width: int, height: int):
+        """The cache file of a plot's picture, and the figure to render into it: None when the file is valid.
+
+        The file is named by a hash of the finished figure, so by everything that decides the picture (data,
+        template, how the figure is made), and of the plotly version and its export defaults. A custom
+        function's picture is reused only within the build that rendered it.
+        """
+        import plotly
+
+        cached = self._build_plots.get(self._plot_id(plot_data, width, height))
+        if cached is not None and cached.is_file():
+            return cached, None
+
+        fig = self.plot_renderer._create_figure(plot_data)
+        fig.update_layout(width=width, height=height)
+        decides = [fig.to_json(), plotly.__version__, repr(vars(plotly.io.defaults))]
+        digest = hashlib.sha256("\n".join(decides).encode("utf-8")).hexdigest()[:16]
+        png = self._plot_cache_dir / f"{plot_data.key}_{width}x{height}_{digest}.png"
+        if plot_data.plot_type != "custom" and png.is_file():
+            self._build_plots[self._plot_id(plot_data, width, height)] = png
+            return png, None
+        return png, fig
+
+    def _render_plots(self, plots: list[tuple], batch: bool = True) -> None:
+        """Render ``(plot_data, width, height, png, fig)`` entries into their cache files.
+
+        Rendered in a temporary directory and moved when complete: an interrupted render leaves no cache file.
+        """
+        import plotly.io as pio
+
+        with tempfile.TemporaryDirectory(dir=self._plot_cache_dir) as tmp:
+            files = [str(pathlib.Path(tmp) / f"{i}.png") for i in range(len(plots))]
+            _, widths, heights, _, figs = map(list, zip(*plots))
+
+            # kaleido 1.x ignores the layout size on export: pass it explicitly as well.
+            if batch:
+                sizes = {"width": widths, "height": heights}
+                try:
+                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                except Exception:
+                    # Fallback to ensure chrome is installed
+                    from plotly.io._kaleido import get_chrome
+
+                    get_chrome()
+                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+            else:
+                for fig, file, width, height in zip(figs, files, widths, heights):
+                    fig.write_image(file, format="png", width=width, height=height)
+            for (plot_data, width, height, png, _), file in zip(plots, files):
+                os.replace(file, png)
+                self._build_plots[self._plot_id(plot_data, width, height)] = png
+                logger.info(f'Rendered and cached plot "{plot_data.key}" ({width}x{height})')
+
+    def _remove_unused_plots(self) -> None:
+        """Delete the cached pictures (and the .timestamp files of earlier versions) this build does not use."""
+        used = set(self._build_plots.values())
+        for file in list(self._plot_cache_dir.iterdir()):
+            if file.suffix in (".png", ".timestamp") and file not in used:
+                try:
+                    file.unlink(missing_ok=True)
+                except OSError as e:  # e.g. open in a viewer on Windows; never used again either way
+                    logger.debug(f'Could not remove "{file}": {e}')
+
     def _get_plot_markdown_from_db(self, full_reference: str, key_clean: str, mdf) -> str:
         """
         Generate markdown image from database plot using annotations.
-        Uses timestamp-based caching to avoid re-rendering unchanged plots.
+        An unchanged plot is not rendered again: see _plot_png.
 
         Args:
             full_reference: Full markdown reference including annotations (e.g., {{__my_plot__}}{plt:width:800})
@@ -742,12 +822,9 @@ class OneDoc:
             Markdown image string or empty string if not found in database
         """
 
-        # Get plot data with timestamp for cache validation
-        result = self.db_manager.get_plot_with_timestamp(key_clean)
-        if result is None:
+        plot_data = self.db_manager.get_plot(key_clean)
+        if plot_data is None:
             return ""
-
-        plot_data, db_timestamp = result
 
         # Parse annotation from full reference if present
         annotation = None
@@ -768,56 +845,18 @@ class OneDoc:
             self._plot_key_usage_count[key_clean] += 1
             unique_key = f"{key_clean}_{self._plot_key_usage_count[key_clean]}"
 
-        # Determine size for cache key
+        # Determine size
         width = annotation.width if annotation and annotation.width else plot_data.width or 800
         height = annotation.height if annotation and annotation.height else plot_data.height or 600
 
-        # Cache directory for rendered plots
-        cache_dir = self.work_dir / ".paradoc_cache" / "rendered_plots"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
-        # Cache files: PNG image + timestamp (using dimensions in key to handle different sizes)
-        cache_key = f"{key_clean}_{width}x{height}"
-        cache_png = cache_dir / f"{cache_key}.png"
-        cache_timestamp = cache_dir / f"{cache_key}.timestamp"
-
-        # Check if cache is valid
-        cache_valid = False
-        if cache_png.exists() and cache_timestamp.exists():
-            try:
-                cached_ts = float(cache_timestamp.read_text(encoding="utf-8").strip())
-                if cached_ts >= db_timestamp:
-                    cache_valid = True
-                    logger.debug(f"Cache hit for plot {key_clean} ({width}x{height})")
-            except Exception as e:
-                logger.debug(f"Cache validation failed for {key_clean}: {e}")
-
-        # Render plot if cache is invalid (shouldn't happen after parallel rendering)
-        if not cache_valid:
-            logger.debug(f"Rendering plot {key_clean} (cache miss or stale)")
-            try:
-                # Create Plotly figure
-                fig = self.plot_renderer._create_figure(plot_data)
-
-                # Apply size overrides from annotation or plot_data
-                width = annotation.width if annotation and annotation.width else plot_data.width or 800
-                height = annotation.height if annotation and annotation.height else plot_data.height or 600
-                fig.update_layout(width=width, height=height)
-
-                # Write to cache
-                try:
-                    fig.write_image(str(cache_png), format="png", width=width, height=height)
-                except Exception:
-                    from plotly.io._kaleido import get_chrome
-
-                    get_chrome()
-                    fig.write_image(str(cache_png), format="png", width=width, height=height)
-                cache_timestamp.write_text(str(db_timestamp), encoding="utf-8")
-                logger.info(f'Rendered and cached plot "{key_clean}"')
-            except Exception as e:
-
-                logger.error(f'Failed to render plot "{key_clean}": {e}')
-                return self._record_block_error("plot", key_clean, e)
+        # Usually rendered already, by _collect_and_render_plots_parallel
+        try:
+            cache_png, fig = self._plot_png(plot_data, width, height)
+            if fig is not None:
+                self._render_plots([(plot_data, width, height, cache_png, fig)], batch=False)
+        except Exception as e:
+            logger.error(f'Failed to render plot "{key_clean}": {e}')
+            return self._record_block_error("plot", key_clean, e)
 
         # Now copy cached PNG to output locations
         plot_filename = f"{unique_key}.png"
@@ -883,14 +922,7 @@ class OneDoc:
         """
         logger.info("Collecting plots for batch rendering")
 
-        # Lists to collect plot data for batch rendering
-        plots_to_render = (
-            []
-        )  # List of (cache_key, plot_data, width, height, cache_png, cache_timestamp, db_timestamp, key_clean)
-
-        # Cache directory for rendered plots
-        cache_dir = self.work_dir / ".paradoc_cache" / "rendered_plots"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        plots_to_render = {}  # _plot_id -> (plot_data, width, height, png, figure)
 
         # Scan all markdown files to find plot references -- in the desugared text, as the
         # substitution pass does. Scanning the original file (`mdf.get_variables()`) missed every
@@ -934,11 +966,9 @@ class OneDoc:
                         full_reference += remaining_str[:annotation_end]
 
                 # Try to get plot data
-                result = self.db_manager.get_plot_with_timestamp(key_clean)
-                if result is None:
+                plot_data = self.db_manager.get_plot(key_clean)
+                if plot_data is None:
                     continue
-
-                plot_data, db_timestamp = result
 
                 # Parse annotation
                 annotation = None
@@ -951,25 +981,16 @@ class OneDoc:
                 width = annotation.width if annotation and annotation.width else plot_data.width or 800
                 height = annotation.height if annotation and annotation.height else plot_data.height or 600
 
-                # Use cache key that includes dimensions to handle different sizes
-                cache_key = f"{key_clean}_{width}x{height}"
-                cache_png = cache_dir / f"{cache_key}.png"
-                cache_timestamp = cache_dir / f"{cache_key}.timestamp"
-
-                cache_valid = False
-                if cache_png.exists() and cache_timestamp.exists():
-                    try:
-                        cached_ts = float(cache_timestamp.read_text(encoding="utf-8").strip())
-                        if cached_ts >= db_timestamp:
-                            cache_valid = True
-                    except Exception:
-                        pass
-
-                # Only render if cache is invalid and not already in list
-                if not cache_valid and not any(p[0] == cache_key for p in plots_to_render):
-                    plots_to_render.append(
-                        (cache_key, plot_data, width, height, cache_png, cache_timestamp, db_timestamp, key_clean)
-                    )
+                plot_id = self._plot_id(plot_data, width, height)
+                if plot_id in plots_to_render:
+                    continue
+                try:
+                    png, fig = self._plot_png(plot_data, width, height)
+                except Exception as e:
+                    logger.error(f'Failed to create figure for plot "{key_clean}": {e}')
+                    continue
+                if fig is not None:
+                    plots_to_render[plot_id] = (plot_data, width, height, png, fig)
 
         if not plots_to_render:
             logger.info("No plots need rendering (all cached)")
@@ -977,75 +998,18 @@ class OneDoc:
 
         logger.info(f"Rendering {len(plots_to_render)} plots using batch write_images")
 
-        # Prepare lists for batch rendering
-        figures = []
-        file_paths = []
-        widths = []
-        heights = []
-        cache_keys = []
-        timestamps_to_write = []
-
-        for cache_key, plot_data, width, height, cache_png, cache_timestamp, db_timestamp, key_clean in plots_to_render:
-            try:
-                # Create figure
-                fig = self.plot_renderer._create_figure(plot_data)
-
-                # Apply size
-                fig.update_layout(width=width, height=height)
-
-                # Add to batch lists
-                figures.append(fig)
-                file_paths.append(str(cache_png))
-                # kaleido 1.x ignores the layout size on export: pass it explicitly as well.
-                widths.append(width)
-                heights.append(height)
-                cache_keys.append(cache_key)
-                timestamps_to_write.append((cache_timestamp, db_timestamp))
-
-            except Exception as e:
-                logger.error(f'Failed to create figure for plot "{key_clean}": {e}')
-                continue
-
-        if not figures:
-            logger.warning("No figures could be created for batch rendering")
-            return
-
-        # Batch render all plots using write_images
         try:
-            import plotly.io as pio
-
-            # Initialize kaleido once before batch processing
-            try:
-                pio.write_images(fig=figures, file=file_paths, format="png", width=widths, height=heights)
-            except Exception:
-                # Fallback to ensure chrome is initialized
-                from plotly.io._kaleido import get_chrome
-
-                get_chrome()
-                pio.write_images(fig=figures, file=file_paths, format="png", width=widths, height=heights)
-
-            # Write timestamp files after successful batch rendering
-            for i, (cache_timestamp, db_timestamp) in enumerate(timestamps_to_write):
-                try:
-                    cache_timestamp.write_text(str(db_timestamp), encoding="utf-8")
-                    logger.info(f'Rendered and cached plot "{cache_keys[i]}"')
-                except Exception as e:
-                    logger.error(f'Failed to write timestamp for "{cache_keys[i]}": {e}')
-
+            self._render_plots(list(plots_to_render.values()))
         except Exception as e:
             logger.error(f"Batch rendering failed: {e}")
-            # Fall back to individual rendering if batch fails
             logger.info("Falling back to individual plot rendering")
-            for i, fig in enumerate(figures):
+            for plot in plots_to_render.values():
                 try:
-                    fig.write_image(file_paths[i], format="png", width=widths[i], height=heights[i])
-                    cache_timestamp, db_timestamp = timestamps_to_write[i]
-                    cache_timestamp.write_text(str(db_timestamp), encoding="utf-8")
-                    logger.info(f'Rendered and cached plot "{cache_keys[i]}"')
+                    self._render_plots([plot], batch=False)
                 except Exception as e_individual:
-                    logger.error(f'Failed to render plot "{cache_keys[i]}": {e_individual}')
+                    logger.error(f'Failed to render plot "{plot[0].key}": {e_individual}')
 
-    def _perform_variable_substitution(self):
+    def _perform_variable_substitution(self, *, new_build: bool = True):
         """Perform variable substitution in markdown files.
 
         Runs in two passes:
@@ -1056,8 +1020,14 @@ class OneDoc:
           2) Run the legacy `{{...}}` parser (table/plot/equation/variable),
              emitting a deprecation warning whenever a legacy `{{__key__}}`
              match is encountered.
+
+        ``new_build=False`` prepares the document again within the same build: the pictures of custom plot
+        functions rendered in it so far are kept.
         """
         logger.info("Performing variable substitution")
+        if new_build:
+            self._build_plots.clear()
+        self._plot_cache_dir.mkdir(parents=True, exist_ok=True)
 
         # Reset table and plot key usage counters for each compilation
         self._table_key_usage_count.clear()
@@ -1195,6 +1165,8 @@ class OneDoc:
 
             with open(mdf.build_file, "w", encoding="utf-8") as f:
                 f.write(md_str)
+
+        self._remove_unused_plots()
 
     def _register_generated(self, registry: dict, key: str, entry: Table | Figure) -> None:
         """Enter a database table or plot in ``registry`` (`tables` or `figures`) for this preparation."""
@@ -1456,7 +1428,9 @@ class OneDoc:
         # the SPA shell is served by the host (paradoc-serve's
         # StaticFiles, nginx, ...), not from `<bundle>/static/`.
         try:
-            ast_exporter = self.get_ast()
+            self._prep_compilation()
+            self._perform_variable_substitution(new_build=False)
+            ast_exporter = ASTExporter(self)
             ast_exporter.export_to_static_files(
                 bundle_root / "static",
                 include_frontend=False,

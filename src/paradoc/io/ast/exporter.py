@@ -906,7 +906,6 @@ class ASTExporter:
         """
         Extract all plot data from the database and return as a dictionary.
         Converts plot data to Plotly figure dictionaries for frontend rendering.
-        Uses timestamp-based caching for efficient figure generation.
 
         Returns:
             Dictionary mapping plot keys to their data (compatible with Plotly.js)
@@ -916,11 +915,8 @@ class ASTExporter:
             plot_data_dict = {}
 
             for key in plot_keys:
-                # Get plot data with timestamp for cache validation
-                result = self.one_doc.db_manager.get_plot_with_timestamp(key)
-                if result:
-                    plot_data, db_timestamp = result
-
+                plot_data = self.one_doc.db_manager.get_plot(key)
+                if plot_data:
                     # Convert plot data to Plotly figure using the renderer
                     try:
                         # Create figure directly (caching is handled elsewhere for file output)

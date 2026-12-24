@@ -177,12 +177,9 @@ def test_unannotated_task_is_unaffected(tmp_path: Path):
 def test_ctx_not_in_cache_key(tmp_path: Path):
     """BuildContext is *not* part of cell.kwargs, so caching is stable
     across builds that share data but live in different directories."""
-    execution_count = 0
 
     @task
     def emit(ctx: BuildContext):
-        nonlocal execution_count
-        execution_count += 1
         return "result"
 
     reg = TaskRegistry()
@@ -194,8 +191,9 @@ def test_ctx_not_in_cache_key(tmp_path: Path):
     # First build: under doc_root_a.
     doc_root_a = tmp_path / "a"
     doc_root_a.mkdir()
-    Runner(reg, cache=cache, doc_root=doc_root_a).run()
-    assert execution_count == 1
+    runner_a = Runner(reg, cache=cache, doc_root=doc_root_a)
+    runner_a.run()
+    assert (runner_a.cache_hits, runner_a.cache_misses) == (0, 1)
 
     # Second build: same registry, same cache, *different* doc_root.
     # If BuildContext were leaking into the cache key, we'd get a miss.
@@ -203,8 +201,7 @@ def test_ctx_not_in_cache_key(tmp_path: Path):
     doc_root_b.mkdir()
     runner_b = Runner(reg, cache=cache, doc_root=doc_root_b)
     runner_b.run()
-    assert execution_count == 1  # cache hit despite different doc_root
-    assert runner_b.cache_hits == 1
+    assert (runner_b.cache_hits, runner_b.cache_misses) == (1, 0)
 
 
 def test_ctx_passes_cache_dir_and_work_dir(tmp_path: Path):

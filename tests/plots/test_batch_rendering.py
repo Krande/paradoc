@@ -66,17 +66,13 @@ Here are three plots:
     # test_plot_1: 1000x600
     # test_plot_2: 800x400
     expected_cache_files = [
-        "test_plot_0_800x600.png",
-        "test_plot_0_800x600.timestamp",
-        "test_plot_1_1000x600.png",
-        "test_plot_1_1000x600.timestamp",
-        "test_plot_2_800x400.png",
-        "test_plot_2_800x400.timestamp",
+        "test_plot_0_800x600_*.png",
+        "test_plot_1_1000x600_*.png",
+        "test_plot_2_800x400_*.png",
     ]
 
     for cache_file in expected_cache_files:
-        cache_path = cache_dir / cache_file
-        assert cache_path.exists(), f"Expected cache file {cache_file} should exist"
+        assert len(list(cache_dir.glob(cache_file))) == 1, f"Expected cache file {cache_file} should exist"
 
     # Check that the markdown was substituted correctly
     built_md = (one.build_dir / "00-main" / "test.md").read_text(encoding="utf-8")
@@ -119,7 +115,7 @@ def test_batch_rendering_with_cache(tmp_path):
     one.get_ast()
 
     cache_dir = one.work_dir / ".paradoc_cache" / "rendered_plots"
-    cache_png = cache_dir / "cached_plot_800x600.png"
+    (cache_png,) = cache_dir.glob("cached_plot_800x600_*.png")
 
     # Get the modification time of the cache file
     first_mtime = cache_png.stat().st_mtime
