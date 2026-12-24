@@ -9,8 +9,9 @@ import pypandoc
 
 from paradoc import OneDoc
 from paradoc.exceptions import LatexNotInstalled
+from paradoc.io.images import read_document
 from paradoc.io.pdf.config import PdfExportConfig
-from paradoc.numbering import crossref_args, crossref_filters, latex_numbering_header
+from paradoc.numbering import crossref_args, latex_numbering_header
 from paradoc.utils import copy_figures_to_dist
 
 #: PDF engines pandoc can drive, in the order they are tried. xelatex first because it is what
@@ -220,7 +221,6 @@ def table_filter(cfg: PdfExportConfig, out_dir: pathlib.Path) -> pathlib.Path:
     return path
 
 
-_IMAGE_RE = re.compile(r"(!\[[^\]]*\]\()([^)\s]+)((?:\s+\"[^\"]*\")?\))")
 _TRIMMABLE = {".png", ".jpg", ".jpeg"}
 
 
@@ -275,32 +275,19 @@ def remove_unused_crops(crop_dir: pathlib.Path, text: str) -> None:
                 pass
 
 
-def prepare_images(
-    md_text: str, md_dir: pathlib.Path, out_dir: pathlib.Path, cfg: PdfExportConfig | None = None
-) -> str:
-    """Point every local image at an absolute path, cropped of empty margins if ``cfg`` says so.
+def prepare_images(one: OneDoc, out_dir: pathlib.Path, cfg: PdfExportConfig) -> str:
+    """The document as pandoc's JSON, with every local image at an absolute path, cropped of empty margins if
+    ``cfg`` says so.
 
-    The markdown files are joined into one document for the PDF, so a path relative to the
-    file it came from no longer resolves from where pandoc looks. Absolute (forward-slash) paths
-    do; a crop goes to ``out_dir/_pdf_images`` and leaves the original alone. Without a ``cfg``
-    nothing is cropped (the ODT export, which joins the files the same way).
+    A crop goes to ``out_dir/_pdf_images`` and leaves the original alone.
     """
-    crop_dir = out_dir / "_pdf_images"
 
-    def replace(m: re.Match) -> str:
-        target = m.group(2)
-        if re.match(r"^[a-z][a-z0-9+.-]*://", target, re.IGNORECASE) or target.startswith("data:"):
-            return m.group(0)
-        path = pathlib.Path(target)
-        if not path.is_absolute():
-            path = (md_dir / path).resolve()
-        if not path.is_file():
-            return m.group(0)
-        if cfg is not None and cfg.figure_trim_whitespace and path.suffix.lower() in _TRIMMABLE:
-            path = cropped_image(path, crop_dir, cfg.figure_trim_padding)
-        return f"{m.group(1)}{path.as_posix()}{m.group(3)}"
+    def crop(path: pathlib.Path) -> pathlib.Path:
+        if cfg.figure_trim_whitespace and path.suffix.lower() in _TRIMMABLE:
+            return cropped_image(path, out_dir / "_pdf_images", cfg.figure_trim_padding)
+        return path
 
-    return _IMAGE_RE.sub(replace, md_text)
+    return read_document(one, crop)
 
 
 class PdfExporter:
@@ -315,22 +302,17 @@ class PdfExporter:
 
         copy_figures_to_dist(one, out_dir)
 
-        def built(md) -> str:
-            return prepare_images(md.read_built_file(), md.build_file.parent, out_dir, cfg)
-
-        md_main_str = "\n\n".join(built(md) for md in one.md_files_main)
-        app_str = """\n\n\\appendix\n\n"""
-        md_app_str = "\n".join(built(md) for md in one.md_files_app)
-        combined_str = md_main_str + app_str + md_app_str
-        remove_unused_crops(out_dir / "_pdf_images", combined_str)
+        document = prepare_images(one, out_dir, cfg)
+        remove_unused_crops(out_dir / "_pdf_images", document)
 
         engine = resolve_pdf_engine()
         try:
             pypandoc.convert_text(
-                combined_str,
+                document,
                 one.FORMATS.PDF,
                 outputfile=str(dest_file),
-                format="markdown",
+                format="json",
+                verify_format=False,
                 extra_args=[
                     "-M2GB",
                     "+RTS",
@@ -344,7 +326,7 @@ class PdfExporter:
                 ],
                 # The same pandoc-crossref pass as the HTML and the web reader (chapter labels first).
                 # The table filter runs after pandoc-crossref, which numbers the table captions.
-                filters=[*crossref_filters(one.chapter_numbering), str(table_filter(cfg, out_dir))],
+                filters=["pandoc-crossref", str(table_filter(cfg, out_dir))],
             )
         except RuntimeError as e:
             # 43 is pandoc's exit code for a failed PDF engine; anything else is not the engine's.

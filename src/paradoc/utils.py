@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import os
 import pathlib
@@ -73,6 +74,8 @@ def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
         new_fig_path = dest_dir / fig.file_path
         if not new_fig_path.parent.exists():
             new_fig_path.parent.mkdir(parents=True)
+        if new_fig_path.is_file() and filecmp.cmp(source_path, new_fig_path, shallow=False):
+            continue  # the build put it there already, or an earlier one did
         shutil.copy(source_path, new_fig_path)
 
 
