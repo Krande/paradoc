@@ -1,5 +1,7 @@
 """DOCX export of a bullet list that directly follows a table."""
 
+from exported_content import BULLET, export, read_docx
+
 from paradoc import OneDoc
 
 MD = """# Section
@@ -21,7 +23,10 @@ def test_bullet_list_after_table_exports(tmp_path):
     (main / "content.md").write_text(MD, encoding="utf-8")
 
     one = OneDoc(src, work_dir=tmp_path / "work")
-    one.compile("list_after_table", export_format="docx", auto_open=False)
 
-    out = list((tmp_path / "work").rglob("list_after_table.docx"))
-    assert out, "DOCX was not written"
+    assert read_docx(export(one, "list_after_table", "docx")) == [
+        ("heading", 1, "1", "Section"),
+        ("table", "", (("Item", "Value"), ("a", "1"), ("b", "2"))),
+        ("item", 1, BULLET, "first point"),
+        ("item", 1, BULLET, "second point"),
+    ]

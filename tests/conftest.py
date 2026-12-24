@@ -23,11 +23,11 @@ def pytest_addoption(parser):
     )
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def top_dir() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().absolute().parent
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def files_dir(top_dir):
     return (top_dir / ".." / "files").resolve().absolute()
