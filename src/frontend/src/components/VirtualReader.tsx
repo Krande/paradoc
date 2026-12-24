@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type { DocManifest, SectionBundle, Header } from '../ast/types'
-import { renderBlock, RenderWithDocId } from '../ast/render'
+import { renderBlock, renderBlocks, RenderWithDocId } from '../ast/render'
+import { firstNoteNumbers, notesOf } from '../ast/notes'
+import { NoteList, NotesProvider } from '../ast/noteRenderers'
 import { predictivePrefetch } from '../sections/store'
+import { contentSections } from '../ast/contentSections'
 import { calculateHeadingNumbers } from '../ast/headingNumbers'
 import { clampZoom, usePageViewStore } from '../store/pageViewStore'
 import { PagedSection, PAGE_STRIDE_PX, PAGE_WIDTH_PX } from './PagedSection'
@@ -23,25 +26,24 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const [visibleIndex, setVisibleIndex] = useState(0)
 
-  // Filter manifest to only include H1 sections (level === 1) which have actual content bundles
-  // All headers are in the manifest for TOC, but only H1s have section content
-  const h1Sections = useMemo(() => manifest.sections.filter(s => s.level === 1), [manifest.sections])
+  // The sections that have a content bundle. All headers are in the manifest, for the outline.
+  const contentMetas = useMemo(() => contentSections(manifest.sections), [manifest.sections])
 
   // Build ordered list of rendered items with fallback placeholders
-  const items = useMemo(() => h1Sections.map((s) => sections[s.id] || null), [h1Sections, sections])
+  const items = useMemo(() => contentMetas.map((s) => sections[s.id] || null), [contentMetas, sections])
 
   // Calculate heading numbers for all sections (including H2-H6 for TOC)
   const headingNumbers = useMemo(() => calculateHeadingNumbers(manifest.sections), [manifest.sections])
 
   useEffect(() => {
     if (!manifest) return
-    // Use h1Sections for prefetching since those are the only ones with content
-    const visibleH1 = h1Sections[visibleIndex]
-    if (visibleH1) {
-      const originalIndex = manifest.sections.findIndex(s => s.id === visibleH1.id)
+    // Only these have content to prefetch
+    const visible = contentMetas[visibleIndex]
+    if (visible) {
+      const originalIndex = manifest.sections.findIndex(s => s.id === visible.id)
       predictivePrefetch(docId, manifest, originalIndex)
     }
-  }, [docId, manifest, h1Sections, visibleIndex])
+  }, [docId, manifest, contentMetas, visibleIndex])
 
   useEffect(() => {
     const root = containerRef.current
@@ -70,9 +72,15 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
   const [mounted, setMounted] = useState(1)
   const mountedRef = useRef(mounted)
   mountedRef.current = mounted
+  // Footnotes are numbered through the document. Only what is rendered needs numbers, so only the
+  // sections up to there are searched for notes (each once: notesOf keeps its result).
+  const firstNotes = useMemo(
+    () => firstNoteNumbers(items.slice(0, mounted).map((b) => (b ? notesOf(b.doc?.blocks).length : undefined))),
+    [items, mounted],
+  )
   const estPages = useMemo(
-    () => h1Sections.map((s) => estimatePages(sections[s.id]?.doc?.blocks ?? [])),
-    [h1Sections, sections],
+    () => contentMetas.map((s) => estimatePages(sections[s.id]?.doc?.blocks ?? [])),
+    [contentMetas, sections],
   )
   const [pageCounts, setPageCounts] = useState<Record<number, number>>({})
   const setPageCount = useCallback(
@@ -82,12 +90,12 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
   const firstPages = useMemo(() => {
     const out: number[] = []
     let next = 1
-    h1Sections.forEach((_, i) => {
+    contentMetas.forEach((_, i) => {
       out.push(next)
       next += pageCounts[i] ?? estPages[i] ?? 1
     })
     return out
-  }, [h1Sections, pageCounts, estPages])
+  }, [contentMetas, pageCounts, estPages])
 
   // Sheet zoom: the stored zoom, or fit-to-width (at most 100 %) from the reader's inner width.
   const zoom = usePageViewStore((s) => s.zoom)
@@ -168,11 +176,11 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
       checkFrame.current = 0
       const root = containerRef.current
       const m = mountedRef.current
-      if (!root || m >= h1Sections.length) return
+      if (!root || m >= contentMetas.length) return
       const r = root.getBoundingClientRect()
       const coverBottom = r.bottom + Math.max(600, root.clientHeight * 1.5)
       const tops: number[] = []
-      for (let i = m; i < h1Sections.length; i++) {
+      for (let i = m; i < contentMetas.length; i++) {
         const el = root.querySelector(`[data-section-index="${i}"]`)
         if (!el) break
         const top = el.getBoundingClientRect().top - coverBottom
@@ -187,7 +195,7 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
       const frontierAbove = tops[0] + coverBottom < r.top
       setMounted(frontierAbove ? target : m + 1)
     })
-  }, [h1Sections.length])
+  }, [contentMetas.length])
   useEffect(() => {
     // After the commit has painted: a timer, not a frame, so the browser gets to paint first.
     const t = window.setTimeout(checkMount, 0)
@@ -213,8 +221,8 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
   const idSets = useRef(new WeakMap<SectionBundle, Set<string>>())
   useEffect(() => {
     const sectionOf = (id: string): number => {
-      for (let i = 0; i < h1Sections.length; i++) {
-        const s = h1Sections[i]
+      for (let i = 0; i < contentMetas.length; i++) {
+        const s = contentMetas[i]
         if (s.id === id) return i
         const bundle = sections[s.id]
         if (!bundle) continue
@@ -229,12 +237,12 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
     }
     const onReveal = (e: Event) => {
       const d = (e as CustomEvent<RevealDetail>).detail || {}
-      const want = d.all ? h1Sections.length : d.id ? sectionOf(d.id) + 1 : 0
+      const want = d.all ? contentMetas.length : d.id ? sectionOf(d.id) + 1 : 0
       if (want > mountedRef.current) setMounted(want)
     }
     // A browser print of the reader prints what is in the DOM: render it all first.
     const onPrint = () => {
-      if (mountedRef.current < h1Sections.length) flushSync(() => setMounted(h1Sections.length))
+      if (mountedRef.current < contentMetas.length) flushSync(() => setMounted(contentMetas.length))
     }
     window.addEventListener(REVEAL_EVENT, onReveal)
     window.addEventListener('beforeprint', onPrint)
@@ -242,7 +250,7 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
       window.removeEventListener(REVEAL_EVENT, onReveal)
       window.removeEventListener('beforeprint', onPrint)
     }
-  }, [h1Sections, sections])
+  }, [contentMetas, sections])
 
   return (
     <RenderWithDocId docId={docId}>
@@ -253,7 +261,7 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
         data-search-root
       >
         <div className={pageView ? 'w-max min-w-full' : 'max-w-none w-full'}>
-          {h1Sections.map((s, i) => {
+          {contentMetas.map((s, i) => {
             const bundle = sections[s.id]
             if (i >= mounted) {
               // Not reached yet: a placeholder of about the section's height, so the scrollbar and
@@ -273,7 +281,9 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
               )
             }
             const body = bundle ? (
-              <Section blockKey={s.id} bundle={bundle} headingNumbers={headingNumbers} />
+              <NotesProvider sectionId={s.id} blocks={bundle.doc.blocks} first={firstNotes[i]}>
+                <Section blockKey={s.id} bundle={bundle} headingNumbers={headingNumbers} />
+              </NotesProvider>
             ) : (
               <Skeleton title={s.title} />
             )
@@ -353,6 +363,7 @@ const Section = React.memo(function Section({ bundle, blockKey, headingNumbers }
         }
         return renderBlock(b, i, headingNumber)
       })}
+      <NoteList renderBlocks={renderBlocks} />
     </div>
   )
 })

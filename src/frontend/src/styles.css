@@ -66,6 +66,7 @@
   /* A cell's content is pandoc blocks; the paragraph margins meant for body text only made
      every row taller. */
   .paradoc-table p { margin-top: 0 !important; margin-bottom: 0 !important; }
+  .paradoc-note p, .paradoc-note ul, .paradoc-note ol { margin-top: 0 !important; margin-bottom: 0.25rem !important; }
   /* Page view: tables at print size, the way the DOCX/PDF set them, so a wide table fits
      the sheet instead of being scaled down to unreadable. */
   /* !important: the table carries Tailwind's text-sm, a utility, which outranks this layer. */
