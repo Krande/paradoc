@@ -77,15 +77,22 @@ def _bare(src):
     return src.split("?", 1)[0]
 
 
+def _url_path(src):
+    """The path a browser asks a web server for."""
+    return urllib.parse.unquote(_bare(src))
+
+
 def _html(one):
     one.compile("out", export_format="html")
-    return _html_srcs((one.dist_dir / "out.html").read_text(encoding="utf-8")), lambda src: one.dist_dir / src
+    return _html_srcs((one.dist_dir / "out.html").read_text(encoding="utf-8")), lambda src: one.dist_dir / _url_path(
+        src
+    )
 
 
 def _static(one):
     out = one.work_dir / "site"
     assert one.export_static(out)
-    return _section_srcs(out), lambda src: out / _bare(src)
+    return _section_srcs(out), lambda src: out / _url_path(src)
 
 
 def _served(one):
@@ -139,7 +146,7 @@ def _live(one, monkeypatch, embed_images):
 
     def fetch(src):
         if not embed_images:
-            return one.dist_dir / _bare(src)
+            return one.dist_dir / _url_path(src)
         path = one.work_dir / "fetched.png"
         path.write_bytes(base64.b64decode(images[src.removeprefix("./")]["data"]))
         return path
@@ -203,6 +210,34 @@ def test_an_image_above_its_markdown_file_shows_its_own_file(tmp_path, shown):
         (main / n / "sub").mkdir()
         (main / n / "sub" / "text.md").write_text(f"# {n}\n\n![Fig {n}](../p.png){{#fig:{n}}}\n", encoding="utf-8")
     assert shown(OneDoc(tmp_path / "doc", work_dir=tmp_path / "work"))[1] == [RED, BLUE]
+
+
+PLACES = {
+    "table-cell": "| Head |\n|------|\n| ![x{n}](images/p.png) |\n",
+    "table-caption": "| Head |\n|------|\n| cell |\n\n: Caption ![x{n}](images/p.png)\n",
+    "link": "[![x{n}](images/p.png)](https://example.org)\n",
+    "emphasis": "Text *slanted **bold ![x{n}](images/p.png)***\n",
+    "quoted": 'Text "quoted ![x{n}](images/p.png)"\n',
+    "heading": "## Heading ![x{n}](images/p.png)\n",
+    "definition-term": "Term ![x{n}](images/p.png)\n\n:   Definition\n",
+    "definition": "Term\n\n:   Definition ![x{n}](images/p.png)\n",
+    "nested": "> - Term\n>\n>     :   [*![x{n}](images/p.png)*](https://example.org)\n",
+}
+
+
+@pytest.mark.parametrize("body", PLACES.values(), ids=PLACES)
+def test_an_image_is_found_wherever_it_stands(tmp_path, shown, body):
+    assert shown(_doc(tmp_path, {"a": RED, "b": BLUE}, body))[1] == [RED, BLUE]
+
+
+@pytest.mark.parametrize("name", ["a b.png", "50% (é).png"], ids=["space", "other"])
+@pytest.mark.parametrize("folder", ["images", "files"])
+def test_an_image_whose_path_is_percent_encoded(tmp_path, shown, folder, name):
+    body = f"![x{{n}}]({folder}/{urllib.parse.quote(name)})\n"
+    one = _doc(tmp_path, {"a": None, "b": None}, body)
+    for n, color in {"a": RED, "b": BLUE}.items():
+        _png(tmp_path / "doc" / "00-main" / n / folder / name, color)
+    assert shown(one)[1] == [RED, BLUE]
 
 
 @pytest.mark.parametrize("folders", [("a", "b"), ("a", "a")], ids=["two-folders", "one-folder"])
