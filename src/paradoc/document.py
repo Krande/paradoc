@@ -7,7 +7,7 @@ import pathlib
 import shutil
 import tempfile
 from itertools import chain
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, Optional
 
 import pandas as pd
 
@@ -37,6 +37,7 @@ from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .pandoc_helper import ensure_pandoc_path
+from .substitution.legacy import LegacyReference, find_legacy_references
 from .utils import ImageNames, get_list_of_files
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
@@ -101,6 +102,10 @@ def _kwargs_to_plot_anno_str(kwargs: dict) -> str:
     if not parts:
         return ""
     return "{plt:" + ";".join(parts) + "}"
+
+
+class _ReferenceText(str):
+    """A `{{__key__}}` reference that `${...}` was translated to, as opposed to a value."""
 
 
 def _find_matching_brace(text: str, start: int) -> int:
@@ -930,40 +935,15 @@ class OneDoc:
         # batched, and each was then rendered on its own by `_get_plot_markdown_from_db`, a fresh
         # headless Chrome per plot (~4 s each). It also took match offsets from the original text
         # and applied them to the desugared one.
-        import re as _re
-
         cache = getattr(self, "_desugared_md_cache", {})
         for mdf in self.md_files_main + self.md_files_app:
             md_str = cache.get(mdf.path) or mdf.read_original_file()
 
-            for m in _re.finditer(r"{{(.*)}}", md_str):
-                res = m.group(1)
-                key = res.split("|")[0] if "|" in res else res
-                key_clean = key[2:-2] if key.startswith("__") and key.endswith("__") else key
-
+            for ref in self._find_references(md_str, mdf):
                 # Only process database plot keys (keys with __ markers)
-                if not (key.startswith("__") and key.endswith("__")):
+                if not ref.is_db_key:
                     continue
-
-                # Get full reference including any annotation that follows
-                full_reference = m.group(0)
-                match_end = m.end()
-                remaining_str = md_str[match_end:]
-
-                # Check if there's a {plt:...} annotation following
-                if remaining_str.startswith("{plt:"):
-                    brace_depth = 0
-                    annotation_end = 0
-                    for i, char in enumerate(remaining_str):
-                        if char == "{":
-                            brace_depth += 1
-                        elif char == "}":
-                            brace_depth -= 1
-                            if brace_depth == 0:
-                                annotation_end = i + 1
-                                break
-                    if annotation_end > 0:
-                        full_reference += remaining_str[:annotation_end]
+                key_clean, full_reference = ref.name, ref.full
 
                 # Try to get plot data
                 plot_data = self.db_manager.get_plot(key_clean)
@@ -1063,82 +1043,40 @@ class OneDoc:
             md_file = mdf.path
             os.makedirs(mdf.new_file.parent, exist_ok=True)
             md_str = self._desugared_md_cache[mdf.path]
-            md_str_original = md_str
+            parts: list[str] = []
+            last = 0
 
-            import re as _re
-
-            _legacy_re = _re.compile(r"{{(.*)}}")
-            # Same code-span guard as paradoc.substitution.parser: a
-            # `{{__key__}}` inside backticks is doc-of-the-syntax, not a
-            # reference to substitute.
-            from paradoc.substitution.parser import _CODE_FENCE_RE, _CODE_SPAN_RE
-
-            _masked = [m.span() for m in _CODE_FENCE_RE.finditer(md_str_original)]
-            _masked += [m.span() for m in _CODE_SPAN_RE.finditer(md_str_original)]
-
-            def _in_code(start: int, end: int) -> bool:
-                return any(s <= start and end <= e for s, e in _masked)
-
-            for m in _legacy_re.finditer(md_str_original):
-                if _in_code(*m.span()):
-                    continue
-                res = m.group(1)
-                key = res.split("|")[0] if "|" in res else res
-                list_of_flags = res.split("|")[1:] if "|" in res else None
-                key_clean = key[2:-2] if key.startswith("__") and key.endswith("__") else key
+            for ref in self._find_references(md_str, mdf):
+                key_clean, full_reference = ref.name, ref.full
+                parts.append(md_str[last : ref.start])
+                last = ref.start + len(ref.raw)
 
                 # Check database first for table/plot keys (keys with __ markers)
-                if key.startswith("__") and key.endswith("__"):
+                if ref.is_db_key:
                     # Skip the deprecation warning when the legacy match was
                     # produced by our own ${...} → {{__key__}} desugar pass
                     # rather than the user's source. We test by substring
                     # against the pre-desugar text.
-                    raw_match = m.group(0)
                     pre = self._pre_desugar_md_cache.get(mdf.path, "")
-                    if raw_match in pre:
-                        self._warn_legacy_syntax(raw_match, md_str_original, mdf)
-                    # Get full reference including any annotation that follows
-                    full_reference = m.group(0)
-
-                    # Look ahead in the string to find annotation pattern
-                    match_end = m.end()
-                    remaining_str = md_str_original[match_end:]
-
-                    # Check if there's a {tbl:...} or {plt:...} annotation following
-                    if remaining_str.startswith("{tbl:") or remaining_str.startswith("{plt:"):
-                        # Find the matching closing brace by counting brace depth
-                        brace_depth = 0
-                        annotation_end = 0
-                        for i, char in enumerate(remaining_str):
-                            if char == "{":
-                                brace_depth += 1
-                            elif char == "}":
-                                brace_depth -= 1
-                                if brace_depth == 0:
-                                    annotation_end = i + 1
-                                    break
-
-                        if annotation_end > 0:
-                            full_reference += remaining_str[:annotation_end]
+                    if ref.raw in pre:
+                        self._warn_legacy_syntax(ref.raw, md_str, mdf)
 
                     # Try table substitution first
                     db_table_markdown = self._get_table_markdown_from_db(full_reference, key_clean)
                     if db_table_markdown is not None:
                         logger.info(f'Substituting table "{key_clean}" from database')
-                        new_str = db_table_markdown
                         # Replace both the variable and annotation if present
-                        replacement_str = full_reference
-                        md_str = md_str.replace(replacement_str, new_str, 1)
+                        parts.append(db_table_markdown)
+                        last = ref.start + len(full_reference)
                         continue
 
                     # Try plot substitution
                     db_plot_markdown = self._get_plot_markdown_from_db(full_reference, key_clean, mdf)
                     if db_plot_markdown != "":
                         logger.info(f'Substituting plot "{key_clean}" from database')
-                        new_str = db_plot_markdown
                         # Replace both the variable and annotation if present
-                        replacement_str = full_reference
-                        md_str = md_str.replace(replacement_str, new_str, 1)
+                        parts.append(db_plot_markdown)
+                        last = ref.start + len(full_reference)
                         continue
 
                 # Fall back to in-memory dictionaries
@@ -1149,7 +1087,7 @@ class OneDoc:
                 if tbl is not None:
                     tbl.md_instances.append(mdf)
                     # No longer need to pass use_table_var_substitution - using bookmark-based identification
-                    new_str = tbl.to_markdown(include_name_in_cell=False, flags=list_of_flags)
+                    new_str = tbl.to_markdown(include_name_in_cell=False, flags=ref.flags)
                 elif eq is not None:
                     eq.md_instances.append(mdf)
                     new_str = eq.to_latex()
@@ -1157,16 +1095,21 @@ class OneDoc:
                     new_str = str(variables)
                 else:
                     logger.error(f'key "{key_clean}" located in {md_file} has not been substituted')
-                    new_str = m.group(0)
+                    new_str = ref.raw
 
-                md_str = md_str.replace(m.group(0), new_str)
+                parts.append(new_str)
 
-            md_str = isolate_block_figures(md_str)
+            parts.append(md_str[last:])
+            md_str = isolate_block_figures("".join(parts))
 
             with open(mdf.build_file, "w", encoding="utf-8") as f:
                 f.write(md_str)
 
         self._remove_unused_plots()
+
+    def _find_references(self, md_str: str, mdf: MarkDownFile) -> Iterator[LegacyReference]:
+        """The `{{...}}` references of a desugared markdown file, not those in the values it got from `${...}`."""
+        return find_legacy_references(md_str, getattr(self, "_inserted_values", {}).get(mdf.path, ()))
 
     def _register_generated(self, registry: dict, key: str, entry: Table | Figure) -> None:
         """Enter a database table or plot in ``registry`` (`tables` or `figures`) for this preparation."""
@@ -1230,16 +1173,25 @@ class OneDoc:
 
         out: list[str] = []
         last = 0
+        length = 0
+        inserted: list[tuple[int, int]] = []  # where the values are, see _find_references
         for sub in find_substitutions(md_str):
             out.append(md_str[last : sub.span[0]])
+            length += len(out[-1])
             replacement = self._desugar_one_substitution(sub, mdf)
             if replacement is None:
                 logger.warning(f"Unresolved substitution ${{ {sub.reference} }} in {mdf.path}")
                 out.append(sub.raw)
             else:
                 out.append(replacement)
+                if not isinstance(replacement, _ReferenceText):
+                    inserted.append((length, length + len(replacement)))
+            length += len(out[-1])
             last = sub.span[1]
         out.append(md_str[last:])
+        if not hasattr(self, "_inserted_values"):
+            self._inserted_values = {}
+        self._inserted_values[mdf.path] = inserted
         return "".join(out)
 
     def _desugar_one_substitution(self, sub, mdf: MarkDownFile) -> Optional[str]:
@@ -1253,17 +1205,17 @@ class OneDoc:
 
         if self.db_manager.get_table(name) is not None:
             anno = _kwargs_to_table_anno_str(sub.kwargs)
-            return f"{{{{__{name}__}}}}{anno}"
+            return _ReferenceText(f"{{{{__{name}__}}}}{anno}")
 
         if self.db_manager.get_plot(name) is not None:
             anno = _kwargs_to_plot_anno_str(sub.kwargs)
-            return f"{{{{__{name}__}}}}{anno}"
+            return _ReferenceText(f"{{{{__{name}__}}}}{anno}")
 
         if name in self.tables:
-            return f"{{{{__{name}__}}}}"
+            return _ReferenceText(f"{{{{__{name}__}}}}")
 
         if name in self.equations:
-            return f"{{{{__{name}__}}}}"
+            return _ReferenceText(f"{{{{__{name}__}}}}")
 
         if name in self.variables:
             value = self.variables[name]
@@ -1504,12 +1456,12 @@ class OneDoc:
 
         if isinstance(result, TableView):
             anno = _kwargs_to_table_anno_str(result.display_kwargs)
-            return f"{{{{__{result.table_key}__}}}}{anno}"
+            return _ReferenceText(f"{{{{__{result.table_key}__}}}}{anno}")
 
         if isinstance(result, FigureView):
             if result.plot_key is not None:
                 anno = _kwargs_to_plot_anno_str(result.display_kwargs)
-                return f"{{{{__{result.plot_key}__}}}}{anno}"
+                return _ReferenceText(f"{{{{__{result.plot_key}__}}}}{anno}")
             if result.image_path is not None:
                 fig_id = result.figure_id or f"fig:{sub.name}_{sub.attr}"
                 cap = result.caption
