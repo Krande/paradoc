@@ -37,7 +37,7 @@ from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .pandoc_helper import ensure_pandoc_path
-from .utils import get_list_of_files
+from .utils import ImageNames, get_list_of_files
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
 # serve path (which imports paradoc.serve.cli) doesn't trigger it. Importers
@@ -868,6 +868,14 @@ class OneDoc:
         # Create images directory next to the markdown file
         images_dir_build = md_parent_dir / "images"
         images_dir_build.mkdir(parents=True, exist_ok=True)
+        # An image of the source folder with this name, which the document shows too, keeps it.
+        own = mdf.path.parent / "images" / plot_filename
+        if own.is_file() and any(
+            f"images/{plot_filename}" in md.read_original_file() for md in [*self.md_files_main, *self.md_files_app]
+        ):
+            names = ImageNames()
+            names.name(plot_filename, own)
+            plot_filename = pathlib.PurePosixPath(names.name(plot_filename, cache_png)).name
         plot_path = images_dir_build / plot_filename
 
         # Also save to dist dir for final output
