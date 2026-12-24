@@ -158,9 +158,10 @@ def test_images_are_made_absolute_and_cropped_of_empty_margins(tmp_path):
     # pillow is optional: without it trim_whitespace declines and images go in uncropped.
     Image = pytest.importorskip("PIL.Image")
 
+    from paradoc import OneDoc
     from paradoc.io.pdf.config import PdfExportConfig
 
-    src_dir = tmp_path / "build" / "01-app"
+    src_dir = tmp_path / "doc" / "00-main"
     src_dir.mkdir(parents=True)
     im = Image.new("RGB", (200, 100), "white")
     im.paste((255, 0, 0), (90, 40, 110, 60))  # a 20x20 block in a mostly-empty picture
@@ -169,18 +170,21 @@ def test_images_are_made_absolute_and_cropped_of_empty_margins(tmp_path):
     out = tmp_path / "dist"
     out.mkdir()
     md = "![A poster](poster.png){#fig:p}\n\n![remote](https://example.com/x.png)"
-    new = pdf_exporter.prepare_images(md, src_dir, out, PdfExportConfig())
-    path = re.search(r"\]\(([^)]+)\)\{#fig:p\}", new).group(1)
+    (src_dir / "main.md").write_text(md, encoding="utf-8")
+    one = OneDoc(src_dir.parent, work_dir=tmp_path / "work")
+    one.get_ast()
+
+    def sources(**config):
+        document = pdf_exporter.prepare_images(one, out, PdfExportConfig(**config))
+        return re.findall(r'\["([^"]+\.png)", "[^"]*"\]', document)
+
+    path, remote = sources()
     assert pathlib.Path(path).is_absolute() and "\\" not in path
     assert Image.open(path).size[0] < 40  # cropped to the block plus a little padding
-    assert "https://example.com/x.png" in new
+    assert remote == "https://example.com/x.png"
 
-    assert (
-        pdf_exporter.prepare_images(md, src_dir, out, PdfExportConfig(figure_trim_whitespace=False)).count(
-            (src_dir / "poster.png").as_posix()
-        )
-        == 1
-    )
+    path, remote = sources(figure_trim_whitespace=False)
+    assert pathlib.Path(path).name == "poster.png" and Image.open(path).size == (200, 100)
 
 
 def test_pdf_engine_falls_back_past_a_missing_xelatex(monkeypatch):

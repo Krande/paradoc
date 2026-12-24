@@ -10,7 +10,7 @@ import pypandoc
 
 from paradoc import OneDoc
 from paradoc.citation import FILTER_PATH as SHELF_CITATION_FILTER
-from paradoc.io.ast.exporter import ASTExporter
+from paradoc.io.images import FILE_COMMENT, ImageFinder, join_files
 from paradoc.numbering import crossref_args, crossref_filters
 from paradoc.utils import ImageNames, copy_figures_to_dist
 
@@ -20,7 +20,8 @@ _HEADING_ATTRS_RE = re.compile(r"\s*\{[^{}]*\}\s*$")
 #: What `_place_images` reads in the body: where the next markdown file starts, other comments (skipped),
 #: a footnote's reference and its text (pandoc moves the text to the end), and images.
 _IMAGE_SCAN_RE = re.compile(
-    r"""<!--\ paradoc-file:(?P<file>\d+)\ -->\n?
+    FILE_COMMENT.replace(" ", r"\ ")
+    + r"""
       | <!--.*?-->
       | \sid="fnref(?P<ref>\d+)"
       | <li\ id="fn(?P<note>\d+)"
@@ -91,14 +92,7 @@ class HTMLExporter:
         copied to ``dest_dir`` (default: the dist directory), which their paths are relative to."""
         one = self.one_doc
 
-        # A comment before each file but the first (a title block must stay first) tells the images' files.
-        texts = [md.read_built_file() for md in [*one.md_files_main, *one.md_files_app]]
-        texts = [f"<!-- paradoc-file:{i} -->\n\n{text}" if i else text for i, text in enumerate(texts)]
-        n_main = len(one.md_files_main)
-        md_main_str = "\n\n".join(texts[:n_main])
-        app_str = """\n\n\\appendix\n\n"""
-        md_app_str = "\n\n".join(texts[n_main:])
-        combined_str = md_main_str + app_str + md_app_str
+        combined_str = join_files(one)
 
         extra_args = [
             "-M2GB",
@@ -126,8 +120,7 @@ class HTMLExporter:
     def _place_images(self, body: str, dest_dir: pathlib.Path) -> str:
         """Copy every local image of ``body`` to ``dest_dir``, looked up beside the markdown file it comes
         from, and rewrite the reference only where :class:`ImageNames` gives the image another name."""
-        files = [*self.one_doc.md_files_main, *self.one_doc.md_files_app]
-        resolver = ASTExporter(self.one_doc)
+        finder = ImageFinder(self.one_doc)
         names = ImageNames()
         notes: dict[str, int] = {}
         current = 0
@@ -147,9 +140,7 @@ class HTMLExporter:
             path = urllib.parse.unquote(re.split("[?#]", src)[0])
             if re.match(r"[a-z][a-z0-9+.-]*:|/", src, re.IGNORECASE) or not path:
                 return m[0]
-            md = files[current]
-            origin = {"build_dir": str(md.build_file.parent), "source_dir": str(md.path.parent)}
-            file = resolver._resolve_image(origin, (path,))
+            file = finder.find(current, path)
             if file is None:
                 return m[0]
             name = names.name(path, file)
