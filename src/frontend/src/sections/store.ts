@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { DocManifest, SectionBundle } from '../ast/types'
+import { contentSections } from '../ast/contentSections'
 import {
   findPlot,
   findTable,
@@ -424,13 +425,11 @@ export async function loadStaticData(): Promise<{
   const manifest = await manifestRes.json() as DocManifest
 
   // `manifest.sections` lists every header H1..H6 for the outline /
-  // TOC, but only top-level (H1) headers get a `sections/<i>.json`
-  // bundle on disk — paradoc splits content by H1 only and numbers
-  // those bundles 0..N-1 contiguously. Fetch by H1 count rather than
-  // by manifest index so we don't issue dozens of 404s for every
-  // nested H2/H3.
-  const h1Count = manifest.sections.filter((s: any) => (s.level ?? 1) === 1).length
-  const numBundles = Math.max(h1Count, 1)
+  // TOC, but only the ones `contentSections` picks have a
+  // `sections/<i>.json` bundle on disk, numbered 0..N-1 contiguously.
+  // Fetch by their count rather than by manifest index so we don't
+  // issue dozens of 404s for every nested H2/H3.
+  const numBundles = Math.max(contentSections(manifest.sections).length, 1)
   const sections = await fetchSectionRun<SectionBundle>(numBundles, async (idx) => {
     const res = await fetch(`${basePath}sections/${idx}.json`, { cache: 'no-store' })
     if (!res.ok) {
