@@ -3,7 +3,7 @@
 
 export type PandocInline =
   | Str | Space | SoftBreak | LineBreak | Emph | Strong | Code | Link | Image | Span | Math
-  | Quoted | Superscript | Subscript | Strikeout | Underline | SmallCaps | Cite
+  | Quoted | Superscript | Subscript | Strikeout | Underline | SmallCaps | Cite | Note
 export type PandocBlock = Para | Plain | Figure | Header | BulletList | OrderedList | CodeBlock | BlockQuote | HorizontalRule | RawBlock | Div | Table
 
 // Attr can be in object form {id, classes, attributes} or array form [id, [classes], [[key, value], ...]]
@@ -40,6 +40,9 @@ export interface Underline { t: 'Underline'; c: PandocInline[] }
 export interface SmallCaps { t: 'SmallCaps'; c: PandocInline[] }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export interface Cite { t: 'Cite'; c: [any[], PandocInline[]] }
+
+// A footnote: its text stands where the text refers to it.
+export interface Note { t: 'Note'; c: PandocBlock[] }
 
 export interface Plain { t: 'Plain'; c: PandocInline[] }
 export interface Para { t: 'Para'; c: PandocInline[] }

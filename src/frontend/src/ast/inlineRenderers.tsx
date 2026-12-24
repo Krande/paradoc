@@ -4,6 +4,7 @@ import { attrs, resolveAssetUrl } from './utils'
 import { useDocId } from './context'
 import { authedFetch } from '../services/auth/oidc'
 import { isDocApiPath } from '../transport/docScope'
+import { NoteMark } from './noteRenderers'
 import { revealElement, scrollToHeading } from '../components/readerNav'
 
 // KaTeX (~265 KB of script, plus its stylesheet) is loaded the first time a formula renders, not
@@ -138,6 +139,22 @@ export function AsyncImage({ src, alt, title, className, imgAttrs }: {
   )
 }
 
+/** The plain text of inline elements, for an image's alternative text. Notes are left out. */
+function inlineText(xs: PandocInline[]): string {
+  return xs.map((x) => {
+    switch (x.t) {
+      case 'Str': return x.c
+      case 'Space': case 'SoftBreak': case 'LineBreak': return ' '
+      case 'Code': case 'Math': return x.c[1]
+      case 'Quoted': return x.c[0].t === 'SingleQuote' ? `‘${inlineText(x.c[1])}’` : `“${inlineText(x.c[1])}”`
+      case 'Link': case 'Image': case 'Span': case 'Cite': return inlineText(x.c[1])
+      case 'Emph': case 'Strong': case 'Superscript': case 'Subscript':
+      case 'Strikeout': case 'Underline': case 'SmallCaps': return inlineText(x.c)
+      default: return ''
+    }
+  }).join('')
+}
+
 /**
  * Render inline elements (text, emphasis, links, images, etc.)
  */
@@ -208,7 +225,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
       case 'Image': {
         const [a, alt, [src, title]] = x.c
         const imgAttrs = attrs(a)
-        out.push(<AsyncImage key={i} imgAttrs={imgAttrs} src={src} alt={String(renderInlines(alt))} title={title} className={'max-w-full ' + (imgAttrs.className || '')} />)
+        out.push(<AsyncImage key={i} imgAttrs={imgAttrs} src={src} alt={inlineText(alt)} title={title} className={'max-w-full ' + (imgAttrs.className || '')} />)
         break
       }
       case 'Span': {
@@ -233,6 +250,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
       case 'SmallCaps': out.push(<span key={i} style={{ fontVariant: 'small-caps' }}>{renderInlines((x as any).c)}</span>); break
       // Cite: [citations, inlines] -- the inlines are the citation as written, e.g. "[@smith, p. 3]".
       case 'Cite': out.push(<React.Fragment key={i}>{renderInlines((x as any).c[1])}</React.Fragment>); break
+      case 'Note': out.push(<NoteMark key={i} note={x} />); break
       case 'Math': {
         // Math: c = [{t: 'InlineMath'|'DisplayMath'}, latex_string]
         const [mathType, latex] = (x as any).c
