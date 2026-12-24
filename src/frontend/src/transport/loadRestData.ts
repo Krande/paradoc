@@ -7,6 +7,7 @@
 // 3D blobs continue to flow through `RESTTransport` lazily.
 
 import type { DocManifest, SectionBundle } from '../ast/types'
+import { contentSections } from '../ast/contentSections'
 import type { TableData } from '../sections/store'
 import { bulkPlotSource, fetchSectionRun } from '../sections/dataSources'
 import type { PlotIndexEntry, PlotSourceSpec } from '../sections/dataSources'
@@ -58,11 +59,10 @@ export async function loadRestData(apiBase: string, docId: string): Promise<Load
   const manifest = (await manifestRes.json()) as DocManifest
 
   // `manifest.sections` is every header H1..H6 (for outline / TOC),
-  // but only H1s get their own `sections/<idx>.json` bundle on disk
-  // — paradoc splits content by H1 only and numbers those bundles
-  // 0..N-1 contiguously. Fetched in parallel; a failure ends the run.
-  const h1Count = manifest.sections.filter((s) => (s.level ?? 1) === 1).length
-  const numBundles = Math.max(h1Count, 1)
+  // but only the ones `contentSections` picks have a
+  // `sections/<idx>.json` bundle on disk, numbered 0..N-1
+  // contiguously. Fetched in parallel; a failure ends the run.
+  const numBundles = Math.max(contentSections(manifest.sections).length, 1)
   const [sections, plots, tables] = await Promise.all([
     fetchSectionRun<SectionBundle>(numBundles, async (idx) => {
       const res = await authedFetch(joinUrl(apiBase, `${docPath}/sections/${idx}`), {

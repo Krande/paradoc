@@ -11,7 +11,7 @@ export interface HeadingNumbering {
  *
  * Rules:
  * - Regular sections: 1, 1.1, 1.1.1, etc.
- * - Appendix sections: A, A.1, A.1.1, etc. with "APPENDIX " prefix
+ * - Appendix sections, from the first level 1 heading: A, A.1, A.1.1, etc. with "APPENDIX " prefix
  *
  * @param sections All sections from the manifest
  * @returns Map of section id to heading numbering
@@ -25,13 +25,12 @@ export function calculateHeadingNumbers(sections: SectionMeta[]): Map<string, He
   let inAppendix = false
 
   for (const section of sections) {
-    const isAppendix = section.isAppendix === true
     const level = section.level
 
-    // Check if we're transitioning into appendix
-    if (isAppendix && !inAppendix) {
-      inAppendix = true
-    }
+    // The appendix letter counts level 1 headings, so lettering starts at the first of them. Lower
+    // headings of the appendix before it go on with the regular numbers, as in the HTML export.
+    if (section.isAppendix === true && level === 1) inAppendix = true
+    const isAppendix = section.isAppendix === true && inAppendix
 
     // Use appropriate counter array
     const counters = isAppendix ? appendixCounters : regularCounters
