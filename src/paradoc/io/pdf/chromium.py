@@ -533,7 +533,7 @@ class ChromiumPdfExporter:
 
         one, cfg = self.one_doc, self.config
         copy_figures_to_dist(one, out_dir)
-        body = HTMLExporter(one).render_body(extra_pandoc_args=(mathml_arg(),))
+        body = HTMLExporter(one).render_body(extra_pandoc_args=(mathml_arg(),), dest_dir=out_dir)
         body, headings = number_headings(body, max_level=max(3, cfg.toc_depth))
         body = layout_tables(body, cfg.table_col_widths, cfg.table_short_cell_chars)
         crop = out_dir / "_pdf_images" if cfg.figure_trim_whitespace else None
