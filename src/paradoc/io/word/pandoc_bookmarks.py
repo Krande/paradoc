@@ -29,6 +29,9 @@ from paradoc.config import logger
 
 #: An identifier given in an attribute block: ``{#fig:trends}``, ``{#tbl:x .class key=value}``.
 _ATTR_ID = re.compile(r"\{[^{}\n]*?#([^\s{}]+)")
+#: An identifier given as a quoted attribute, in HTML or a fenced div: ``<div id="fig:group">``,
+#: ``::: {id='fig:group'}``.
+_QUOTED_ID = re.compile(r"""(?<=[\s{])id=(["'])([^"'\s]+)\1""")
 #: A citation-style reference: ``@fig:trends``, ``[@eq:basic; @eq:derived]``. The key must end
 #: in a word character, as pandoc drops trailing punctuation from a key.
 _CITE_ID = re.compile(r"(?<![\w@])@(\w(?:[\w:.#$%&+?<>~/-]*\w)?)")
@@ -46,8 +49,9 @@ def pandoc_bookmark_name(identifier: str) -> str:
 
 
 def identifiers_in_markdown(text: str) -> set[str]:
-    """Every identifier ``text`` declares (``{#id}``) or references (``@id``)."""
-    return set(_ATTR_ID.findall(text)) | set(_CITE_ID.findall(text))
+    """Every identifier ``text`` declares (``{#id}``, ``id="id"``) or references (``@id``)."""
+    quoted = {m.group(2) for m in _QUOTED_ID.finditer(text)}
+    return quoted | set(_ATTR_ID.findall(text)) | set(_CITE_ID.findall(text))
 
 
 def restore_pandoc_bookmark_names(docx_path: str | os.PathLike, identifiers: Iterable[str]) -> int:
