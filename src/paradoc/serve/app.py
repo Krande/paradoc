@@ -17,9 +17,8 @@ import logging
 import os
 import sys
 import threading
-import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -363,21 +362,24 @@ def create_app(
     # Lazy plot loading. The reader fetches the small plot index at load and one plot's figure
     # when it goes interactive, instead of the whole `plots.json`. Bundles published before the
     # per-plot split have only `plots.json`: parse it once and serve the index and the single
-    # figures out of that, cached briefly so a reader opening several plots does not refetch and
-    # reparse a multi-megabyte file for each.
-    _bulk_plot_cache: "OrderedDict[tuple[str, str], tuple[float, dict]]" = OrderedDict()
+    # figures out of that, cached so a reader opening several plots does not refetch and reparse a
+    # multi-megabyte file for each. An entry counts only while the stored file has the tag it had
+    # before it was read. So an upload or a delete, from any process and also during a read, never
+    # leaves old plots behind.
+    _bulk_plot_cache: "OrderedDict[tuple[str, str], tuple[str, dict]]" = OrderedDict()
     _bulk_plot_lock = threading.Lock()
-    _BULK_PLOT_TTL_S = 120.0
     _BULK_PLOT_MAX = 4
 
     def _bulk_plots(doc_id: str, scope: Scope) -> Optional[dict]:
         ck = (scope.prefix(), doc_id)
-        now = time.monotonic()
+        tag = doc_store.get_static_file_tag(doc_id, "plots.json", scope=scope)
         with _bulk_plot_lock:
             hit = _bulk_plot_cache.get(ck)
-            if hit is not None and now - hit[0] < _BULK_PLOT_TTL_S:
-                _bulk_plot_cache.move_to_end(ck)
-                return hit[1]
+            if hit is not None:
+                if hit[0] == tag:
+                    _bulk_plot_cache.move_to_end(ck)
+                    return hit[1]
+                del _bulk_plot_cache[ck]
         data = doc_store.get_static_plots_bytes(doc_id, scope=scope)
         if data is None:
             return None
@@ -387,8 +389,10 @@ def create_app(
             return None
         if not isinstance(plots, dict):
             return None
+        if tag is None:
+            return plots
         with _bulk_plot_lock:
-            _bulk_plot_cache[ck] = (now, plots)
+            _bulk_plot_cache[ck] = (tag, plots)
             _bulk_plot_cache.move_to_end(ck)
             while len(_bulk_plot_cache) > _BULK_PLOT_MAX:
                 _bulk_plot_cache.popitem(last=False)
@@ -559,8 +563,18 @@ def create_app(
             },
         )
 
+    class _ClosingStreamingResponse(StreamingResponse):
+        """Closes its source when the answer ends, also when the client left or nothing was sent."""
+
+        async def __call__(self, scope, receive, send) -> None:
+            async with aclosing(self.body_iterator):
+                await super().__call__(scope, receive, send)
+
     async def _get_3d_blob(doc_id: str, key: str, scope: Scope, request: Request):
-        meta = doc_store.get_three_d_meta(doc_id, key, scope=scope)
+        try:
+            meta = await run_in_threadpool(doc_store.get_three_d_meta, doc_id, key, scope=scope)
+        except FileNotFoundError:
+            meta = None
         if meta is None:
             raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
 
@@ -569,13 +583,14 @@ def create_app(
         if inm and inm.strip('"') == meta.sha256:
             return Response(status_code=304, headers={"ETag": f'"{meta.sha256}"'})
 
-        async def gen():
+        # Open before the answer starts: a missing file is a 404, not a 200 that breaks off.
+        try:
             stream = await doc_store.open_binary(doc_id, key, scope=scope)
-            async for chunk in stream:
-                yield chunk
+        except (KeyError, FileNotFoundError, PermissionError):
+            raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
 
-        return StreamingResponse(
-            gen(),
+        return _ClosingStreamingResponse(
+            stream,
             media_type="model/gltf-binary",
             headers={
                 "Content-Length": str(meta.size),
@@ -1176,7 +1191,7 @@ def create_app(
         _static_dir = Path(static_dir).resolve()
 
         @app.get("/{full_path:path}")
-        async def spa_fallback(full_path: str):
+        def spa_fallback(full_path: str):
             # Try the literal file first (e.g. assets/foo.js); fall back
             # to index.html for any unknown path so client-side routes
             # resolve. The API routes above the mount win their paths
