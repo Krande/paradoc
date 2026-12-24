@@ -67,6 +67,7 @@ def test_only_paradocs_own_entries_are_cleared_for_another_source(tmp_path):
     (work / "own.txt").write_text("keep")
     (work / "own").mkdir()
     (work / "own" / "data.db").write_text("keep")
+    one.db_manager.close()  # Windows does not delete an open file
 
     OneDoc(_source(tmp_path / "b"), work_dir=work, clean_build_dir=False)
 
@@ -207,7 +208,9 @@ def test_a_database_that_was_set_aside_and_put_back_is_kept_again(tmp_path):
 @pytest.mark.parametrize("change", ["other source", "source database"])
 def test_a_database_placed_in_a_used_work_directory_is_kept(tmp_path, change):
     a, work = _source(tmp_path / "a"), tmp_path / "work"
-    OneDoc(a, work_dir=work).db_manager.add_table(_table("tbl", "added"))
+    one = OneDoc(a, work_dir=work)
+    one.db_manager.add_table(_table("tbl", "added"))
+    one.db_manager.close()  # Windows does not replace an open file
     _write_db(work / "data.db", _table("tbl", "placed"))
     for _ in range(2):
         assert "placed" in _text(OneDoc(a, work_dir=work))
