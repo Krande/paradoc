@@ -5,7 +5,8 @@ import json
 import mimetypes
 import os
 import pathlib
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+import urllib.parse
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Tuple
 
 import pypandoc
 
@@ -107,6 +108,70 @@ def _resolve_beside_markdown(img_info: Dict[str, Any], variants) -> "pathlib.Pat
             if candidate.is_file():
                 return candidate
     return None
+
+
+def _plain_text(inlines: List[Any]) -> str:
+    """The text of Pandoc inline elements, in dict form (``{"t": "Str", "c": ...}``) or list form
+    (``["Str", ...]``). Footnotes and raw markup are left out."""
+    parts: List[str] = []
+    for item in inlines or []:
+        if isinstance(item, dict):
+            t, c = item.get("t"), item.get("c")
+        elif isinstance(item, list) and item:
+            t, c = item[0], item[1] if len(item) > 1 else None
+        else:
+            continue
+        if t == "Str":
+            parts.append(c)
+        elif t in ("Space", "SoftBreak", "LineBreak"):
+            parts.append(" ")
+        elif t in ("Code", "Math"):
+            parts.append(c[1])
+        elif t == "Quoted":
+            parts.append(("‘{}’" if c[0]["t"] == "SingleQuote" else "“{}”").format(_plain_text(c[1])))
+        elif t in ("Link", "Image", "Span", "Cite"):
+            parts.append(_plain_text(c[1]))
+        elif t in ("Emph", "Strong", "Underline", "Strikeout", "Superscript", "Subscript", "SmallCaps"):
+            parts.append(_plain_text(c))
+    return "".join(parts)
+
+
+def _walk_images(node: Any, source: Dict[str, Any] | None = None) -> Iterator[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Every Image element under a Pandoc AST node, in document order, with its source file context.
+
+    Goes through all content, whatever element it is in (table cells, captions, links, definitions ...).
+    Only top-level blocks have a source context (_map_blocks_to_sources), so what is nested takes its parent's.
+    """
+    if isinstance(node, list):
+        for item in node:
+            yield from _walk_images(item, source)
+    elif isinstance(node, dict):
+        source = node.get("_paradoc_source") or source
+        if node.get("t") == "Image":
+            yield node, source or {}
+        else:
+            yield from _walk_images(node.get("c"), source)
+
+
+def _replace_definition_lists(node: Any) -> None:
+    """Turn every DefinitionList under a Pandoc AST node, in place, into Divs: the terms, and the
+    definitions indented below them. The web reader has no renderer for the list, and leaves it out."""
+    if isinstance(node, list):
+        for item in node:
+            _replace_definition_lists(item)
+    elif isinstance(node, dict):
+        _replace_definition_lists(node.get("c"))
+        if node.get("t") == "DefinitionList":
+            blocks: List[Any] = []
+            for term, definitions in node["c"]:
+                blocks.append({"t": "Para", "c": term})
+                blocks.extend({"t": "Div", "c": [["", ["ml-6"], []], definition]} for definition in definitions)
+            node.update(t="Div", c=[["", ["definition-list"], []], blocks])
+
+
+def _image_path(src: str) -> str:
+    """The file path an image reference names: pandoc percent-encodes it (a space is ``%20``)."""
+    return urllib.parse.unquote(src.removeprefix("./"))
 
 
 class ASTExporter:
@@ -225,28 +290,8 @@ class ASTExporter:
 
     @staticmethod
     def _header_text(inlines: List[Any]) -> str:
-        # Extract plain text from a list of Pandoc inline elements (supports list- and dict-form)
-        parts: List[str] = []
-        for item in inlines or []:
-            # Dict-form: {"t": "Str", "c": "Text"} or {"t": "Space"}
-            if isinstance(item, dict):
-                t = item.get("t")
-                if t == "Str":
-                    c = item.get("c")
-                    if isinstance(c, str):
-                        parts.append(c)
-                elif t == "Space":
-                    parts.append(" ")
-                # Ignore other inline types for title extraction
-                continue
-            # List-form: ["Str", "Text"] or ["Space"]
-            if isinstance(item, list) and item:
-                t = item[0]
-                if t == "Str" and len(item) >= 2 and isinstance(item[1], str):
-                    parts.append(item[1])
-                elif t == "Space":
-                    parts.append(" ")
-        return "".join(parts).strip()
+        """A heading's text for the outline: every word the reader shows, without the formatting."""
+        return _plain_text(inlines).strip()
 
     def slice_sections(self, ast: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """
@@ -256,11 +301,15 @@ class ASTExporter:
         Returns (manifest, section_bundles)
         - manifest: { docId, sections: [{ id, title, level, index, isAppendix }] } - includes ALL headers
         - section_bundles: list of { section: meta, doc: { blocks: [...] } } - split by H1 only
+
+        Blocks before the first H1 open the first section's bundle, ahead of its heading: the reader fetches
+        one bundle per H1 of the manifest and numbers the chapters by them, so they can't have their own.
         """
         blocks = ast.get("blocks") or ast.get("pandoc-api-version") and ast.get("blocks")
         # Some Pandoc versions wrap under {"blocks": ...}; ensure we have a list
         if not isinstance(blocks, list):
             blocks = ast.get("blocks", [])
+        _replace_definition_lists(blocks)
 
         # Section bundles: split by H1 for content delivery
         sections: List[Dict[str, Any]] = []
@@ -286,12 +335,14 @@ class ASTExporter:
             )
 
         for blk in blocks:
+            other_format = False  # raw markup the reader can't show, the \appendix marker included
             # Check for \appendix marker in RawBlock
             if isinstance(blk, dict) and blk.get("t") == "RawBlock":
                 try:
                     content = blk.get("c", [])
                     if isinstance(content, list) and len(content) >= 2:
                         raw_text = content[1]
+                        other_format = not str(content[0]).startswith("html")
                         if isinstance(raw_text, str) and "\\appendix" in raw_text:
                             in_appendix = True
                 except Exception:
@@ -348,16 +399,16 @@ class ASTExporter:
             # H1 headers create new section bundles
             if level == 1:
                 # Finish previous
-                push_current()
-                current = []
+                if current_meta is not None:
+                    push_current()
+                    current = []
                 section_index += 1
                 # Reuse the header metadata we just added
                 current_meta = all_headers[-1].copy()
                 current_meta["index"] = section_index  # Section bundle index (different from header index)
 
             # Accumulate blocks into current H1 section bundle
-            if current_meta is None:
-                # Before first H1, skip content (optional: could create a preface section)
+            if other_format and current_meta is None:
                 continue
             current.append(blk)
 
@@ -421,62 +472,6 @@ class ASTExporter:
     # -------------------------------
     # Image embedding utilities
     # -------------------------------
-    def _extract_image_paths(self, blocks: List[Any]) -> List[str]:
-        """Recursively extract all image paths from Pandoc blocks."""
-        image_paths = []
-
-        def extract_from_inlines(inlines: List[Any]):
-            for inline in inlines or []:
-                if isinstance(inline, dict) and inline.get("t") == "Image":
-                    try:
-                        # Image: c = [Attr, [alt inlines], [src, title]]
-                        content = inline.get("c", [])
-                        if isinstance(content, list) and len(content) >= 3:
-                            src_info = content[2]
-                            if isinstance(src_info, list) and len(src_info) >= 1:
-                                src = src_info[0]
-                                if isinstance(src, str) and not src.startswith(("http://", "https://", "data:")):
-                                    image_paths.append(src)
-                    except Exception:
-                        pass
-
-        def extract_from_blocks(blks: List[Any]):
-            for blk in blks or []:
-                if not isinstance(blk, dict):
-                    continue
-
-                t = blk.get("t")
-                c = blk.get("c", [])
-
-                # Handle different block types that might contain images
-                if t == "Para" or t == "Plain":
-                    extract_from_inlines(c)
-                elif t == "Figure":
-                    # Figure: c = [Attr, caption, content_blocks]
-                    if isinstance(c, list) and len(c) >= 3:
-                        content_blocks = c[2]
-                        extract_from_blocks(content_blocks)
-                elif t == "Div":
-                    # Div: c = [Attr, blocks]
-                    if isinstance(c, list) and len(c) >= 2:
-                        extract_from_blocks(c[1])
-                elif t == "BulletList" or t == "OrderedList":
-                    # Lists contain list of block lists
-                    if t == "BulletList" and isinstance(c, list):
-                        for item in c:
-                            if isinstance(item, list):
-                                extract_from_blocks(item)
-                    elif t == "OrderedList" and isinstance(c, list) and len(c) >= 2:
-                        items = c[1]
-                        for item in items:
-                            if isinstance(item, list):
-                                extract_from_blocks(item)
-                elif t == "BlockQuote":
-                    extract_from_blocks(c)
-
-        extract_from_blocks(blocks)
-        return list(set(image_paths))  # Remove duplicates
-
     def _embed_images_in_bundle(self, bundle: Dict[str, Any], names: ImageNames) -> Dict[str, Dict[str, str]]:
         """
         Extract image paths from bundle and return embedded image data.
@@ -502,10 +497,9 @@ class ASTExporter:
             img_path = img_info["path"]
 
             try:
-                # Normalize path: remove leading ./ if present
-                normalized_path = img_path.replace("./", "", 1) if img_path.startswith("./") else img_path
+                path = _image_path(img_path)
 
-                resolved_path = self._resolve_image(img_info, (img_path, normalized_path))
+                resolved_path = self._resolve_image(img_info, (path, img_path))
                 if resolved_path is None:
                     continue
 
@@ -516,8 +510,8 @@ class ASTExporter:
                 b64_data = base64.b64encode(img_data).decode("ascii")
                 mime_type = mimetypes.guess_type(str(resolved_path))[0] or "application/octet-stream"
 
-                # Store with normalized path (without ./)
-                name = names.name(normalized_path, resolved_path)
+                # The reader looks the image up by the exact text of its reference
+                name = names.name(path, resolved_path)
                 embedded_images[name] = {"data": b64_data, "mimeType": mime_type}
                 img_info["target"][0] = name
 
@@ -573,76 +567,22 @@ class ASTExporter:
             logger.warning(f"Could not find image file: {variants[0]} (referenced from {where})")
         return None
 
-    def _extract_images_with_source(self, blocks: List[Any]) -> List[Dict[str, str]]:
+    def _extract_images_with_source(self, blocks: List[Any]) -> List[Dict[str, Any]]:
         """
-        Recursively extract all image paths from Pandoc blocks along with their source file context.
+        Extract the local image paths from Pandoc blocks along with their source file context.
         Returns list of dicts with 'path', 'source_dir' and 'build_dir' keys, and 'target': the Image's own
         ``[src, title]`` list, to rewrite the path in place.
         """
-        images_with_context = []
-
-        def extract_from_inlines(inlines: List[Any], source_info: Dict[str, Any]):
-            for inline in inlines or []:
-                if isinstance(inline, dict) and inline.get("t") == "Image":
-                    try:
-                        # Image: c = [Attr, [alt inlines], [src, title]]
-                        content = inline.get("c", [])
-                        if isinstance(content, list) and len(content) >= 3:
-                            src_info = content[2]
-                            if isinstance(src_info, list) and len(src_info) >= 1:
-                                src = src_info[0]
-                                if isinstance(src, str) and not src.startswith(("http://", "https://", "data:")):
-                                    images_with_context.append(
-                                        {
-                                            "path": src,
-                                            "target": src_info,
-                                            "source_dir": source_info.get("source_dir"),
-                                            "build_dir": source_info.get("build_dir"),
-                                        }
-                                    )
-                    except Exception:
-                        pass
-
-        def extract_from_blocks(blks: List[Any], inherited: Dict[str, Any] | None = None):
-            for blk in blks or []:
-                if not isinstance(blk, dict):
-                    continue
-
-                # Source file context: only top-level blocks are annotated (_map_blocks_to_sources), so a
-                # block nested in a Figure / Div / list takes its parent's.
-                source_info = blk.get("_paradoc_source") or inherited or {}
-
-                t = blk.get("t")
-                c = blk.get("c", [])
-
-                # Handle different block types that might contain images
-                if t == "Para" or t == "Plain":
-                    extract_from_inlines(c, source_info)
-                elif t == "Figure":
-                    # Figure: c = [Attr, caption, content_blocks]
-                    if isinstance(c, list) and len(c) >= 3:
-                        content_blocks = c[2]
-                        extract_from_blocks(content_blocks, source_info)
-                elif t == "Div":
-                    # Div: c = [Attr, blocks]
-                    if isinstance(c, list) and len(c) >= 2:
-                        extract_from_blocks(c[1], source_info)
-                elif t == "BulletList" or t == "OrderedList":
-                    # Lists contain list of block lists
-                    if t == "BulletList" and isinstance(c, list):
-                        for item in c:
-                            if isinstance(item, list):
-                                extract_from_blocks(item, source_info)
-                    elif t == "OrderedList" and isinstance(c, list) and len(c) >= 2:
-                        items = c[1]
-                        for item in items:
-                            if isinstance(item, list):
-                                extract_from_blocks(item, source_info)
-                elif t == "BlockQuote":
-                    extract_from_blocks(c, source_info)
-
-        extract_from_blocks(blocks)
-        return images_with_context
+        return [
+            {
+                "path": image["c"][2][0],
+                "target": image["c"][2],
+                "source_dir": source.get("source_dir"),
+                "build_dir": source.get("build_dir"),
+            }
+            for image, source in _walk_images(blocks)
+            if not image["c"][2][0].startswith(("http://", "https://", "data:"))
+        ]
 
     # -------------------------------
     # WebSocket streaming
@@ -1321,7 +1261,8 @@ class ASTExporter:
 
         ``standalone=False`` is the REST bundle, ``output_dir`` being ``<bundle>/static``. The docstore
         answers a request for ``<rel>`` from ``<bundle>/files/<rel>``, then from ``<bundle>/static/<rel>``,
-        and the reader leaves a leading ``files/`` out of the request.
+        and the reader leaves a leading ``files/`` out of the request. There the reader percent-encodes the
+        reference itself; otherwise it uses it as a URL, so the bundle holds it encoded.
         """
         import shutil
 
@@ -1330,21 +1271,26 @@ class ASTExporter:
         for bundle in sections:
             for img_info in self._extract_images_with_source(bundle.get("doc", {}).get("blocks", [])):
                 src = img_info["path"].removeprefix("./")
-                resolved = self._resolve_image(img_info, (img_info["path"], src))
+                file_path = _image_path(src)
+                resolved = self._resolve_image(img_info, (file_path, src))
                 if resolved is None:
                     skipped += 1
                     continue
 
-                path, stored = src, None
+                path, stored = file_path, None
                 if not standalone:
-                    path = src.removeprefix("files/")
+                    src = file_path
+                    path = file_path.removeprefix("files/")
                     stored = output_dir.parent / "files" / path
                     if stored.is_file():
                         names.name(path, stored)  # the docstore finds this one first
                 name = names.name(path, resolved)
                 # A kept path is the same URL across rebuilds: version it by content, so a changed
                 # image is a new URL to every cache (the hashed `_images/` names already are).
-                img_info["target"][0] = name if name != path else f"{src}?v={_content_hash(resolved)}"
+                if name == path:
+                    img_info["target"][0] = f"{src}?v={_content_hash(resolved)}"
+                else:
+                    img_info["target"][0] = urllib.parse.quote(name) if standalone else name
                 if name == path and stored is not None and stored.is_file():
                     continue
 
