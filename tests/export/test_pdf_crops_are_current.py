@@ -18,8 +18,13 @@ RED, GREEN = (255, 0, 0), (0, 255, 0)
 
 
 def _latex(src, out, padding):
-    text = prepare_images("![A](pic.png)", src, out, PdfExportConfig(figure_trim_padding=padding))
-    return pathlib.Path(re.search(r"\]\(([^)]+)\)", text).group(1))
+    main = src / "doc" / "00-main"
+    main.mkdir(parents=True, exist_ok=True)
+    (main / "main.md").write_text("![A](../../pic.png)\n", encoding="utf-8")
+    one = OneDoc(main.parent, work_dir=src / "work")
+    one.get_ast()
+    text = prepare_images(one, out, PdfExportConfig(figure_trim_padding=padding))
+    return pathlib.Path(urllib.request.url2pathname(re.search(r'"([^"]+/_pdf_images/[^"]+)"', text).group(1)))
 
 
 def _chromium(src, out, padding):
