@@ -108,3 +108,21 @@ class TestFindSubstitutions:
         text = "before ${x.y} after"
         sub = next(find_substitutions(text))
         assert text[sub.span[0] : sub.span[1]] == "${x.y}"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "- item\n\n  ```bash\n  ${X:-y}\n  ```",
+        "1. item\n\n    ~~~\n    ${ a }\n    ~~~",
+        "```\n${ a }\n`````",
+        "```\n    ```\n${ a }\n```",
+    ],
+)
+def test_fenced_code_is_not_parsed(code):
+    """Also when the block is indented, or its last line is longer than its first."""
+    assert [s.name for s in find_substitutions(f"{code}\n\n${{ b }}\n")] == ["b"]
+
+
+def test_text_after_an_empty_fenced_block_is_parsed():
+    assert [s.name for s in find_substitutions("```\n```\n\n${ a }\n\n```\n${ b }\n```\n")] == ["a"]
