@@ -42,9 +42,12 @@ _SUBSTITUTION_RE = re.compile(r"\$\{([^}]*)\}")
 # — substitutions inside these are documentation, not references, and
 # parsing them would surface as `SubstitutionError` whenever the doc
 # describes the syntax itself. Match conservatively: same-line backticks
-# for spans, multi-line for fences.
+# for spans, multi-line for fences. A fence can be indented, as in a list, and its last line can be longer
+# than its first.
 _CODE_SPAN_RE = re.compile(r"(?P<ticks>`+)(?:(?!\n).)*?(?P=ticks)")
-_CODE_FENCE_RE = re.compile(r"^(`{3,}|~{3,}).*?\n.*?\n\1\s*$", re.MULTILINE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(
+    r"^([ \t]*)(`{3,}|~{3,})[^`\n]*\n(?:.*?\n)??(?:\1)? {0,3}\2[`~]*\s*$", re.MULTILINE | re.DOTALL
+)
 
 # Quick header pattern: `name`, `name.attr`. Anything after this is args+fmt.
 _HEADER_RE = re.compile(
