@@ -126,6 +126,20 @@ class _Word:
                 yield el.text.split()[1]
 
 
+def _equation_parts(body: str) -> list[str]:
+    """The HTML of each labelled equation: a span around a span, or around MathML in newer pandoc versions."""
+    parts = re.findall(r'<span\s+id="eq:[^"]*">(.*?)</(?:span|math)></span>', body, re.S)
+    assert len(parts) == len(re.findall(r'\sid="eq:', body)), f"an equation is in a form not known here: {body}"
+    return parts
+
+
+def _equation_number(text: str) -> str:
+    """The number an equation's text ends with: "a = b (1.1)", or in MathML's TeX source "a = b\\qquad{(1.1)}"."""
+    match = re.search(r"\(([\w.]+)\)\}?$", text)
+    assert match, f"no number at the end of the equation {text!r}"
+    return match.group(1)
+
+
 def _export(one):
     """The document's (captions, equation numbers, references) in DOCX and in HTML."""
     one.compile("doc", export_format="docx", update_docx_with_com=False)
@@ -137,8 +151,7 @@ def _export(one):
         return _norm(html.unescape(re.sub(r"<[^>]+>", "", xml)))
 
     captions = [text(c) for c in re.findall(r"<(?:fig)?caption[^>]*>(.*?)</(?:fig)?caption>", body, re.S)]
-    spans = re.findall(r'<span id="eq:[^"]*">(.*?)</span></span>', body, re.S)
-    equations = [re.search(r"\(([\w.]+)\)$", text(s)).group(1) for s in spans]
+    equations = [_equation_number(text(part)) for part in _equation_parts(body)]
     references = [text(a) for a in re.findall(r'<a\s+href="#(?:tbl|fig|eq):[^"]*"[^>]*>(.*?)</a>', body, re.S)]
     # Word's bookmark holds "Eq. 1.1"; pandoc-crossref's link reads "eq. 1.1".
     references = [re.sub(r"^eq\.", "Eq.", r) for r in references]
