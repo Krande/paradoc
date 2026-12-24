@@ -40,6 +40,16 @@ def test_identifiers_in_markdown():
     assert "example.com" not in ids
 
 
+def test_identifiers_in_quoted_attributes():
+    md = (
+        '<div id="fig:group">\n\n</div>\n\n'
+        "<div class='wide' id='fig:single'>\n\n</div>\n\n"
+        '::: {id="fig:fenced" .wide}\n:::\n\n'
+        '<div data-id="fig:data" class="id=fig:class">\n\n</div>\n'
+    )
+    assert identifiers_in_markdown(md) == {"fig:group", "fig:single", "fig:fenced"}
+
+
 def _docx(path, body):
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("[Content_Types].xml", "<Types/>")

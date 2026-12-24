@@ -1,0 +1,118 @@
+"""Which file an image of the document shows.
+
+The exports join the markdown files into one document, in which a relative path no longer tells whose it is:
+two files can use one path for two images. A comment before each file keeps track of that through pandoc, which
+alone decides what is an image, and each is looked up beside the markdown file it stands in.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import urllib.parse
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+
+import pypandoc
+
+from paradoc.io.ast.exporter import ASTExporter
+from paradoc.numbering import label_chapters, number_headings
+
+if TYPE_CHECKING:
+    from paradoc import OneDoc
+
+#: The comment before each markdown file but the first, with the file's index.
+FILE_COMMENT = r"<!-- paradoc-file:(?P<file>\d+) -->\n?"
+
+_FILE_COMMENT_RE = re.compile(FILE_COMMENT)
+#: A URL. One letter before the colon is a Windows drive.
+_URL_RE = re.compile(r"[a-z][a-z0-9+.-]+:", re.IGNORECASE)
+
+
+def join_files(one: OneDoc) -> str:
+    """The built markdown of all files as one text, a comment before each file but the first (a title
+    block must stay first) and ``\\appendix`` before the appendices."""
+    texts = [md.read_built_file() for md in [*one.md_files_main, *one.md_files_app]]
+    texts = [f"<!-- paradoc-file:{i} -->\n\n{text}" if i else text for i, text in enumerate(texts)]
+    n_main = len(one.md_files_main)
+    return "\n\n".join(texts[:n_main]) + "\n\n\\appendix\n\n" + "\n\n".join(texts[n_main:])
+
+
+class ImageFinder:
+    """Finds the file of an image by its path and the index of the markdown file it stands in."""
+
+    def __init__(self, one: OneDoc) -> None:
+        self._files = [*one.md_files_main, *one.md_files_app]
+        self._resolver = ASTExporter(one)
+
+    def find(self, index: int, *paths: str) -> pathlib.Path | None:
+        """The file that the first of ``paths`` to exist names, or None (with a warning)."""
+        md = self._files[index]
+        origin = {"build_dir": str(md.build_file.parent), "source_dir": str(md.path.parent)}
+        return self._resolver._resolve_image(origin, paths)
+
+
+def read_document(
+    one: OneDoc,
+    prepare_image: Callable[[pathlib.Path], pathlib.Path] = lambda file: file,
+    heading_numbers: bool = False,
+) -> str:
+    """The document as pandoc's JSON, every local image an absolute path to what ``prepare_image`` makes of its
+    file.
+
+    Its chapters are labelled (and with ``heading_numbers`` its headings numbered) as by the first of
+    :func:`~paradoc.numbering.crossref_filters`, so only pandoc-crossref has to follow, without a process for the
+    other.
+    """
+    ast = json.loads(
+        # Without verify_format, which starts pandoc once more only to list its formats.
+        pypandoc.convert_text(
+            join_files(one), "json", format="markdown", extra_args=["+RTS", "-K64m", "-RTS"], verify_format=False
+        )
+    )
+    finder = ImageFinder(one)
+    current = 0
+
+    def is_file_comment(node: dict) -> bool:
+        """Whether the raw ``node`` is only the comment before a file, which is then the current one."""
+        nonlocal current
+        kind, text = node["c"]
+        found = _FILE_COMMENT_RE.findall(text) if kind == "html" else None
+        if not found:
+            return False
+        current = int(found[-1])
+        node["c"][1] = _FILE_COMMENT_RE.sub("", text)
+        return not node["c"][1].strip()
+
+    def walk(items: Iterable[Any]) -> None:
+        comments = []
+        for item in items:
+            if isinstance(item, dict):
+                kind, content = item.get("t"), item.get("c")
+                if kind in ("RawBlock", "RawInline"):
+                    if is_file_comment(item):
+                        comments.append(item)
+                elif isinstance(content, (list, dict)):
+                    walk(content if isinstance(content, list) else content.values())
+                    if kind == "Image":
+                        place(content[2])
+            elif isinstance(item, list):
+                walk(item)
+        for comment in comments:
+            items.remove(comment)
+
+    def place(target: list[str]) -> None:
+        # Percent-encoded, as pandoc does it for a space. A name may hold a "?" or "#" too.
+        src = target[0]
+        paths = [urllib.parse.unquote(path) for path in (src, re.split("[?#]", src)[0]) if path]
+        file = finder.find(current, *paths) if paths and not _URL_RE.match(src) else None
+        if file is not None:
+            target[0] = urllib.parse.quote(prepare_image(file.resolve()).as_posix(), safe="/:")
+
+    walk(ast["meta"].values())
+    walk(ast["blocks"])
+    if one.chapter_numbering or heading_numbers:
+        label_chapters(ast)
+    if heading_numbers:
+        number_headings(ast)
+    return json.dumps(ast, ensure_ascii=False)
