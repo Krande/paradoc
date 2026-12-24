@@ -212,8 +212,9 @@ class MarkDownFile:
             return f.read()
 
     def get_variables(self):
-        key_re = re.compile(r"{{(.*)}}")
-        return key_re.finditer(self.read_original_file())
+        from paradoc.substitution.legacy import LEGACY_REFERENCE_RE
+
+        return LEGACY_REFERENCE_RE.finditer(self.read_original_file())
 
     def get_figures(self):
         regx = re.compile(r"(?:!\[(?P<caption>.*?)\]\((?P<file_path>.*?)\)(?:{#fig:(?P<reference>.*?)}|))")
