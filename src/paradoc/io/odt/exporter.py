@@ -11,8 +11,8 @@ import pathlib
 import pypandoc
 
 from paradoc import OneDoc
-from paradoc.io.pdf.exporter import prepare_images
-from paradoc.numbering import NUMBER_HEADINGS_ARGS, crossref_args, crossref_filters
+from paradoc.io.images import read_document
+from paradoc.numbering import crossref_args
 from paradoc.utils import copy_figures_to_dist
 
 #: Text width of pandoc's default ODT page: US Letter less its 1 in margins.
@@ -58,20 +58,16 @@ class OdtExporter:
 
         copy_figures_to_dist(one, out_dir)
 
-        def built(md) -> str:
-            return prepare_images(md.read_built_file(), md.build_file.parent, out_dir)
-
-        # The raw LaTeX \appendix marker, as in the HTML and PDF: the numbering filter letters the
-        # headings after it ("Appendix A", "A.1", "Figure A.1"); the ODT writer then drops it.
-        md_main_str = "\n\n".join(built(md) for md in one.md_files_main)
-        md_app_str = "\n\n".join(built(md) for md in one.md_files_app)
-        combined_str = md_main_str + "\n\n\\appendix\n\n" + md_app_str if md_app_str else md_main_str
+        # pandoc's ODT writer cannot number headings: the numbers are written into them, letters after the raw
+        # LaTeX \appendix marker ("Appendix A", "A.1", "Figure A.1"), which the writer then drops.
+        document = read_document(one, heading_numbers=True)
 
         pypandoc.convert_text(
-            combined_str,
+            document,
             one.FORMATS.ODT,
             outputfile=str(dest_file),
-            format="markdown",
+            format="json",
+            verify_format=False,
             extra_args=[
                 "-M2GB",
                 "+RTS",
@@ -80,9 +76,7 @@ class OdtExporter:
                 f"--resource-path={out_dir}",
                 f"--metadata-file={one.metadata_file}",
                 *crossref_args(one.chapter_numbering),
-                # pandoc's ODT writer cannot number headings: the filter writes the numbers in.
-                *NUMBER_HEADINGS_ARGS,
             ],
-            filters=[*crossref_filters(one.chapter_numbering, number_headings=True), str(image_width_filter(out_dir))],
+            filters=["pandoc-crossref", str(image_width_filter(out_dir))],
         )
         print(f'Successfully exported ODT to "{dest_file}"')
