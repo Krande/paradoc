@@ -172,6 +172,24 @@ import shutil
 shutil.rmtree(cache_dir, ignore_errors=True)
 ```
 
+## Task Cache (`src/paradoc/tasks/cache.py`)
+
+Results of `@task` functions have a cache of their own, in `<doc_root>/.paradoc-cache`. A cell is reused
+only when all of this is unchanged:
+
+- the source of the task and of the functions and classes it uses (comments and whitespace are free);
+- the values of the module-level and closure variables that code reads, also as `module.NAME`;
+- its fanout values, its `version_probe`, its `depends_on`, and the cells upstream of it.
+
+Of installed packages, the source of the functions used and `module@version` count, not their settings.
+
+A value without a stable hash (an open file, a generator, a connection) or a `version_probe` that raises
+means the cell and those downstream of it are rebuilt every time. A warning names the task and the variable:
+make the object inside the function instead, or pass in the plain values it is made from.
+
+Not seen: `getattr(obj, name)()`, names imported inside a function, environment variables, and the content of
+files. Return what identifies them from `version_probe`, or list the functions in `depends_on`.
+
 ## Performance Benefits
 
 ### Image Encoding

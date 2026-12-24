@@ -8,7 +8,14 @@ Layout:
         <hex_key>.meta    # JSON sidecar (kwargs, version_probe, parent_key)
 
 The hex_key is sha256(qualname + ast_source_hash + canonical_kwargs +
-version_probe + parent_key + depends_on_hashes).
+version_probe + parent_key + depends_on_hashes). `ast_source_hash` covers
+the code a task runs and the values that code reads; `source_hash.py`
+says exactly what.
+
+A stale result is worse than a slow build: when a value has no stable hash
+or a version_probe raises, the cell gets a key that is used once
+(`CacheKey.cacheable` is False). It is rebuilt every time, and so is every
+cell downstream of it.
 
 Why parent_key recursively: a cell's identity isn't just "this task with
 these kwargs"; it's "this task with these kwargs, fed the result of *that
@@ -29,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +44,7 @@ from typing import Any, Optional
 
 from .models import TaskFn
 from .serializers import PickleSerializer, Serializer
-from .source_hash import ast_source_hash
+from .source_hash import UnstableValueError, ast_source_hash
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +59,8 @@ class CacheKey:
 
     qualname: str
     digest: bytes
+    cacheable: bool = True
+    """False when the inputs could not all be hashed: the digest is random and never found again."""
 
     @property
     def hex(self) -> str:
@@ -66,7 +76,7 @@ def compute_cache_key(
     *,
     parent_key: Optional[CacheKey] = None,
     upstream_keys: Optional[list[CacheKey]] = None,
-    ast_hash_memo: Optional[dict[int, bytes]] = None,
+    ast_hash_memo: Optional[dict[int, Optional[bytes]]] = None,
 ) -> CacheKey:
     """Construct a stable cache key for a single cell.
 
@@ -83,32 +93,38 @@ def compute_cache_key(
     validates that they're mutually exclusive at decoration time.
 
     `ast_hash_memo` is an optional dict the runner passes in to avoid
-    re-hashing the same TaskFn across many fanout cells. The per-task
-    cost dominates total cache-key construction.
+    re-hashing the same TaskFn and its `depends_on` across many fanout
+    cells. The per-task cost dominates total cache-key construction. None
+    in it means "cannot be hashed".
+
+    The key is not `cacheable` when the task reads a value that cannot be
+    hashed, when its version_probe raises, or when an upstream key is not.
     """
     h = hashlib.sha256()
     h.update(task.qualname.encode())
 
-    if ast_hash_memo is not None and id(task) in ast_hash_memo:
-        h.update(ast_hash_memo[id(task)])
+    memo = ast_hash_memo if ast_hash_memo is not None else {}
+    cacheable = True
+    if id(task) not in memo:
+        try:
+            memo[id(task)] = b"".join(ast_source_hash(fn, owner=task) for fn in (task, *task.depends_on))
+        except UnstableValueError as exc:
+            logger.warning(f"{task.qualname}: {exc}; its cells are rebuilt every time")
+            memo[id(task)] = None
+    source_hash = memo[id(task)]
+    if source_hash is None:
+        cacheable = False
     else:
-        ast_h = ast_source_hash(task)
-        if ast_hash_memo is not None:
-            ast_hash_memo[id(task)] = ast_h
-        h.update(ast_h)
+        h.update(source_hash)
 
     h.update(_canonical_kwargs(kwargs))
 
     if task.version_probe is not None:
         try:
-            v = task.version_probe(kwargs)
+            h.update(str(task.version_probe(kwargs)).encode())
         except Exception as exc:  # noqa: BLE001 — version probes shouldn't kill the build
-            logger.warning(f"version_probe for {task.qualname} raised {exc!r}; folding exc class instead")
-            v = type(exc).__name__
-        h.update(str(v).encode())
-
-    for dep in task.depends_on:
-        h.update(ast_source_hash(dep))
+            logger.warning(f"version_probe for {task.qualname} raised {exc!r}; the cell is rebuilt")
+            cacheable = False
 
     if parent_key is not None:
         h.update(parent_key.digest)
@@ -118,7 +134,11 @@ def compute_cache_key(
         for uk in sorted(upstream_keys, key=lambda k: k.digest):
             h.update(uk.digest)
 
-    return CacheKey(qualname=task.qualname, digest=h.digest())
+    if not all(key.cacheable for key in (parent_key, *(upstream_keys or ())) if key is not None):
+        cacheable = False
+    if not cacheable:
+        h.update(os.urandom(32))
+    return CacheKey(qualname=task.qualname, digest=h.digest(), cacheable=cacheable)
 
 
 def _canonical_kwargs(kwargs: dict[str, Any]) -> bytes:
