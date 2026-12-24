@@ -534,6 +534,8 @@ def create_app(
         )
 
     def _get_file(doc_id: str, rel_path: str, scope: Scope):
+        # An image's `?v=<hash>` in the section JSON arrives percent-encoded, as part of the path.
+        rel_path = rel_path.partition("?v=")[0]
         data = doc_store.get_file_bytes(doc_id, rel_path, scope=scope)
         if data is None:
             raise HTTPException(status_code=404, detail=f"file not found: {rel_path!r}")

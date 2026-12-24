@@ -71,6 +71,20 @@ b64_data = base64.b64encode(img_data).decode("ascii")
 image_cache.set_embedded_image(image_path, b64_data, mime_type)
 ```
 
+### Rendered plots and cropped images
+
+Two more kinds of file are reused between builds. Both are named by what decides the picture, not by a
+time, so an existing file is always the right one:
+
+- **Plot pictures** (`{work_dir}/.paradoc_cache/rendered_plots/{key}_{width}x{height}_{hash}.png`, from
+  `OneDoc._plot_png`). The hash is of the finished Plotly figure, the plotly version and its export defaults.
+  The picture of a custom plot function is rendered again in every build, once per build.
+- **Images cropped for a PDF** (`_pdf_images/{hash}.png` beside the PDF, from
+  `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes and the crop padding.
+
+They are written under a temporary name and moved into place when complete, and those the current build does
+not use are deleted.
+
 ## Integration Points
 
 ### ASTExporter (`src/paradoc/io/ast/exporter.py`)
@@ -117,6 +131,9 @@ self.image_cache.set_embedded_image(resolved_path, b64_data, mime_type)
 ├── {hash1}.hash         # Content hash validation
 ├── {hash2}.pkl
 ├── {hash2}.hash
+├── rendered_plots/
+│   ├── {key}_{width}x{height}_{hash}.png
+│   └── ...
 └── images/
     ├── {image_hash1}.json
     ├── {image_hash2}.json
@@ -146,6 +163,8 @@ self.image_cache.set_embedded_image(resolved_path, b64_data, mime_type)
 
 1. **Images**: Invalidated when file modification time or size changes
 2. **Documents**: Invalidated when content hash changes (based on source files)
+3. **Plot pictures**: Rendered again when the figure, its size or the plotly version changes; custom plot functions in every build
+4. **Cropped images**: Cropped again when the image's content or the padding changes
 
 ### Manual Invalidation
 
@@ -171,6 +190,24 @@ Or programmatically:
 import shutil
 shutil.rmtree(cache_dir, ignore_errors=True)
 ```
+
+## Task Cache (`src/paradoc/tasks/cache.py`)
+
+Results of `@task` functions have a cache of their own, in `<doc_root>/.paradoc-cache`. A cell is reused
+only when all of this is unchanged:
+
+- the source of the task and of the functions and classes it uses (comments and whitespace are free);
+- the values of the module-level and closure variables that code reads, also as `module.NAME`;
+- its fanout values, its `version_probe`, its `depends_on`, and the cells upstream of it.
+
+Of installed packages, the source of the functions used and `module@version` count, not their settings.
+
+A value without a stable hash (an open file, a generator, a connection) or a `version_probe` that raises
+means the cell and those downstream of it are rebuilt every time. A warning names the task and the variable:
+make the object inside the function instead, or pass in the plain values it is made from.
+
+Not seen: `getattr(obj, name)()`, names imported inside a function, environment variables, and the content of
+files. Return what identifies them from `version_probe`, or list the functions in `depends_on`.
 
 ## Performance Benefits
 

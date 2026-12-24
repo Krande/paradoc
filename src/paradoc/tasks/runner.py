@@ -10,10 +10,10 @@ The Runner is the single piece of orchestration code in paradoc.tasks. It:
 4. Stores results keyed by Cell identity so downstream tasks +
    TaskHandle.cells() lookups can read them.
 
-Scope kept narrow for the v0 cut: no cache (Q4), no subprocess isolation
-(Q8 Option B is enabled by the executor swap, not the runner), no
-version_probe folding (waits for the cache phase that needs it). What it
-does ship is the seam every later feature plugs into.
+With a TaskCache, a cell whose key is known is not run: `cache.py` and
+`source_hash.py` say what the key covers. Keys are computed here, in the
+controlling process, whichever executor runs the cell. Subprocess isolation
+is the executor's part, not the runner's.
 
 Filter-side wiring (`Filter.task = TaskHandle(...)`) reads from the
 runner via `runner.cells_for(task, **filter_coords)`. There's no
@@ -82,8 +82,8 @@ class Runner:
         self._results: dict[int, Any] = {}
         # id(Cell) -> CacheKey (populated lazily, top-down, only if cache set)
         self._cache_keys: dict[int, CacheKey] = {}
-        # id(TaskFn) -> bytes (ast hash memo, reused across all cells of a task)
-        self._ast_hash_memo: dict[int, bytes] = {}
+        # id(TaskFn) -> source hash, None if it has none (memo, reused across all cells of a task)
+        self._ast_hash_memo: dict[int, Optional[bytes]] = {}
         # qualname -> Optional[str] (memoized ctx-parameter discovery)
         self._ctx_param_memo: dict[str, Optional[str]] = {}
         self._expanded = False
@@ -259,8 +259,8 @@ class Runner:
         """Execute every cell in topological order. Returns qualname -> results.
 
         If a TaskCache is wired, each cell's result is keyed via
-        `compute_cache_key` (Q4 Option C — AST source hash + call-graph
-        walk + parent_key + version_probe). Cache hits short-circuit the
+        `compute_cache_key` (source of the task and the code it calls, the
+        values that code reads, kwargs, parent_key, version_probe). Cache hits short-circuit the
         executor entirely; misses run normally and write back.
         """
         self.expand()
@@ -324,6 +324,8 @@ class Runner:
         return True
 
     def _cache_put(self, cell: Cell, result: Any) -> None:
+        if not self._cache_keys[id(cell)].cacheable:
+            return  # nothing would ever find it again
         parent_key = self._cache_keys.get(id(cell.parent)) if cell.parent is not None else None
         version_probe_val: Optional[str] = None
         if cell.task.version_probe is not None:

@@ -49,9 +49,10 @@ def dataframe_to_table_data(
 
         columns.append(TableColumn(name=str(col_name), data_type=data_type))
 
-    # Extract cells
+    # Extract cells. A row is stored under its position, not its index label: labels may be
+    # out of order, repeated or not integers, and the rows are read back sorted by row_index.
     cells = []
-    for row_idx, row in df.iterrows():
+    for row_idx, (_, row) in enumerate(df.iterrows()):
         for col_name in df.columns:
             cell_value = row[col_name]
             # Handle NaN values
@@ -59,7 +60,7 @@ def dataframe_to_table_data(
                 cell_value = ""
             cells.append(
                 TableCell(
-                    row_index=int(row_idx) if isinstance(row_idx, (int, float)) else len(cells) // len(df.columns),
+                    row_index=row_idx,
                     column_name=str(col_name),
                     value=cell_value,
                 )
@@ -81,6 +82,19 @@ def dataframe_to_table_data(
         show_index_default=show_index,
         default_sort=default_sort_config,
     )
+
+
+#: What a cell of a bool column can hold: the database stores every value as text.
+_BOOL_TEXTS = {"true": True, "1": True, "false": False, "0": False}
+_EMPTY_TEXTS = {"", "none", "nan", "<na>"}
+
+
+def _restore_bool(value: Any) -> Any:
+    """The bool a stored cell stands for, None for an empty cell, and any other value as it is."""
+    text = str(value).strip().lower()
+    if text in _EMPTY_TEXTS:
+        return None
+    return _BOOL_TEXTS.get(text, value)
 
 
 def table_data_to_dataframe(table_data: TableData) -> pd.DataFrame:
@@ -119,10 +133,9 @@ def table_data_to_dataframe(table_data: TableData) -> pd.DataFrame:
             except Exception:
                 pass
         elif col.data_type == "bool":
-            try:
-                df[col.name] = df[col.name].astype(bool)
-            except Exception:
-                pass
+            values = [_restore_bool(v) for v in df[col.name]]
+            all_bools = all(isinstance(v, bool) for v in values)
+            df[col.name] = pd.Series(values, index=df.index, dtype=bool if all_bools else object)
 
     return df
 
