@@ -24,7 +24,9 @@ def main(
     source_dir: str,
     report_name: str,
     auto_open: bool = typer.Option(False, help="Open the compiled document when done."),
-    work_dir: str = typer.Option("temp", help="Directory the build is written to."),
+    work_dir: str = typer.Option(
+        "temp", help="Directory the build is written to; cleared of the previous build when that was of another source."
+    ),
     export_format: str = typer.Option("docx", help="Output format: docx, pdf, html or odt."),
 ) -> None:
     """Compile a OneDoc bundle from a source directory (invoked as `paradoc paradoc paradoc ...`).

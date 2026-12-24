@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from .models import (
     PlotData,
@@ -17,28 +18,53 @@ from .models import (
     ThreeDData,
 )
 
+# Where the rows of a key are: {table: its key column}, by the table that lists the keys.
+_ROWS = {
+    "tables": {
+        "tables": "key",
+        "table_columns": "table_key",
+        "table_cells": "table_key",
+        "table_sort_config": "table_key",
+        "table_filter_config": "table_key",
+    },
+    "plots": {"plots": "key"},
+    "three_d": {"three_d": "key"},
+}
+
 
 class DbManager:
     """Manages SQLite database for tables and plots."""
 
-    def __init__(self, db_path: str | Path = "paradoc_data.db"):
+    def __init__(
+        self,
+        db_path: str | Path = "paradoc_data.db",
+        on_create: Optional[Callable[[sqlite3.Connection], None]] = None,
+    ):
         """
         Initialize database manager.
 
         Args:
             db_path: Path to SQLite database file
+            on_create: Called with the connection when the file did not exist and is created
         """
         self.db_path = Path(db_path)
+        self._on_create = on_create
         self.connection: Optional[sqlite3.Connection] = None
         self._initialized = False
+        # See `registering`.
+        self._origin: Optional[str] = None
+        self._registered: set[tuple[str, str, str]] = set()
 
     def _init_db(self):
         """Initialize database schema. Only called when data is written."""
         if self._initialized:
             return
 
+        created = not self.db_path.exists()
         self.connection = sqlite3.connect(str(self.db_path))
         self.connection.row_factory = sqlite3.Row
+        if created and self._on_create is not None:
+            self._on_create(self.connection)
 
         cursor = self.connection.cursor()
 
@@ -160,6 +186,78 @@ class DbManager:
             self.connection.row_factory = sqlite3.Row
             self._initialized = True
 
+    @contextmanager
+    def registering(self, origin: str):
+        """Note the rows added inside the block as registered by ``origin``.
+
+        Such rows last only as long as ``origin`` registers them again in each build
+        (`drop_unregistered`). Rows added outside of a block stay until they are deleted.
+        """
+        self._origin = origin
+        try:
+            yield
+        finally:
+            self._origin = None
+
+    def drop_unregistered(self, origin: str, source_db: Optional[Path] = None) -> None:
+        """Delete the rows ``origin`` registered earlier and has not registered again since the last call.
+
+        A row of ``source_db`` that the deleted one had replaced is put back.
+        """
+        registered = {(kind, key) for by, kind, key in self._registered if by == origin}
+        self._registered = {row for row in self._registered if row[0] != origin}
+        self._ensure_connection()
+        if self.connection is None or not self._has("registered_rows"):
+            return
+        rows = self.connection.execute("SELECT kind, key FROM registered_rows WHERE origin = ?", (origin,)).fetchall()
+        stale = [(kind, key) for kind, key in rows if (kind, key) not in registered]
+        if not stale:
+            return
+        for kind, key in stale:
+            self._delete(kind, key)
+        if source_db is not None and Path(source_db).is_file():
+            with DbManager(source_db) as source:
+                source._ensure_connection()
+                for kind, key in stale:
+                    get, add = {
+                        "tables": (source.get_table, self.add_table),
+                        "plots": (source.get_plot, self.add_plot),
+                        "three_d": (source.get_three_d, self.add_three_d),
+                    }[kind]
+                    row = get(key) if source._has(kind) else None
+                    if row is not None:
+                        add(row)
+
+    def forget_registered(self) -> None:
+        """Make every row one that stays, whatever registered it."""
+        self._ensure_connection()
+        if self.connection is not None and self._has("registered_rows"):
+            self.connection.execute("DELETE FROM registered_rows")
+            self.connection.commit()
+
+    def _has(self, table: str) -> bool:
+        found = self.connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,))
+        return found.fetchone() is not None
+
+    def _note_origin(self, cursor: sqlite3.Cursor, kind: str, key: str) -> None:
+        """Note who registers the row being added; one added by anything else is no longer the origin's."""
+        if self._origin is not None:
+            cursor.execute(
+                "CREATE TABLE IF NOT EXISTS registered_rows (kind TEXT, key TEXT, origin TEXT, PRIMARY KEY (kind, key))"
+            )
+            cursor.execute("INSERT OR REPLACE INTO registered_rows VALUES (?, ?, ?)", (kind, key, self._origin))
+            self._registered.add((self._origin, kind, key))
+        elif self._has("registered_rows"):
+            cursor.execute("DELETE FROM registered_rows WHERE kind = ? AND key = ?", (kind, key))
+
+    def _delete(self, kind: str, key: str) -> None:
+        cursor = self.connection.cursor()
+        for table, column in _ROWS[kind].items():
+            cursor.execute(f"DELETE FROM {table} WHERE {column} = ?", (key,))
+        if self._has("registered_rows"):
+            cursor.execute("DELETE FROM registered_rows WHERE kind = ? AND key = ?", (kind, key))
+        self.connection.commit()
+
     def add_table(self, table_data: TableData) -> None:
         """
         Add or update a table in the database.
@@ -186,9 +284,12 @@ class DbManager:
             ),
         )
 
-        # Delete existing columns and cells for this table
-        cursor.execute("DELETE FROM table_columns WHERE table_key = ?", (table_data.key,))
-        cursor.execute("DELETE FROM table_cells WHERE table_key = ?", (table_data.key,))
+        self._note_origin(cursor, "tables", table_data.key)
+
+        # Delete what an earlier table of this key left: columns, cells, sort and filter
+        for table, column in _ROWS["tables"].items():
+            if table != "tables":
+                cursor.execute(f"DELETE FROM {table} WHERE {column} = ?", (table_data.key,))
 
         # Insert columns
         for column in table_data.columns:
@@ -333,9 +434,7 @@ class DbManager:
         if self.connection is None:
             return
 
-        cursor = self.connection.cursor()
-        cursor.execute("DELETE FROM tables WHERE key = ?", (key,))
-        self.connection.commit()
+        self._delete("tables", key)
 
     def add_plot(self, plot_data: PlotData) -> None:
         """
@@ -364,6 +463,7 @@ class DbManager:
                 json.dumps(plot_data.metadata),
             ),
         )
+        self._note_origin(cursor, "plots", plot_data.key)
         self.connection.commit()
 
     def get_plot(self, key: str) -> Optional[PlotData]:
@@ -470,9 +570,7 @@ class DbManager:
         if self.connection is None:
             return
 
-        cursor = self.connection.cursor()
-        cursor.execute("DELETE FROM plots WHERE key = ?", (key,))
-        self.connection.commit()
+        self._delete("plots", key)
 
     # ---------------- 3D figure assets ----------------
 
@@ -498,6 +596,7 @@ class DbManager:
                 json.dumps(three_d.metadata),
             ),
         )
+        self._note_origin(cursor, "three_d", three_d.key)
         self.connection.commit()
 
     def get_three_d(self, key: str) -> Optional[ThreeDData]:
@@ -535,15 +634,14 @@ class DbManager:
         self._ensure_connection()
         if self.connection is None:
             return
-        cursor = self.connection.cursor()
-        cursor.execute("DELETE FROM three_d WHERE key = ?", (key,))
-        self.connection.commit()
+        self._delete("three_d", key)
 
     def close(self):
         """Close database connection."""
         if self.connection:
             self.connection.close()
             self.connection = None
+            self._initialized = False
 
     def __enter__(self):
         """Context manager entry."""
