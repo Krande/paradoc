@@ -248,6 +248,33 @@ def trim_whitespace(src: pathlib.Path, dest: pathlib.Path, padding: float) -> bo
     return True
 
 
+def cropped_image(src: pathlib.Path, crop_dir: pathlib.Path, padding: float) -> pathlib.Path:
+    """The copy of ``src`` in ``crop_dir`` cropped to its content, or ``src`` itself if there is nothing to crop.
+
+    Named by the image's content and the padding, so a copy that exists is the right one. Written under
+    another name first: an interrupted crop leaves no copy to reuse.
+    """
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(f"{padding}|".encode() + src.read_bytes()).hexdigest()[:16]
+    cropped = crop_dir / f"{digest}{src.suffix.lower()}"
+    if not cropped.is_file():
+        partial = crop_dir / f"partial-{cropped.name}"
+        if not trim_whitespace(src, partial, padding):
+            return src
+        os.replace(partial, cropped)
+    return cropped
+
+
+def remove_unused_crops(crop_dir: pathlib.Path, text: str) -> None:
+    """Delete the files in ``crop_dir`` whose name is not in ``text``, the document about to be printed."""
+    for file in crop_dir.glob("*"):
+        if file.name not in text:
+            try:
+                file.unlink(missing_ok=True)
+            except OSError:  # e.g. open in a viewer on Windows; never used again either way
+                pass
+
+
 def prepare_images(
     md_text: str, md_dir: pathlib.Path, out_dir: pathlib.Path, cfg: PdfExportConfig | None = None
 ) -> str:
@@ -270,11 +297,7 @@ def prepare_images(
         if not path.is_file():
             return m.group(0)
         if cfg is not None and cfg.figure_trim_whitespace and path.suffix.lower() in _TRIMMABLE:
-            crop_dir.mkdir(parents=True, exist_ok=True)
-            digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:16]
-            cropped = crop_dir / f"{digest}{path.suffix.lower()}"
-            if cropped.is_file() or trim_whitespace(path, cropped, cfg.figure_trim_padding):
-                path = cropped
+            path = cropped_image(path, crop_dir, cfg.figure_trim_padding)
         return f"{m.group(1)}{path.as_posix()}{m.group(3)}"
 
     return _IMAGE_RE.sub(replace, md_text)
@@ -299,6 +322,7 @@ class PdfExporter:
         app_str = """\n\n\\appendix\n\n"""
         md_app_str = "\n".join(built(md) for md in one.md_files_app)
         combined_str = md_main_str + app_str + md_app_str
+        remove_unused_crops(out_dir / "_pdf_images", combined_str)
 
         engine = resolve_pdf_engine()
         try:

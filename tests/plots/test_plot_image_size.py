@@ -45,6 +45,5 @@ def test_batch_render_uses_plot_size(tmp_path):
     if one.db_manager.connection:
         one.db_manager.connection.close()
 
-    png = one.work_dir / ".paradoc_cache" / "rendered_plots" / "wide_1100x780.png"
-    assert png.exists()
+    (png,) = (one.work_dir / ".paradoc_cache" / "rendered_plots").glob("wide_1100x780_*.png")
     assert _png_size(png) == (1100, 780)

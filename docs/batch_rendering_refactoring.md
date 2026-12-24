@@ -73,7 +73,7 @@ The batch approach should be significantly faster when rendering multiple plots 
 ## Backward Compatibility
 
 - ✅ All existing functionality preserved
-- ✅ Cache mechanism unchanged
+- ✅ Unchanged plots are not rendered again (see [the caching system](caching_system.md))
 - ✅ API unchanged (`max_workers` parameter kept for compatibility but not used)
 - ✅ Fallback to individual rendering if batch fails
 
