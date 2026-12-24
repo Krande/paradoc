@@ -195,10 +195,12 @@ async def list_user_projects(pool: asyncpg.Pool, user_id: str) -> list[Project]:
 
 
 async def is_project_member(pool: asyncpg.Pool, *, project_id: str, user_id: str) -> bool:
+    """Whether the user is a member of the project; nobody is of an archived one."""
     row = await pool.fetchrow(
         """
-        SELECT 1 FROM project_members
-        WHERE project_id = $1::uuid AND user_id = $2::uuid
+        SELECT 1 FROM project_members m
+        JOIN projects p ON p.id = m.project_id
+        WHERE m.project_id = $1::uuid AND m.user_id = $2::uuid AND p.archived_at IS NULL
         """,
         project_id,
         user_id,
