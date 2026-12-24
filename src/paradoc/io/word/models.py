@@ -47,6 +47,7 @@ class DocXTableRef:
     is_appendix: bool = False
     document_index: int = None
     actual_bookmark_name: str = None  # Store the actual Word-style bookmark name
+    keep_caption_runs: bool = False  # The caption paragraph's own runs are the caption, without its number
 
     def is_complete(self) -> bool:
         """Check if all required document elements are present."""
@@ -88,7 +89,7 @@ class DocXTableRef:
         rebuild_caption(
             self.docx_caption,
             "Table",
-            self.table_ref.caption,
+            None if self.keep_caption_runs else self.table_ref.caption,
             is_appendix,
             restart_caption_numbering,
             chapter_numbering=chapter_numbering,
@@ -156,6 +157,7 @@ class DocXFigureRef:
     is_appendix: bool = False
     document_index: int = None
     actual_bookmark_name: str = None  # Store the actual Word-style bookmark name
+    keep_caption_runs: bool = False  # The caption paragraph's own runs are the caption, without its number
 
     def format_figure(
         self,
@@ -181,7 +183,7 @@ class DocXFigureRef:
         rebuild_caption(
             self.docx_caption,
             "Figure",
-            self.figure_ref.caption,
+            None if self.keep_caption_runs else self.figure_ref.caption,
             is_appendix,
             restart_caption_numbering,
             chapter_numbering=chapter_numbering,

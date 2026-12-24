@@ -13,17 +13,27 @@ Key Features:
 
 import random
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+import pandas as pd
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 
+from paradoc.common import Figure, Table
 from paradoc.config import logger
 
-from .fields import create_ref_field_runs, create_text_run
+from .captions import strip_caption_number
+from .fields import create_ref_field_runs, create_text_run, split_run
 from .utils import iter_block_items
+
+
+def _label_of(reference: Optional[str]) -> str:
+    """The bare label in a reference as OneDoc stores it: "a" for "a", "fig:a" and "a width=50%"."""
+    return ((reference or "").removeprefix("fig:").split() or [""])[0]
 
 
 class ReferenceType(Enum):
@@ -398,19 +408,12 @@ class ReferenceHelper:
         logger.info(f"[ReferenceHelper] Built mapping for {len(anchor_to_bookmark)} registered items")
 
         # Scan document for hyperlink references
-        # Skip caption paragraphs
-        caption_styles = {"Image Caption", "Table Caption", "Captioned Figure"}
-
         hyperlink_refs = []
 
         logger.debug("[ReferenceHelper] Scanning for hyperlink references...")
 
         for block in iter_block_items(document):
             if not isinstance(block, Paragraph):
-                continue
-
-            # Skip caption paragraphs
-            if block.style.name in caption_styles:
                 continue
 
             p_element = block._p
@@ -613,7 +616,7 @@ class ReferenceHelper:
             ref_configs.append(
                 {
                     "label": "Figure",
-                    "pattern": re.compile(r"\b(?:Figure|fig\.)[\s\xa0]*([\d.\-]+)", re.IGNORECASE),
+                    "pattern": re.compile(r"\b(?:Figure|fig\.)[\s\xa0]*(\d+(?:[.\-]\d+)*)", re.IGNORECASE),
                     "bookmarks": figure_bookmarks,
                     "display_to_idx": fig_display_to_idx,
                     "sequential_to_idx": fig_sequential_to_idx,
@@ -639,7 +642,7 @@ class ReferenceHelper:
             ref_configs.append(
                 {
                     "label": "Table",
-                    "pattern": re.compile(r"\b(?:Table|tbl\.)[\s\xa0]*([\d.\-]+)", re.IGNORECASE),
+                    "pattern": re.compile(r"\b(?:Table|tbl\.)[\s\xa0]*(\d+(?:[.\-]\d+)*)", re.IGNORECASE),
                     "bookmarks": table_bookmarks,
                     "display_to_idx": tbl_display_to_idx,
                     "sequential_to_idx": tbl_sequential_to_idx,
@@ -665,7 +668,7 @@ class ReferenceHelper:
             ref_configs.append(
                 {
                     "label": "Eq",
-                    "pattern": re.compile(r"\b((?:Eq(?:uation)?|eq\.)\s+([\d\-]+))\b", re.IGNORECASE),
+                    "pattern": re.compile(r"\b((?:Eq(?:uation)?|eq\.)\s+(\d+(?:[.\-]\d+)*))\b", re.IGNORECASE),
                     "bookmarks": equation_bookmarks,
                     "display_to_idx": eq_display_to_idx,
                     "sequential_to_idx": eq_sequential_to_idx,
@@ -702,8 +705,9 @@ class ReferenceHelper:
     def _process_paragraph_all_refs(self, paragraph: Paragraph, ref_configs: List[Dict]):
         """Process a paragraph to replace ALL reference types with REF fields in one pass.
 
-        This avoids the problem of clearing the paragraph multiple times, which would remove
-        REF fields added in previous passes.
+        Only the text of a reference that resolves to a registered item is replaced. Everything else in
+        the paragraph -- runs, links, formulas -- stays as it is, and so does a reference inside a link
+        that leads elsewhere.
 
         Args:
             paragraph: The paragraph to process
@@ -739,84 +743,64 @@ class ReferenceHelper:
 
         logger.debug(f"[ReferenceHelper]   Found {len(non_overlapping)} reference(s)")
 
-        # Store paragraph element before clearing
-        p_element = paragraph._p
-
-        # Clear all runs and hyperlinks
-        for run in list(paragraph.runs):
-            p_element.remove(run._element)
-        for child in list(p_element):
-            if child.tag == qn("w:hyperlink"):
-                p_element.remove(child)
-
-        # Rebuild the paragraph with text and REF fields
-        last_pos = 0
         ref_fields_added = 0
-
-        for match_info in non_overlapping:
+        # Last one first, so that the positions of the others stay valid
+        for match_info in reversed(non_overlapping):
             match = match_info["match"]
             config = match_info["config"]
             label = config["label"]
-            bookmarks = config["bookmarks"]
-            display_to_idx = config["display_to_idx"]
-            sequential_to_idx = config["sequential_to_idx"]
-            num_group = config["num_group"]
+            num_str = match.group(config["num_group"])
 
-            # Extract the number from the matched text
-            if num_group == 2:
-                # For equations: group 1 is full match, group 2 is number
-                num_str = match.group(2)
-            else:
-                # For figures/tables: group 1 is number
-                num_str = match.group(1).split()[-1] if " " in match.group(1) else match.group(1)
-
-            # Strip trailing periods that may have been captured by the regex
-            # (e.g., "1." becomes "1", "1-1." becomes "1-1")
-            num_str = num_str.rstrip(".")
-
-            # Map the reference number to the bookmark index
-            bookmark_idx = None
-            if num_str in display_to_idx:
-                bookmark_idx = display_to_idx[num_str]
-                logger.debug(
-                    f"[ReferenceHelper]     {label} '{num_str}' matched display number -> index {bookmark_idx}"
-                )
-            elif num_str in sequential_to_idx:
-                bookmark_idx = sequential_to_idx[num_str]
-                logger.debug(
-                    f"[ReferenceHelper]     {label} '{num_str}' matched sequential number -> index {bookmark_idx}"
-                )
-            else:
+            # The running count goes first: until Word updates the fields every caption shows the same
+            # placeholder as its display number ("1", or "1.1" with chapter numbering).
+            bookmark_idx = config["sequential_to_idx"].get(num_str, config["display_to_idx"].get(num_str))
+            if bookmark_idx is None:
                 logger.warning(f"[ReferenceHelper]     WARNING: No mapping for {label} '{num_str}', skipping")
                 continue
 
-            # Get the bookmark name
-            if 0 <= bookmark_idx < len(bookmarks):
-                bookmark_name = bookmarks[bookmark_idx]
-            else:
-                logger.warning(
-                    f"[ReferenceHelper]     WARNING: Index {bookmark_idx} out of range (max {len(bookmarks) - 1})"
-                )
-                continue
-
-            # Add text before the reference
-            if match.start() > last_pos:
-                before_text = original_text[last_pos : match.start()]
-                create_text_run(p_element, before_text)
-
-            # Add REF field
-            create_ref_field_runs(p_element, bookmark_name, label=label)
-            ref_fields_added += 1
-            logger.debug(f"[ReferenceHelper]     Added {label} REF field: '{num_str}' -> bookmark '{bookmark_name}'")
-
-            last_pos = match.end()
-
-        # Add remaining text after the last reference
-        if last_pos < len(original_text):
-            after_text = original_text[last_pos:]
-            create_text_run(p_element, after_text)
+            if self._replace_text_with_ref_field(
+                paragraph, match.start(), match.end(), config["bookmarks"][bookmark_idx], label
+            ):
+                ref_fields_added += 1
 
         logger.debug(f"[ReferenceHelper]   Completed: {ref_fields_added} REF field(s) added")
+
+    @staticmethod
+    def _replace_text_with_ref_field(paragraph: Paragraph, start: int, end: int, bookmark: str, label: str) -> bool:
+        """Put a REF field in place of ``paragraph.text[start:end]``, splitting the runs at both ends.
+
+        Returns:
+            False, with the paragraph unchanged, if the text is part of a link that leads elsewhere
+        """
+        runs = []  # (run, position of its text in the paragraph)
+        position = 0
+        for item in paragraph.iter_inner_content():
+            for run in [item] if isinstance(item, Run) else item.runs:
+                if position < end and position + len(run.text) > start:
+                    parent = run._r.getparent()
+                    if parent is not paragraph._p and not re.match("(fig|tbl|eq):", parent.get(qn("w:anchor")) or ""):
+                        return False
+                    runs.append((run._r, position))
+                position += len(run.text)
+
+        # A link to the item itself is replaced by the field, which is one.
+        for link in {r.getparent() for r, _ in runs} - {paragraph._p}:
+            for child in list(link):
+                link.addprevious(child)
+            paragraph._p.remove(link)
+
+        last_run, last_position = runs[-1]
+        split_run(last_run, end - last_position)
+        first_run, first_position = runs[0]
+        matched = [split_run(first_run, start - first_position), *(r for r, _ in runs[1:])]
+
+        field = OxmlElement("w:p")
+        create_ref_field_runs(field, bookmark, label=label)
+        for r in list(field):
+            matched[0].addprevious(r)
+        for r in matched:
+            paragraph._p.remove(r)
+        return True
 
     def get_statistics(self) -> Dict[str, int]:
         """Get statistics about registered references.
@@ -1187,14 +1171,43 @@ class ReferenceHelper:
 
         return None
 
+    @staticmethod
+    def _pandoc_label(block, prefix: str) -> Optional[str]:
+        """The label of the item starting at ``block``, from the bookmark pandoc opens right before it.
+
+        Args:
+            block: The caption paragraph of a table, or the paragraph holding a figure's image
+            prefix: The kind of label: "tbl:" or "fig:"
+
+        Returns:
+            The label without its prefix, or None if the item has none
+        """
+        if not isinstance(block, Paragraph):
+            return None
+        element = block._p.getprevious()
+        while element is not None and element.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
+            name = element.get(qn("w:name")) or ""
+            if name.startswith(prefix):
+                return name[len(prefix) :]
+            element = element.getprevious()
+        return None
+
+    @staticmethod
+    def _warn_about_unused_labels(document, prefix: str, used: List[str]) -> None:
+        """Name every label of a kind that is in the document but belongs to no extracted item."""
+        for bookmark in document.element.body.iter(qn("w:bookmarkStart")):
+            name = bookmark.get(qn("w:name")) or ""
+            if name.startswith(prefix) and name[len(prefix) :] not in used:
+                logger.warning(f"[ReferenceHelper]   '{name}' has no caption to number here - left as pandoc wrote it")
+
     def extract_all_tables(self, document, one_doc, is_appendix: bool):
         """Extract all tables from the document and create DocXTableRef objects.
 
         This method scans the document for tables and their captions, creates
         DocXTableRef instances, and registers them with the ReferenceHelper.
 
-        Matches tables by caption text since pandoc-crossref doesn't create
-        hyperlink anchors IN the caption paragraph (only in references TO tables).
+        A table is identified by its label: pandoc opens a ``tbl:<label>`` bookmark before the
+        caption. A label OneDoc has no table for (a grid table, say) is numbered all the same.
 
         Args:
             document: The Word document to scan
@@ -1221,39 +1234,28 @@ class ReferenceHelper:
                 current_table.document_index = i
                 current_table.is_appendix = is_appendix
 
-                # Extract caption text from the caption paragraph
-                caption_text = self._extract_caption_text_from_caption(current_table.docx_caption)
-
-                if caption_text is None:
-                    logger.warning(f"[ReferenceHelper]   Skipping table at index {i} - no valid caption text found")
+                label = self._pandoc_label(current_table.docx_caption, "tbl:")
+                if label is None:
+                    # pandoc-crossref numbers labelled tables only, so this one takes no number.
+                    logger.info(f"[ReferenceHelper]   Table at index {i} has no label - not numbered")
                     continue
 
-                # Match to OneDoc table using the caption text
-                # Clean up any fancy quotes that might have been converted
-                caption_text = caption_text.replace('"', '"').replace('"', '"')
-
-                tbl = None
-                table_id = None
-
-                # Search through all tables in one_doc.tables to find a match by caption
-                for key, table_obj in one_doc.tables.items():
-                    if table_obj.caption == caption_text:
-                        tbl = table_obj
-                        # Use link_name_override if available, otherwise use the key
-                        table_id = table_obj.link_name_override if table_obj.link_name_override else key
-                        break
-
+                tbl = next(
+                    (t for k, t in one_doc.tables.items() if _label_of(t.link_name_override or k) == label), None
+                )
                 if tbl is None:
-                    logger.warning(
-                        f"[ReferenceHelper]   Unable to find table with caption '{caption_text}' in OneDoc.tables"
-                    )
-                    continue
+                    logger.info(f"[ReferenceHelper]   Table 'tbl:{label}' is not in OneDoc.tables - default format")
+                    tbl = Table(name=label, df=pd.DataFrame(), caption=current_table.docx_caption.text)
 
-                current_table.table_ref = tbl
+                # The label pandoc read: OneDoc's may have the attributes after it ("a width=50%").
+                current_table.table_ref = replace(tbl, link_name_override=label)
+                strip_caption_number(current_table.docx_caption)
+                current_table.keep_caption_runs = True
                 tables.append(current_table)
 
-                logger.debug(f"[ReferenceHelper]   Found table: {table_id} (caption: {caption_text})")
+                logger.debug(f"[ReferenceHelper]   Found table: {label}")
 
+        self._warn_about_unused_labels(document, "tbl:", [t.table_ref.link_name_override for t in tables])
         logger.info(
             f"[ReferenceHelper] Extracted {len(tables)} tables from {'appendix' if is_appendix else 'main'} document"
         )
@@ -1264,6 +1266,8 @@ class ReferenceHelper:
 
         This method scans the document for figures and their captions, creates
         DocXFigureRef instances, and registers them with the ReferenceHelper.
+
+        A figure is identified by its label: pandoc opens a ``fig:<label>`` bookmark before it.
 
         Args:
             document: The Word document to scan
@@ -1285,23 +1289,25 @@ class ReferenceHelper:
 
             if block.style.name == "Captioned Figure":
                 caption = get_from_doc_by_index(i + 1, document)
-                caption_str = caption.text.split(":")[-1].strip().replace(""", '"').replace(""", '"')
-                figure = one_doc.figures.get(caption_str, None)
+                label = self._pandoc_label(block, "fig:")
+                if label is None:
+                    figure = one_doc.figures.get(caption.text.strip())
+                    figure = None if figure is None or figure.reference else figure
+                else:
+                    figure = next((f for f in one_doc.figures.values() if _label_of(f.reference) == label), None)
+                    strip_caption_number(caption)
 
                 if figure is None:
                     # A figure OneDoc did not index from the sources -- made at build time by a
-                    # filter or a figure source, or one of several sharing a caption. Its caption
-                    # still gets the chapter-scoped SEQ numbering ("Figure 3.2", "Figure A.1")
-                    # every other figure and format has, in place of pandoc-crossref's count,
-                    # which restarts with every markdown file. Without an id there is no bookmark
-                    # for a cross-reference to point at.
-                    from paradoc.common import Figure
+                    # filter or a figure source -- or one without a label. Its caption still gets the
+                    # chapter-scoped SEQ numbering ("Figure 3.2", "Figure A.1") every other figure has.
+                    # Without a label there is no bookmark for a cross-reference to point at.
+                    name = f"'fig:{label}'" if label else f"without a label at index {i}"
+                    logger.info(f"[ReferenceHelper]   Figure {name} is not in OneDoc.figures - default format")
+                    figure = Figure(name=label or caption.text, caption=caption.text, reference=None, file_path="")
 
-                    text = caption.text.strip()
-                    m = re.match(r"^Figure\s+[\w.\-]+\s*:\s*", text)
-                    text = text[m.end() :] if m else text
-                    logger.debug(f'[ReferenceHelper]   Figure with caption "{caption_str}" not indexed by OneDoc')
-                    figure = Figure(name=text, caption=text, reference=None, file_path="")
+                # The label pandoc read: OneDoc's may have the attributes after it ("a width=50%").
+                figure = replace(figure, reference=label)
 
                 current_fig = DocXFigureRef(figure, document)
                 current_fig.docx_figure = block
@@ -1309,10 +1315,12 @@ class ReferenceHelper:
                 current_fig.docx_following_pg = get_from_doc_by_index(i + 2, document)
                 current_fig.document_index = i
                 current_fig.is_appendix = is_appendix
+                current_fig.keep_caption_runs = True
                 figures.append(current_fig)
 
-                logger.debug(f"[ReferenceHelper]   Found figure: {caption_str}")
+                logger.debug(f"[ReferenceHelper]   Found figure: {label}")
 
+        self._warn_about_unused_labels(document, "fig:", [f.figure_ref.reference for f in figures])
         logger.info(
             f"[ReferenceHelper] Extracted {len(figures)} figures from {'appendix' if is_appendix else 'main'} document"
         )
@@ -1378,6 +1386,7 @@ class ReferenceHelper:
                     logger.debug(f"[ReferenceHelper]   Found equation: {semantic_id} (bookmark: {bm_name}) at para {i}")
                     break  # Only one equation per paragraph
 
+        self._warn_about_unused_labels(document, "eq:", [e.semantic_id for e in equations])
         logger.info(
             f"[ReferenceHelper] Extracted {len(equations)} equations from {'appendix' if is_appendix else 'main'} document"
         )
