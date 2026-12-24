@@ -1,6 +1,13 @@
+import importlib
+import os
 import pathlib
 
 import pytest
+
+if os.environ.get("PARADOC_TEST_REQUIRE_IMPORTS"):
+    # Set in CI where the environment has every optional dependency: a missing one then fails the
+    # tests that need it with its ImportError, instead of skipping them unnoticed.
+    pytest.importorskip = lambda modname, *args, **kwargs: importlib.import_module(modname)
 
 
 def pytest_addoption(parser):
