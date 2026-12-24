@@ -1,5 +1,8 @@
 """Caption formatting and rebuilding for Word documents."""
 
+import re
+
+from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 
@@ -35,10 +38,26 @@ def seq_instruction(seq_name: str, should_restart: bool, chapter_numbering: bool
     return " ".join(parts)
 
 
+def strip_caption_number(caption: Paragraph) -> None:
+    """Remove the "Table 1: " that pandoc-crossref puts before the caption of a labelled item.
+
+    Only the text goes: the caption's own runs keep their formatting. The title before the number and
+    the delimiter after it can be changed in the metadata, hence no fixed words.
+    """
+    texts = list(caption._p.iter(qn("w:t")))
+    prefix = re.match(r"[^\d:]*(?:\d[\d.\-]*)?\s*[^\w\s]?\s*", "".join(t.text or "" for t in texts))
+    left = prefix.end()
+    for t in texts:
+        text = t.text or ""
+        t.text = text[left:]
+        t.set(qn("xml:space"), "preserve")
+        left -= min(left, len(text))
+
+
 def rebuild_caption(
     caption: Paragraph,
     caption_prefix: str,
-    caption_str: str,
+    caption_str: str | None,
     is_appendix: bool,
     should_restart: bool = False,
     chapter_numbering: bool = True,
@@ -58,11 +77,12 @@ def rebuild_caption(
     Args:
         caption: The caption paragraph to rebuild
         caption_prefix: The caption type ("Figure", "Table", etc.)
-        caption_str: The caption text to display after the number
+        caption_str: The caption text to display after the number; None keeps what the paragraph has
         is_appendix: Whether this is in the appendix section
         should_restart: Whether to restart numbering at this caption
         chapter_numbering: Prefix the number with the chapter number / appendix letter
     """
+    kept = [el for el in caption._p if el.tag != qn("w:pPr")] if caption_str is None else []
     caption.clear()
     caption.runs.clear()
 
@@ -93,5 +113,7 @@ def rebuild_caption(
     # Add caption text
     fin = caption._element._new_r()
     fin_run = Run(fin, run._parent)
-    fin_run.text = ": " + caption_str
+    fin_run.text = ": " + (caption_str or "")
     run._element.addprevious(fin)
+    for el in kept:
+        run._element.addprevious(el)
