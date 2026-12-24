@@ -71,6 +71,20 @@ b64_data = base64.b64encode(img_data).decode("ascii")
 image_cache.set_embedded_image(image_path, b64_data, mime_type)
 ```
 
+### Rendered plots and cropped images
+
+Two more kinds of file are reused between builds. Both are named by what decides the picture, not by a
+time, so an existing file is always the right one:
+
+- **Plot pictures** (`{work_dir}/.paradoc_cache/rendered_plots/{key}_{width}x{height}_{hash}.png`, from
+  `OneDoc._plot_png`). The hash is of the finished Plotly figure, the plotly version and its export defaults.
+  The picture of a custom plot function is rendered again in every build, once per build.
+- **Images cropped for a PDF** (`_pdf_images/{hash}.png` beside the PDF, from
+  `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes and the crop padding.
+
+They are written under a temporary name and moved into place when complete, and those the current build does
+not use are deleted.
+
 ## Integration Points
 
 ### ASTExporter (`src/paradoc/io/ast/exporter.py`)
@@ -117,6 +131,9 @@ self.image_cache.set_embedded_image(resolved_path, b64_data, mime_type)
 ├── {hash1}.hash         # Content hash validation
 ├── {hash2}.pkl
 ├── {hash2}.hash
+├── rendered_plots/
+│   ├── {key}_{width}x{height}_{hash}.png
+│   └── ...
 └── images/
     ├── {image_hash1}.json
     ├── {image_hash2}.json
@@ -146,6 +163,8 @@ self.image_cache.set_embedded_image(resolved_path, b64_data, mime_type)
 
 1. **Images**: Invalidated when file modification time or size changes
 2. **Documents**: Invalidated when content hash changes (based on source files)
+3. **Plot pictures**: Rendered again when the figure, its size or the plotly version changes; custom plot functions in every build
+4. **Cropped images**: Cropped again when the image's content or the padding changes
 
 ### Manual Invalidation
 
