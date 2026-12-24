@@ -72,6 +72,9 @@ def parse_scope(raw: str, user: "User") -> Scope:
         pid = raw[len("project:") :].strip()
         if not pid:
             raise ScopeParseError("missing project id")
+        if "\x00" in pid:
+            # Postgres text can't hold NUL, so the slug lookup would raise.
+            raise ScopeParseError("invalid project id")
         return Scope.project(pid)
     raise ScopeParseError(f"invalid scope {raw!r}")
 
@@ -79,16 +82,19 @@ def parse_scope(raw: str, user: "User") -> Scope:
 async def resolve_project_slug(pool, scope: Scope) -> Scope:
     """Translate ``project:<slug>`` to ``project:<uuid>`` against the DB.
 
-    UUID-shaped scope ids pass through unchanged. Non-UUID ids are looked
-    up against ``projects.slug``. Without a DB pool, slug lookup is
+    Every spelling of a UUID that :class:`uuid.UUID` reads (upper case, no
+    hyphens, braces, ``urn:uuid:``) becomes the usual lowercase hyphenated
+    form: the id names the storage folder, and the Postgres driver refuses
+    some of the others. An id wins over a slug that reads as one; membership
+    is then checked for that id. All other ids are looked up against
+    ``projects.slug``. Without a DB pool, slug lookup is
     impossible and the original scope is returned — :func:`can_access`
     will then reject it categorically.
     """
     if scope.kind != "project" or scope.id is None or pool is None:
         return scope
     try:
-        _uuid.UUID(scope.id)
-        return scope
+        return Scope.project(str(_uuid.UUID(scope.id)))
     except (ValueError, AttributeError, TypeError):
         pass
     from . import db as db_module
