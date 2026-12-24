@@ -1,5 +1,7 @@
 """Word field operations (SEQ, REF, STYLEREF)."""
 
+from copy import deepcopy
+
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
@@ -207,3 +209,40 @@ def create_text_run(p_element, text: str):
     t.text = text
     r.append(t)
     p_element.append(r)
+
+
+#: The elements of a run that stand for characters in its text
+_TEXT_TAGS = {qn(f"w:{name}") for name in ("t", "tab", "br", "cr", "noBreakHyphen", "ptab")}
+
+
+def split_run(r, offset: int):
+    """Move what follows the first ``offset`` characters of a run into a new run right after it.
+
+    Both keep the formatting. Characters count as in python-docx's ``Run.text``.
+
+    Args:
+        r: The run XML element (w:r)
+        offset: Number of characters that stay in ``r``
+
+    Returns:
+        The new run element
+    """
+    new = OxmlElement("w:r")
+    position = 0
+    for child in list(r):
+        if child.tag == qn("w:rPr"):
+            new.append(deepcopy(child))
+            continue
+        # python-docx gives the elements that stand for characters (w:t, w:tab, w:br, ...) a str()
+        length = len(str(child)) if child.tag in _TEXT_TAGS else 0
+        if position >= offset:
+            new.append(child)
+        elif position + length > offset:  # only a w:t has more than one character
+            tail = deepcopy(child)
+            tail.text, child.text = child.text[offset - position :], child.text[: offset - position]
+            for t in (child, tail):
+                t.set(qn("xml:space"), "preserve")
+            new.append(tail)
+        position += length
+    r.addnext(new)
+    return new
