@@ -456,6 +456,21 @@ class Composer(object):
             self.doc.part.relate_to(numbering_part, RT.NUMBERING)
         return numbering_part
 
+    def _is_heading_style(self, style_id):
+        """Whether the style has an outline level, its own or that of a style it is based on."""
+        seen = set()
+        while style_id is not None and style_id not in seen:
+            seen.add(style_id)
+            style_element = self.doc.styles.element.get_by_id(style_id)
+            if style_element is None:
+                return False
+            outline_lvl = xpath(style_element, "./w:pPr/w:outlineLvl/@w:val")
+            if outline_lvl:
+                return outline_lvl[0] != "9"  # 9 is body text
+            based_on = xpath(style_element, "./w:basedOn/@w:val")
+            style_id = based_on[0] if based_on else None
+        return False
+
     def restart_first_numbering(self, doc, element):
         if not self.restart_numbering:
             return
@@ -468,10 +483,8 @@ class Composer(object):
         style_element = self.doc.styles.element.get_by_id(style_id)
         if style_element is None:
             return
-        outline_lvl = xpath(style_element, ".//w:outlineLvl")
-        if outline_lvl:
-            # Styles with an outline level are probably headings.
-            # Do not restart numbering of headings
+        # Do not restart numbering of headings
+        if self._is_heading_style(style_id):
             return
 
         # if there is a numId referenced from the paragraph, that numId is
@@ -497,6 +510,17 @@ class Composer(object):
         num_fmt = xpath(anum_element[0], './/w:lvl[@w:ilvl="0"]/w:numFmt/@w:val')
         # Do not restart numbering of bullets
         if num_fmt and num_fmt[0] == "bullet":
+            return
+
+        # A definition can name the style of each of its levels. A style of a deeper level, or one that
+        # shares the definition with a heading, is part of a heading numbering: its level comes from the
+        # definition and its count from the levels above it. (A list style is named by level 0 as well.)
+        level_styles = {
+            style: lvl.get("{%s}ilvl" % NS["w"])
+            for lvl in xpath(anum_element[0], ".//w:lvl[w:pStyle]")
+            for style in xpath(lvl, "./w:pStyle/@w:val")
+        }
+        if level_styles.get(style_id, "0") != "0" or any(map(self._is_heading_style, level_styles)):
             return
 
         new_num_element = deepcopy(num_element[0])
