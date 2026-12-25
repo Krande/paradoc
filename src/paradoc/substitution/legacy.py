@@ -57,3 +57,21 @@ def find_legacy_references(text: str, inserted: Iterable[tuple[int, int]] = ()) 
         if key.startswith("__") and key.endswith("__") and scan.startswith(("{tbl:", "{plt:"), end):
             pos = max(end, _find_matching_brace(scan, end) + 1)
         yield LegacyReference(raw=raw, full=text[start:pos], key=key, flags=flags or None, start=start)
+
+
+# Code, and comments: `<!-- ... -->` or a line `[//]: # (...)`. Whichever starts first holds the others.
+_NOT_PRINTED_RE = re.compile(
+    rf"(?:{_CODE_FENCE_RE.pattern})|<!--.*?-->|^\[//\]: \#[^\n]*|{_CODE_SPAN_RE.pattern}", re.MULTILINE | re.DOTALL
+)
+# An image without a caption gets no number, so pandoc-crossref does not take its label: matched to be passed over.
+_LABEL_RE = re.compile(r"!\[\]\([^()\n]*\)\{[^{}]*\}|(?<!\\)\{[^{}]*?#((?:tbl|fig):[^\s{}]+)")
+
+
+def blank_unprinted(text: str) -> str:
+    """`text` with spaces in place of its code and comments: every other character keeps its position."""
+    return _NOT_PRINTED_RE.sub(lambda m: " " * len(m.group()), text)
+
+
+def find_labels(text: str) -> set[str]:
+    """The labels `tbl:...` and `fig:...` that `text`, without its code and comments, gives to something."""
+    return {m.group(1) for m in _LABEL_RE.finditer(text) if m.group(1)}
