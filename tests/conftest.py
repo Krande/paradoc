@@ -30,6 +30,17 @@ def pytest_addoption(parser):
     )
 
 
+def pytest_collection_modifyitems(items):
+    """Run the browser tests last, and keep the order otherwise.
+
+    Playwright's sync API keeps an event loop running in the main thread from the first browser test
+    to the end of the session (session fixtures of tests/frontend/conftest.py). `asyncio.run()` raises
+    a RuntimeError in every test that comes after it in the same process.
+    """
+    browser_tests = pathlib.Path(__file__).resolve().parent / "frontend"
+    items.sort(key=lambda item: browser_tests in item.path.resolve().parents)
+
+
 @pytest.fixture
 def top_dir() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().absolute().parent
