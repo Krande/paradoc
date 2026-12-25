@@ -236,6 +236,7 @@ def add_to_composer(source_doc, md_files: List[MarkDownFile]) -> Composer:
     for i, md in enumerate(md_files):
         doc_in = Document(str(md.new_file))
         doc_in.add_page_break()
-        composer_doc.append(doc_in)
+        composer_doc.append(doc_in, renumber=False)
         logger.info(f"Added {md.new_file}")
+    composer_doc.renumber_ids()
     return composer_doc
