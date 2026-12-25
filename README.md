@@ -69,6 +69,11 @@ outputs listed in its `paradoc.toml`. `--name` sets the output file stem (defaul
 `--no-compile` runs only the task DAG, and `--bind-filters` additionally binds the filters
 (it has no effect without `--no-compile`).
 
+The work directory belongs to one source directory at a time. When another document is built in it (the
+default is named after the source folder alone), paradoc first deletes what it wrote there itself: `_build`,
+`_dist`, `.paradoc_cache` and `data.db` (one you put there yourself is kept as `data.db.old`). Copy finished
+outputs out of `_dist`, or give each document its own `--work-dir`, to keep them.
+
 If a figure, plot or filter call fails, the build still writes every output, with a visible
 `[paradoc build error]` placeholder where the block would be, and then exits with status 1.
 
