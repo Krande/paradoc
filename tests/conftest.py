@@ -41,11 +41,11 @@ def pytest_collection_modifyitems(items):
     items.sort(key=lambda item: browser_tests in item.path.resolve().parents)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def top_dir() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().absolute().parent
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def files_dir(top_dir):
     return (top_dir / ".." / "files").resolve().absolute()

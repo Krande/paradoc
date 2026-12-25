@@ -18,9 +18,9 @@ import zipfile
 import zlib
 
 import pytest
+from exported_content import drawn_images, require_pdf_engine
 
 from paradoc import OneDoc
-from paradoc.exceptions import LatexNotInstalled
 from paradoc.numbering import heading_numbers, label_chapters, number_headings
 
 
@@ -241,30 +241,9 @@ def test_odt(tmp_path):
     assert "appendix" not in " ".join(paragraphs)  # the raw LaTeX marker is not printed
 
 
-def _drawn_images(reader, content, resources) -> list[tuple[int, int]]:
-    """The pixel size of each image a content stream draws, including through form XObjects."""
-    from pypdf.generic import ContentStream
-
-    sizes = []
-    for operands, operator in ContentStream(content, reader).operations:
-        if operator != b"Do":
-            continue
-        xobject = resources["/XObject"][operands[0]].get_object()
-        if xobject["/Subtype"] == "/Image":
-            sizes.append((xobject["/Width"], xobject["/Height"]))
-        else:
-            sizes += _drawn_images(reader, xobject, xobject.get("/Resources", resources))
-    return sizes
-
-
 def test_pdf(tmp_path):
     pypdf = pytest.importorskip("pypdf")
-    from paradoc.io.pdf.exporter import resolve_pdf_engine
-
-    try:
-        resolve_pdf_engine()
-    except LatexNotInstalled as exc:
-        pytest.skip(str(exc))
+    require_pdf_engine()
     one = _one(tmp_path)
     one.compile("doc", export_format="pdf")
     reader = pypdf.PdfReader(str(one.dist_dir / "doc.pdf"))
@@ -276,7 +255,7 @@ def test_pdf(tmp_path):
     # No running count anywhere: a figure or table number without its chapter part.
     assert not re.search(r"(Figure|Table)\s+\d+(?![.\d])", text), text
     # A caption can be typeset without its figure: each image must be drawn, once.
-    drawn = [size for page in reader.pages for size in _drawn_images(reader, page.get_contents(), page["/Resources"])]
+    drawn = [(image["/Width"], image["/Height"]) for image in drawn_images(reader)]
     assert sorted(drawn) == sorted(FIGURE_SIZES.values())
 
 
