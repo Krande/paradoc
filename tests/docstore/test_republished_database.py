@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import pathlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -180,7 +181,11 @@ def windows_rule(monkeypatch):
 
     monkeypatch.setattr(_databases, "_open_existing", register)
     monkeypatch.setattr(os, "replace", refusing(os.replace, 1))
-    monkeypatch.setattr(os, "unlink", refusing(os.unlink, 0))
+    unlink = refusing(os.unlink, 0)
+    monkeypatch.setattr(os, "unlink", unlink)
+    # Python 3.10's Path.unlink holds os.unlink from its import, so a patch of os alone misses it.
+    if hasattr(pathlib, "_NormalAccessor"):
+        monkeypatch.setattr(pathlib._NormalAccessor, "unlink", staticmethod(unlink))
 
 
 def text(store, doc_id=DOC):
