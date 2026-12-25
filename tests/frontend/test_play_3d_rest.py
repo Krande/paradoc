@@ -232,10 +232,10 @@ def test_rest_mode_does_not_attempt_websocket(served_bundle, page, wait_for_fron
     )
 
 
-def test_rest_mode_3d_viewer_mounts(served_bundle, page, wait_for_frontend):
-    """End-to-end: page loads, 3D figure poster appears, clicking
-    "Load interactive 3D viewer" mounts a canvas without console
-    errors and without falling back to the hardcoded preset.
+def test_rest_mode_3d_viewer_mounts(served_bundle, page, wait_for_frontend, open_interactive_viewer):
+    """End-to-end: page loads, the 3D figure appears, switching it to
+    `Interactive` mounts the viewer without failed requests and
+    without falling back to the hardcoded preset.
 
     `paradoc-serve` lands on a doc picker for multi-doc deployments;
     in single-doc mode the picker still appears with one entry. We
@@ -250,11 +250,7 @@ def test_rest_mode_3d_viewer_mounts(served_bundle, page, wait_for_frontend):
     # Click the doc-picker entry to navigate into the doc itself.
     page.locator(f'button:has-text("{doc_id}")').first.click(timeout=10000)
 
-    load_btn = page.locator('button:has-text("Load interactive 3D viewer")').first
-    load_btn.wait_for(timeout=15000)
-    load_btn.click()
-    # a canvas, or the ada-viewer embed's fallback where the browser has no WebGPU
-    page.wait_for_selector("canvas, .ada-viewer-fallback", timeout=15000)
+    open_interactive_viewer(page)
     page.wait_for_timeout(500)
 
     fallback_warnings = [
