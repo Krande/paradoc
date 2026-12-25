@@ -14,6 +14,9 @@ Single-doc layout (legacy, for the CLI's ``paradoc-serve <bundle>``)::
 
     <root>/{manifest.json, paradoc.sqlite, ...}
 
+Either file at the root is enough to recognise it: a document without
+tables, plots and 3D figures has no database.
+
 In single-doc mode the entire root *is* the bundle and the store
 implicitly serves ``Scope.shared()``; non-shared scopes return
 ``None`` / 404 since there's nowhere for them to live.
@@ -21,13 +24,14 @@ implicitly serves ``Scope.shared()``; non-shared scopes return
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator, Optional
 
 from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
-from .base import DocStore, _default_shared_scope, check_doc_id
+from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
 from .manifest import read_manifest
 
 if TYPE_CHECKING:
@@ -46,7 +50,15 @@ class LocalDocStore(DocStore):
     # ---------------- doc layout helpers ----------------
 
     def _is_single_doc(self) -> bool:
-        return (self.root / self.db_filename).exists()
+        if (self.root / self.db_filename).exists():
+            return True
+        # A document without tables, plots and 3D figures has no database. The manifest must be a
+        # bundle's: a static export writes a manifest.json of another form.
+        try:
+            read_manifest(self.root)
+        except (OSError, ValueError, TypeError):
+            return False
+        return True
 
     def _scope_root(self, scope: "Scope") -> Path:
         """Resolve ``<root>/<scope.prefix()>`` for multi-doc mode.
@@ -308,6 +320,17 @@ class LocalDocStore(DocStore):
         except PermissionError:
             return None
 
+    def get_static_file_tag(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[str]:
+        try:
+            path = self._static_path(doc_id, rel, scope)
+            if path is None:
+                return None
+            st = path.stat()
+        except OSError:
+            return None
+        # The change time and the inode also tell a copy that kept the size and the modification time.
+        return f"{st.st_mtime_ns}-{st.st_ctime_ns}-{st.st_ino}-{st.st_size}"
+
     def get_static_images_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
         return self._read_static(doc_id, "images.json", scope)
 
@@ -325,6 +348,10 @@ class LocalDocStore(DocStore):
         return path.read_bytes()
 
     def _read_static(self, doc_id: str, rel: str, scope: Optional["Scope"]) -> Optional[bytes]:
+        path = self._static_path(doc_id, rel, scope)
+        return None if path is None else path.read_bytes()
+
+    def _static_path(self, doc_id: str, rel: str, scope: Optional["Scope"]) -> Optional[Path]:
         s = scope if scope is not None else _default_shared_scope()
         try:
             bundle = self._bundle_dir(doc_id, s)
@@ -333,9 +360,7 @@ class LocalDocStore(DocStore):
         path = (bundle / "static" / rel).resolve()
         if not path.is_relative_to((bundle / "static").resolve()):
             raise PermissionError(f"static path escapes bundle: {rel!r}")
-        if not path.is_file():
-            return None
-        return path.read_bytes()
+        return path if path.is_file() else None
 
     async def open_binary(
         self,
@@ -343,27 +368,23 @@ class LocalDocStore(DocStore):
         key: str,
         *,
         scope: Optional["Scope"] = None,
-        chunk_size: int = 256 * 1024,
+        chunk_size: int = 1024 * 1024,
     ) -> AsyncIterator[bytes]:
         s = scope if scope is not None else _default_shared_scope()
-        meta = self.get_three_d_meta(doc_id, key, scope=s)
-        if meta is None:
-            raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
 
-        bundle = self._bundle_dir(doc_id, s)
-        # `glb_path` is bundle-relative — enforce that here too.
-        full_path = (bundle / meta.glb_path).resolve()
-        if not full_path.is_relative_to(bundle):
-            raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
-        if not full_path.exists():
-            raise FileNotFoundError(f"3D asset file missing on disk: {full_path}")
+        def _open():
+            meta = self.get_three_d_meta(doc_id, key, scope=s)
+            if meta is None:
+                raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
 
-        async def _gen() -> AsyncIterator[bytes]:
-            with full_path.open("rb") as fh:
-                while True:
-                    chunk = fh.read(chunk_size)
-                    if not chunk:
-                        return
-                    yield chunk
+            bundle = self._bundle_dir(doc_id, s)
+            # `glb_path` is bundle-relative — enforce that here too.
+            full_path = (bundle / meta.glb_path).resolve()
+            if not full_path.is_relative_to(bundle):
+                raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
+            if not full_path.exists():
+                raise FileNotFoundError(f"3D asset file missing on disk: {full_path}")
+            return full_path.open("rb")
 
-        return _gen()
+        fh = await asyncio.to_thread(_open)
+        return ThreadedChunks(lambda: fh.read(chunk_size), fh.close)
