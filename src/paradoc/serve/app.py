@@ -32,6 +32,7 @@ from paradoc.docstore.static_plots import (
 )
 
 from .auth import AuthConfig, User
+from .headers import DocumentFileHeaders, page_policy
 from .scope import Scope, ScopeParseError, can_access, parse_scope, resolve_project_slug
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ def create_app(
     from . import auth as auth_module
 
     auth_module.install(app)
+    app.add_middleware(DocumentFileHeaders)
 
     # Compute build info once at app create. Env vars don't change after
     # process start, so caching at the closure level is safe and saves a
@@ -1187,14 +1189,16 @@ def create_app(
             # via FastAPI's route-resolution order.
             candidate = (static_dir / full_path).resolve()
             if candidate.is_relative_to(_static_dir) and candidate.is_file():
-                return Response(
-                    content=candidate.read_bytes(),
-                    media_type=_guess_media_type(candidate.name),
-                )
+                data = candidate.read_bytes()
+                media_type = _guess_media_type(candidate.name)
+                headers = {"Content-Security-Policy": page_policy(data)} if media_type == "text/html" else None
+                return Response(content=data, media_type=media_type, headers=headers)
             if _index_path.is_file():
+                data = _index_path.read_bytes()
                 return Response(
-                    content=_index_path.read_bytes(),
+                    content=data,
                     media_type="text/html; charset=utf-8",
+                    headers={"Content-Security-Policy": page_policy(data)},
                 )
             raise HTTPException(status_code=404, detail="not found")
 
