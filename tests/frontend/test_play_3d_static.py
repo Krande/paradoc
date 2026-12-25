@@ -196,24 +196,6 @@ def _attach_recorders(page):
     return console_messages, failed_requests, ws_attempts
 
 
-def _open_interactive_viewer(page):
-    """Switch a 3D figure from its static poster to the live viewer.
-
-    The redesigned `Interactive3DFigure` has no standalone "Load
-    interactive 3D viewer" button: a hover-gated `Static | Interactive`
-    segmented toggle sits in the figure's top-right corner. Hover the
-    figure wrapper to reveal it, click `Interactive`, then wait for the
-    viewer to mount (GLB download + load; a canvas, or the embed's fallback without WebGPU).
-    """
-    wrapper = page.locator("div.group.relative").first
-    wrapper.wait_for(timeout=10000)
-    wrapper.hover()
-    interactive_btn = wrapper.locator('button:has-text("Interactive")').first
-    interactive_btn.wait_for(state="visible", timeout=10000)
-    interactive_btn.click()
-    page.wait_for_selector(VIEWER, timeout=15000)
-
-
 def _reader_wheel_point(page, reader_rect) -> tuple[int, int]:
     """A point near the reader's bottom-right whose topmost element is reader content.
 
@@ -236,7 +218,9 @@ def _reader_wheel_point(page, reader_rect) -> tuple[int, int]:
     raise AssertionError("no point in the reader is free of overlays")
 
 
-def test_static_export_3d_viewer_mounts_without_presets_404(static_bundle, page, wait_for_frontend):
+def test_static_export_3d_viewer_mounts_without_presets_404(
+    static_bundle, page, wait_for_frontend, open_interactive_viewer
+):
     """The original ada-docs incident: `presets.json` is 404, the
     fallback preset only ships `iso_3`, and the canvas can't frame a
     model whose registered `camera_pos` isn't in the fallback set.
@@ -253,7 +237,7 @@ def test_static_export_3d_viewer_mounts_without_presets_404(static_bundle, page,
     wait_for_frontend(page)
 
     # The figure starts as a poster placeholder. Mount the live viewer.
-    _open_interactive_viewer(page)
+    open_interactive_viewer(page)
 
     # Give the lazy ThreeDRenderer time to fire its presets fetch.
     page.wait_for_timeout(500)
@@ -267,7 +251,9 @@ def test_static_export_3d_viewer_mounts_without_presets_404(static_bundle, page,
     assert not fallback_warnings, f"ThreeDRenderer fell back to hardcoded preset: {fallback_warnings}"
 
 
-def test_static_export_3d_viewer_does_not_hijack_page_scroll(static_bundle, page, wait_for_frontend):
+def test_static_export_3d_viewer_does_not_hijack_page_scroll(
+    static_bundle, page, wait_for_frontend, open_interactive_viewer
+):
     """The bug from a deployed instance: enabling the viewer makes the
     surrounding paradoc page un-scrollable.
 
@@ -279,7 +265,7 @@ def test_static_export_3d_viewer_does_not_hijack_page_scroll(static_bundle, page
     page.goto(f"{static_bundle}/")
     wait_for_frontend(page)
 
-    _open_interactive_viewer(page)
+    open_interactive_viewer(page)
     page.wait_for_timeout(500)
 
     # The inner reader is the scroll target.
@@ -316,7 +302,9 @@ def test_static_export_3d_viewer_does_not_hijack_page_scroll(static_bundle, page
     )
 
 
-def test_static_export_3d_viewer_canvas_stays_within_container(static_bundle, page, wait_for_frontend):
+def test_static_export_3d_viewer_canvas_stays_within_container(
+    static_bundle, page, wait_for_frontend, open_interactive_viewer
+):
     """Canvas height should match the 4:3 container, not blow up to
     window.innerHeight × something. The "FEA viewer black screen"
     bug had the canvas growing past 5000px tall.
@@ -324,7 +312,7 @@ def test_static_export_3d_viewer_canvas_stays_within_container(static_bundle, pa
     page.goto(f"{static_bundle}/")
     wait_for_frontend(page)
 
-    _open_interactive_viewer(page)
+    open_interactive_viewer(page)
     page.wait_for_timeout(500)
 
     # The ThreeDRenderer mounts the canvas inside a div with
@@ -343,7 +331,9 @@ def test_static_export_3d_viewer_canvas_stays_within_container(static_bundle, pa
     assert rect["height"] < vh * 2, f"canvas exceeds 2× viewport height: {rect['height']}px vs vp {vh}px"
 
 
-def test_static_export_scroll_survives_showControls_toggle(static_bundle, page, wait_for_frontend):
+def test_static_export_scroll_survives_showControls_toggle(
+    static_bundle, page, wait_for_frontend, open_interactive_viewer
+):
     """The 3D-viewer-controls toggle disposes and re-mounts the
     viewer with `showControls` flipped. Either state can have its own
     scroll bug:
@@ -359,7 +349,7 @@ def test_static_export_scroll_survives_showControls_toggle(static_bundle, page, 
     page.goto(f"{static_bundle}/")
     wait_for_frontend(page)
 
-    _open_interactive_viewer(page)
+    open_interactive_viewer(page)
     page.wait_for_timeout(500)
 
     # Mark the mounted viewer: the re-mount replaces it with an unmarked one.
