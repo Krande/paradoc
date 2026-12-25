@@ -47,6 +47,7 @@ ensure_pandoc_path()
 if TYPE_CHECKING:
     from .io.pdf.exporter import PdfExporter
     from .io.word.exporter import WordExporter
+    from .substitution import Substitution
 
 
 def _md_image_path(path) -> str:
@@ -258,6 +259,9 @@ class OneDoc:
         # The pictures the current build has rendered or found valid, by _plot_id. See _plot_png.
         self._build_plots: Dict[str, pathlib.Path] = {}
 
+        # The source files the current preparation has copied, with their time and size. See _copy_source_files.
+        self._copied_files: Dict[pathlib.Path, tuple[int, int]] = {}
+
         # What the current preparation entered in `tables` and `figures` for database tables and plots:
         # (registry, key, entry, the entry it replaced or None). See _forget_generated.
         self._generated: list[tuple[dict, str, Table | Figure, Table | Figure | None]] = []
@@ -463,7 +467,12 @@ class OneDoc:
     def _prep_compilation(self, metadata_file=None):
         self.build_dir.mkdir(exist_ok=True, parents=True)
         self.dist_dir.mkdir(exist_ok=True, parents=True)
+        self._copied_files.clear()
+        self._copy_source_files()
+        self._set_metadata_file(metadata_file)
 
+    def _copy_source_files(self) -> None:
+        """Copy the source files this preparation has not copied yet, or that changed since it did."""
         # Move/copy all non-markdown assets into build and dist so Pandoc and the HTTP server can resolve them
         src_root = pathlib.Path(self.source_dir)
         for fp in src_root.rglob("*"):
@@ -489,6 +498,12 @@ class OneDoc:
             if fp.name in ("Thumbs.db",):
                 continue
 
+            stat = fp.stat()
+            state = (stat.st_mtime_ns, stat.st_size)
+            if self._copied_files.get(fp) == state:
+                continue
+            self._copied_files[fp] = state
+
             rel_path = fp.relative_to(self.source_dir)
             # Preserve relative structure; if there is only one segment, keep it
             rel_without_first = pathlib.Path(*rel_path.parts[1:]) if len(rel_path.parts) > 1 else rel_path
@@ -509,10 +524,13 @@ class OneDoc:
             os.makedirs(dist_file.parent, exist_ok=True)
             shutil.copy(fp, dist_file)
 
+    def _set_metadata_file(self, metadata_file) -> None:
         # A metadata file of the document's own is used as is; otherwise a default one is generated in the
         # build directory (never in the source tree).
         if metadata_file is not None:
             self.metadata_file = pathlib.Path(metadata_file)
+            if not self.metadata_file.is_file():
+                raise FileNotFoundError(f'The metadata file "{self.metadata_file.absolute()}" does not exist')
         elif (self.source_dir / "metadata.yaml").exists():
             self.metadata_file = self.source_dir / "metadata.yaml"
         else:
@@ -556,7 +574,8 @@ class OneDoc:
         :type output_name: str
         :param auto_open: Whether to automatically open the compiled document after export.
         :type auto_open: bool, optional
-        :param metadata_file: Path to an optional metadata file to be used for compilation.
+        :param metadata_file: Path to an optional metadata file to be used for compilation, instead of the
+            document's own. Relative to the current directory; it must exist.
         :type metadata_file: str, optional
         :param export_format: The format in which to export the report.
         :type export_format: ExportFormats | str
@@ -1001,7 +1020,7 @@ class OneDoc:
                 except Exception as e_individual:
                     logger.error(f'Failed to render plot "{plot[0].key}": {e_individual}')
 
-    def _perform_variable_substitution(self, *, new_build: bool = True):
+    def _perform_variable_substitution(self):
         """Perform variable substitution in markdown files.
 
         Runs in two passes:
@@ -1012,13 +1031,10 @@ class OneDoc:
           2) Run the legacy `{{...}}` parser (table/plot/equation/variable),
              emitting a deprecation warning whenever a legacy `{{__key__}}`
              match is encountered.
-
-        ``new_build=False`` prepares the document again within the same build: the pictures of custom plot
-        functions rendered in it so far are kept.
         """
         logger.info("Performing variable substitution")
-        if new_build:
-            self._build_plots.clear()
+        self._build_plots.clear()
+        self._filter_registry.clear_cache()
         self._plot_cache_dir.mkdir(parents=True, exist_ok=True)
 
         # Reset table and plot key usage counters for each compilation
@@ -1040,13 +1056,21 @@ class OneDoc:
         # positives.
         self._desugared_md_cache = {}
         self._pre_desugar_md_cache = {}
+        desugared = []
         for mdf in self.md_files_main + self.md_files_app:
             original = mdf.read_original_file()
             self._pre_desugar_md_cache[mdf.path] = original
             # Conditional text first: a dropped branch's substitutions and figure blocks are never resolved.
             conditioned = self._apply_conditions(original, mdf)
             after_figsrc = self._preprocess_figure_sources(conditioned, mdf)
-            self._desugared_md_cache[mdf.path] = self._desugar_new_syntax(after_figsrc, mdf)
+            desugared.append((mdf, self._desugar_new_syntax(after_figsrc, mdf)))
+
+        # A filter called further down the document may have stored what an earlier reference names.
+        for mdf, pieces in desugared:
+            self._desugared_md_cache[mdf.path] = self._desugar_late_references(pieces, mdf)
+
+        # filters.py, a filter or a figure source may have written pictures beside the markdown by now.
+        self._copy_source_files()
 
         # Pre-render all plots in parallel before substitution
         self._collect_and_render_plots_parallel()
@@ -1207,39 +1231,54 @@ class OneDoc:
 
         return apply_conditions(md_str, evaluate, where=str(mdf.path))
 
-    def _desugar_new_syntax(self, md_str: str, mdf: MarkDownFile) -> str:
+    def _desugar_new_syntax(self, md_str: str, mdf: MarkDownFile) -> list[str | Substitution]:
         """Translate `${...}` substitutions to legacy `{{...}}` form.
 
         Probes db tables, db plots, in-memory tables, equations, and variables
         in that order. Scalar variables with a `:fmt` spec are substituted
-        directly (with format applied). Substitutions whose name resolves to
-        nothing are left as-is so the legacy linter can surface them.
+        directly (with format applied). Returns the text in pieces: a
+        substitution that resolves to nothing yet is a piece of its own, for
+        `_desugar_late_references`.
 
         This is a Phase 1 bridge: Phase 2 replaces it with a filter-aware
         resolver that handles `name.attr(args)` natively.
         """
         from paradoc.substitution import find_substitutions
 
-        out: list[str] = []
+        out: list[str | Substitution] = []
         last = 0
         for sub in find_substitutions(md_str):
             out.append(md_str[last : sub.span[0]])
-            replacement = self._desugar_one_substitution(sub, mdf)
-            if replacement is None:
-                logger.warning(f"Unresolved substitution ${{ {sub.reference} }} in {mdf.path}")
-                out.append(sub.raw)
-            else:
-                out.append(replacement)
+            # Not an error yet: it is tried again.
+            replacement = self._desugar_one_substitution(sub, mdf, log=logger.debug)
+            out.append(sub if replacement is None else replacement)
             last = sub.span[1]
         out.append(md_str[last:])
+        return out
+
+    def _desugar_late_references(self, pieces: list[str | Substitution], mdf: MarkDownFile) -> str:
+        """The text of `_desugar_new_syntax`'s pieces, with the unresolved substitutions tried once more.
+
+        Only those: text that came out of a substitution is not searched for further ones. What names nothing
+        now either is left as written so the legacy linter can surface it.
+        """
+        out: list[str] = []
+        for piece in pieces:
+            if not isinstance(piece, str):
+                sub = piece
+                piece = self._desugar_one_substitution(sub, mdf, log=logger.error)
+                if piece is None:
+                    logger.warning(f"Unresolved substitution ${{ {sub.reference} }} in {mdf.path}")
+                    piece = sub.raw
+            out.append(piece)
         return "".join(out)
 
-    def _desugar_one_substitution(self, sub, mdf: MarkDownFile) -> Optional[str]:
+    def _desugar_one_substitution(self, sub, mdf: MarkDownFile, log: Callable) -> Optional[str]:
         from paradoc.substitution import SubstitutionError, apply_fmtspec
 
         # Filter-attribute call: ${ name.attr(args) }
         if sub.attr is not None:
-            return self._resolve_filter_call(sub, mdf)
+            return self._resolve_filter_call(sub, mdf, log)
 
         name = sub.name
 
@@ -1262,7 +1301,7 @@ class OneDoc:
             try:
                 return apply_fmtspec(value, sub.fmtspec)
             except SubstitutionError as exc:
-                logger.error(f"{exc} for ${{ {name} }} in {mdf.path}")
+                log(f"{exc} for ${{ {name} }} in {mdf.path}")
                 return None
 
         return None
@@ -1386,6 +1425,8 @@ class OneDoc:
         this, `paradoc-serve`'s `LocalDocStore._read_static` 404s every
         section request because it reads from `<bundle>/static/` —
         the same layout `S3DocStore` expects in object storage.
+
+        The document must be prepared: this exports it as `compile()` prepared it.
         """
         from paradoc.camera.presets import export_presets_json, load_camera_presets
         from paradoc.docstore import write_manifest
@@ -1420,8 +1461,6 @@ class OneDoc:
         # the SPA shell is served by the host (paradoc-serve's
         # StaticFiles, nginx, ...), not from `<bundle>/static/`.
         try:
-            self._prep_compilation()
-            self._perform_variable_substitution(new_build=False)
             ast_exporter = ASTExporter(self)
             ast_exporter.export_to_static_files(
                 bundle_root / "static",
@@ -1471,7 +1510,7 @@ class OneDoc:
                 raise
         self._filters_discovered = True
 
-    def _resolve_filter_call(self, sub, mdf: MarkDownFile) -> Optional[str]:
+    def _resolve_filter_call(self, sub, mdf: MarkDownFile, log: Callable) -> Optional[str]:
         """Run a `${ name.attr(args) }` reference through the filter registry."""
         instance = self._filter_registry.get(sub.name)
         if instance is None:
@@ -1480,12 +1519,12 @@ class OneDoc:
         try:
             result = self._filter_registry.call_attr(sub.name, sub.attr, sub.kwargs)
         except (KeyError, TypeError) as exc:
-            logger.error(f"Failed to resolve ${{ {sub.reference} }} in {mdf.path}: {exc}")
+            log(f"Failed to resolve ${{ {sub.reference} }} in {mdf.path}: {exc}")
             return None
 
-        return self._render_view(result, sub, mdf)
+        return self._render_view(result, sub, mdf, log)
 
-    def _render_view(self, result, sub, mdf: MarkDownFile) -> Optional[str]:
+    def _render_view(self, result, sub, mdf: MarkDownFile, log: Callable) -> Optional[str]:
         """Translate a filter `@attr` return value into markdown.
 
         TableView / FigureView / ThreeDView desugar to legacy markdown forms;
@@ -1506,7 +1545,7 @@ class OneDoc:
                 fig_id = result.figure_id or f"fig:{sub.name}_{sub.attr}"
                 cap = result.caption
                 return f"![{cap}]({_md_image_path(result.image_path)}){{#{fig_id}}}"
-            logger.error(f"FigureView from ${{ {sub.reference} }} has neither plot_key nor image_path")
+            log(f"FigureView from ${{ {sub.reference} }} has neither plot_key nor image_path")
             return None
 
         if isinstance(result, ThreeDView):
@@ -1522,14 +1561,14 @@ class OneDoc:
             try:
                 return apply_fmtspec(result.value, sub.fmtspec)
             except SubstitutionError as exc:
-                logger.error(f"{exc} for ${{ {sub.reference} }} in {mdf.path}")
+                log(f"{exc} for ${{ {sub.reference} }} in {mdf.path}")
                 return None
 
         # Plain scalar return
         try:
             return apply_fmtspec(result, sub.fmtspec)
         except SubstitutionError as exc:
-            logger.error(f"{exc} for ${{ {sub.reference} }} in {mdf.path}")
+            log(f"{exc} for ${{ {sub.reference} }} in {mdf.path}")
             return None
 
     def _warn_legacy_syntax(self, raw_match: str, full_md: str, mdf: MarkDownFile) -> None:
