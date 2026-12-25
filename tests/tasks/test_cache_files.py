@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import itertools
+import json
 import logging
+import math
 import os
 import pickle
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -67,9 +71,17 @@ key = CacheKey(qualname="my.task", digest=b"\\xaa" * 32)
 result = [sys.argv[2]] * 1000
 print("ready", flush=True)
 sys.stdin.readline()
+written = 0
 for _ in range(300):
-    cache.put(key, result, kwargs={"n": 1})
-    assert len(cache.get(key)) == 1000
+    try:
+        cache.put(key, result, kwargs={"n": 1})
+        written += 1
+        assert len(cache.get(key)) == 1000
+    except PermissionError:
+        # Windows, when the others keep the file busy: put() says so, and a build runs the cell again.
+        if sys.platform != "win32":
+            raise
+assert written
 """
 
 
@@ -86,9 +98,42 @@ def test_processes_that_write_one_key_at_the_same_time(tmp_path):
         writer.stdin.write("go\n")
         writer.stdin.flush()
     for writer in writers:
-        _, errors = writer.communicate(timeout=60)
+        _, errors = writer.communicate(timeout=120)
         assert writer.returncode == 0, errors
     assert _files(tmp_path) == [".meta", ".pkl"]
+    result = TaskCache(tmp_path).get(KEY)
+    assert len(result) == 1000 and result[0] in ("a", "b", "c") and set(result) == {result[0]}
+    [meta] = tmp_path.rglob("*.meta")
+    assert json.loads(meta.read_bytes())["kwargs"] == {"n": 1}
+
+
+def _refuse_to_replace(monkeypatch, times: float) -> None:
+    """os.replace fails that many times, as on Windows while another process has the file open."""
+    replace, calls = os.replace, itertools.count(1)
+
+    def refuse(source, target):
+        if next(calls) <= times:
+            raise PermissionError(13, "Access is denied", str(target))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", refuse)
+
+
+def test_replacement_that_works_at_the_third_try(tmp_path, monkeypatch):
+    _refuse_to_replace(monkeypatch, times=2)
+    cache = TaskCache(tmp_path)
+    cache.put(KEY, "result")
+    assert cache.get(KEY) == "result"
+    assert _files(tmp_path) == [".meta", ".pkl"]
+
+
+def test_replacement_that_never_works(tmp_path, monkeypatch):
+    _refuse_to_replace(monkeypatch, times=math.inf)
+    start = time.monotonic()
+    with pytest.raises(PermissionError):
+        TaskCache(tmp_path).put(KEY, "result")
+    assert 0.9 < time.monotonic() - start < 5  # a second, and what a busy machine adds
+    assert _files(tmp_path) == []
 
 
 def test_write_that_fails_leaves_the_stored_result(tmp_path):
@@ -103,12 +148,8 @@ def test_write_that_fails_leaves_the_stored_result(tmp_path):
 def test_file_that_cannot_be_replaced(tmp_path, run, monkeypatch, caplog):
     """As on Windows while another process reads the file: the build has its result and goes on."""
 
-    def denied(self, target):
-        raise PermissionError(13, "Access is denied", str(target))
-
     with monkeypatch.context() as patched:
-        patched.setattr(Path, "replace", denied)
-        patched.setattr(os, "replace", lambda source, target: denied(source, target))
+        _refuse_to_replace(patched, times=math.inf)
         with caplog.at_level(logging.WARNING, logger="paradoc"):
             run()
     messages = [r.getMessage() for r in caplog.records]

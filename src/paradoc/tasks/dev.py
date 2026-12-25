@@ -398,18 +398,20 @@ async def serve_and_watch(
                     loop.call_soon_threadsafe(pending_rebuild.set)
 
         observer = Observer()
-        for p in _watch_paths(doc_root):
-            observer.schedule(_Handler(), str(p), recursive=p.is_dir())
+        watched = _watch_paths(doc_root)
+        for folder in filter(Path.is_dir, watched):
+            observer.schedule(_Handler(), str(folder), recursive=True)
         observer.start()
 
         imported_files: set[Path] = set()
         import_handler = _Handler(only=imported_files)
         import_folders: set[Path] = set()
 
-        def watch_imported(files: set[Path], since: float) -> None:
-            """Watch their folders: an editor may replace a file, which ends a watch on the file itself.
+        def watch_files(files: set[Path], since: float) -> None:
+            """Watch their folders: an editor may replace a file, which ends a watch on the file itself,
+            and Windows can only watch folders.
 
-            `since` is when the build that imported them began: no event told of an edit after that."""
+            `since` is when the build that read them began: no event told of an edit after that."""
             nonlocal last_event_at
             new_files = files - imported_files
             imported_files.update(files)
@@ -423,7 +425,7 @@ async def serve_and_watch(
                 last_event_at = time.monotonic()
                 pending_rebuild.set()
 
-        watch_imported(imported, build_started)
+        watch_files(imported.union(filter(Path.is_file, watched)), build_started)
 
         try:
             await _rebuild_loop(
@@ -436,7 +438,7 @@ async def serve_and_watch(
                 ws_port=ws_port_resolved,
                 debounce_ms=debounce_ms,
                 last_event_at_ref=lambda: last_event_at,
-                watch_imported=watch_imported,
+                watch_imported=watch_files,
             )
         finally:
             observer.stop()

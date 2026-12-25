@@ -204,6 +204,13 @@ def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp
             assert time.monotonic() < end, caplog.text
             await asyncio.sleep(0.05)
 
+    def shows(text):
+        """Read the bundle only between builds: a file open here could not be replaced on Windows. No
+        build can start while this runs, as the loop runs in the same thread."""
+        builds = caplog.text.count("rebuilding...")
+        ended = len(reloads) + caplog.text.count("build failed")
+        return builds == ended and text in _bundle_text(tmp_path)
+
     async def scenario():
         loop = asyncio.create_task(
             dev.serve_and_watch(doc, port=dev._free_port(), work_dir=tmp_path / "work", debounce_ms=50)
@@ -212,10 +219,10 @@ def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp
         assert "111-before" in _bundle_text(tmp_path)
 
         (lib / "dev_task_helper.py").write_text("def number():\n    return 222\n")
-        await until(lambda: "222-before" in _bundle_text(tmp_path) and reloads)
+        await until(lambda: shows("222-before"))
 
         (lib / "dev_filter_helper.py").write_text("def word():\n    return 'after_'\n")
-        await until(lambda: "222-after_" in _bundle_text(tmp_path))
+        await until(lambda: shows("222-after_"))
 
         (lib / "dev_task_helper.py").write_text("def number(:\n")
         await until(lambda: "build failed" in caplog.text)
@@ -225,7 +232,17 @@ def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp
         await until(lambda: "exit code 7" in caplog.text)
 
         (lib / "dev_task_helper.py").write_text("def number():\n    return 333\n")
-        await until(lambda: "333-after_" in _bundle_text(tmp_path))
+        await until(lambda: shows("333-after_"))
+
+        # An editor may write another file and put it in the place of the old one.
+        for text in ("444", "555"):
+            config = doc / "paradoc.toml"
+            other = doc / "paradoc.toml.new"
+            other.write_text(config.read_text() + f"# {text}\n")
+            builds = caplog.text.count("rebuilding...")
+            os.replace(other, config)
+            await until(lambda: caplog.text.count("rebuilding...") > builds and shows("333-after_"))
+            await asyncio.sleep(0.5)
 
         # The builds read all these files, which is no reason for another one.
         await asyncio.sleep(1.5)

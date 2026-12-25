@@ -38,9 +38,11 @@ silently loading a wrong-format payload after a serializer change.
 from __future__ import annotations
 
 import contextlib
+import os
 import pickle
 import secrets
 import sys
+import time
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Protocol, runtime_checkable
 
@@ -101,6 +103,21 @@ class PickleSerializer:
                 return pickle.load(fh)
 
 
+_REPLACE_PAUSES = (0.01, 0.03, 0.06, 0.1, 0.2, 0.3, 0.3)  # seconds, one in all
+
+
+def _replace(source: Path, target: Path) -> None:
+    """Windows refuses this while another process reads or replaces `target`, so try for a second.
+
+    Elsewhere too: a lack of rights shows before, when `source` is made in the same folder."""
+    for pause in _REPLACE_PAUSES:
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            time.sleep(pause)
+    os.replace(source, target)
+
+
 @contextlib.contextmanager
 def atomic_write(path: Path) -> Iterator[BinaryIO]:
     """Write to a file of its own beside `path`, and move it there when all is written.
@@ -110,7 +127,7 @@ def atomic_write(path: Path) -> Iterator[BinaryIO]:
     try:
         with tmp.open("xb") as fh:
             yield fh
-        tmp.replace(path)
+        _replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
