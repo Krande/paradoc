@@ -7,7 +7,7 @@ PR — by the cloud REST server backed by S3 / obstore.
 ```
 <bundle_root>/
 ├── manifest.json          # bundle_version, paradoc_version, doc_id, created_at
-├── paradoc.sqlite         # tables, plots, three_d index
+├── paradoc.sqlite         # tables, plots, three_d index (absent when the doc has none)
 ├── assets/
 │   ├── presets.json       # camera presets shared with the frontend viewer
 │   └── 3d/
@@ -35,7 +35,7 @@ PR — by the cloud REST server backed by S3 / obstore.
 ```
 # single-doc (the bundle root *is* the doc)
 <root>/manifest.json
-<root>/paradoc.sqlite
+<root>/paradoc.sqlite        # optional
 <root>/assets/...
 
 # multi-doc (each subdir is a doc)

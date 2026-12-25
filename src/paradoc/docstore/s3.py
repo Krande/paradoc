@@ -204,7 +204,12 @@ class S3DocStore(DocStore):
         local_db_path = self.cache_dir / scope.prefix() / doc_id / self.db_filename
         local_db_path.parent.mkdir(parents=True, exist_ok=True)
         if not local_db_path.exists():
-            payload = self._store.get(self._key(doc_id, scope, self.db_filename)).bytes()
+            try:
+                payload = self._store.get(self._key(doc_id, scope, self.db_filename)).bytes()
+            except FileNotFoundError:
+                # A document without tables, plots and 3D figures has no database: every key is
+                # unknown. Not cached, so a database uploaded later is found.
+                return DbManager(local_db_path)
             local_db_path.write_bytes(bytes(payload))
         manager = DbManager(local_db_path)
         self._db_managers[cache_key] = manager
