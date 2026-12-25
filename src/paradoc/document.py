@@ -44,6 +44,7 @@ from .substitution.legacy import (
     find_legacy_references,
 )
 from .utils import ImageNames, get_list_of_files
+from .work_dir import WorkDir
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
 # serve path (which imports paradoc.serve.cli) doesn't trigger it. Importers
@@ -242,14 +243,11 @@ class OneDoc:
             self.shelf_base_url = os.environ.get("PARADOC_SHELF_BASE_URL", "").strip()
 
         # The database lives in the work directory so compiling never modifies the source tree. A
-        # `data.db` in the source directory is an input (e.g. built by a populate script): it seeds the
-        # work copy whenever it is newer.
-        self.work_dir.mkdir(parents=True, exist_ok=True)
-        db_path = self.work_dir / "data.db"
-        source_db = self.source_dir / "data.db"
-        if source_db.is_file() and (not db_path.exists() or source_db.stat().st_mtime > db_path.stat().st_mtime):
-            shutil.copy2(source_db, db_path)
-        self.db_manager = DbManager(db_path)
+        # `data.db` in the source directory is an input (e.g. built by a populate script): it is copied
+        # to the work directory whenever its content has changed.
+        self._work = WorkDir(self.work_dir, self.source_dir)
+        self._work.prepare()
+        self.db_manager = DbManager(self._work.db, on_create=self._work.mark_created)
 
         # Initialize plot renderer with caching
         cache_dir = self.work_dir / ".paradoc_cache"
@@ -473,7 +471,22 @@ class OneDoc:
             header_links=list(header_links) if header_links is not None else None,
         )
 
+    def _reclaim_work_dir(self) -> None:
+        """Take the work directory back when another document has been opened on it since this one was."""
+        if not self._work.taken_over():
+            return
+        connection = self.db_manager.connection
+        if connection is not None and connection.total_changes:
+            raise RuntimeError(
+                f'Work directory "{self.work_dir}" has been taken over by another document, and the tables and '
+                f'plots added to the database for "{self.source_dir}" are gone. Pass each document its own '
+                "work_dir, or compile one before opening the next."
+            )
+        self.db_manager.close()
+        self._work.prepare()
+
     def _prep_compilation(self, metadata_file=None):
+        self._reclaim_work_dir()
         self.build_dir.mkdir(exist_ok=True, parents=True)
         self.dist_dir.mkdir(exist_ok=True, parents=True)
 
@@ -1093,6 +1106,7 @@ class OneDoc:
             conditioned = self._apply_conditions(original, mdf)
             after_figsrc = self._preprocess_figure_sources(conditioned, mdf)
             self._desugared_md_cache[mdf.path] = self._desugar_new_syntax(after_figsrc, mdf)
+        self.db_manager.drop_unregistered("figure block", self._work.source_db)
 
         self._collect_labels()
 
@@ -1347,19 +1361,20 @@ class OneDoc:
                 result = entry
                 sub_key = key if result_idx == 0 else f"{key}_{result_idx + 1}"
                 result_idx += 1
-                self.db_manager.add_three_d(
-                    ThreeDData(
-                        key=sub_key,
-                        glb_path=result.glb_path,
-                        format="glb",
-                        camera_pos=result.camera_pos,
-                        caption=result.caption,
-                        sha256=result.glb_sha256,
-                        size=result.glb_size,
-                        source_type=result.source_type,
-                        metadata=result.metadata,
+                with self.db_manager.registering("figure block"):
+                    self.db_manager.add_three_d(
+                        ThreeDData(
+                            key=sub_key,
+                            glb_path=result.glb_path,
+                            format="glb",
+                            camera_pos=result.camera_pos,
+                            caption=result.caption,
+                            sha256=result.glb_sha256,
+                            size=result.glb_size,
+                            source_type=result.source_type,
+                            metadata=result.metadata,
+                        )
                     )
-                )
 
                 # Compute the relative path from the markdown file to
                 # the PNG so pandoc resolves it correctly for both
