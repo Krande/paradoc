@@ -145,8 +145,12 @@ async def upsert_user(
     oidc_sub: str,
     display_name: Optional[str],
     email: Optional[str],
+    admin_email: Optional[str],
 ) -> str:
     """Lazy user upsert on first authenticated request. Bumps last_seen_at.
+
+    ``email`` is for display. ``admin_email`` is the address that may give
+    admin rights; it is rewritten each time, also to NULL.
 
     Returns the user's internal UUID as a string. The (oidc_iss, oidc_sub)
     tuple is the durable cross-app handle; the UUID is paradoc's internal
@@ -154,11 +158,12 @@ async def upsert_user(
     """
     row = await pool.fetchrow(
         """
-        INSERT INTO users (oidc_iss, oidc_sub, display_name, email)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO users (oidc_iss, oidc_sub, display_name, email, admin_email)
+        VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (oidc_iss, oidc_sub) DO UPDATE SET
             display_name = EXCLUDED.display_name,
             email = EXCLUDED.email,
+            admin_email = EXCLUDED.admin_email,
             last_seen_at = NOW()
         RETURNING id
         """,
@@ -166,6 +171,7 @@ async def upsert_user(
         oidc_sub,
         display_name or None,
         email or None,
+        admin_email or None,
     )
     return str(row["id"])
 
@@ -499,7 +505,7 @@ async def resolve_api_token(pool: asyncpg.Pool, token_hash: bytes) -> Optional[d
     """Look up a presented token by hash. Bumps last_used_at on hit.
 
     Returns the owning user's identity tuple (id, oidc_iss, oidc_sub,
-    display_name, email) so the verifier can hand a paradoc User
+    display_name, email, admin_email) so the verifier can hand a paradoc User
     upstream without a second SELECT. None when the hash doesn't match
     a live (non-revoked) token.
     """
@@ -516,7 +522,7 @@ async def resolve_api_token(pool: asyncpg.Pool, token_hash: bytes) -> Optional[d
         return None
     user = await pool.fetchrow(
         """
-        SELECT id, oidc_iss, oidc_sub, display_name, email
+        SELECT id, oidc_iss, oidc_sub, display_name, email, admin_email
         FROM users
         WHERE id = $1::uuid
         """,
@@ -530,4 +536,5 @@ async def resolve_api_token(pool: asyncpg.Pool, token_hash: bytes) -> Optional[d
         "oidc_sub": user["oidc_sub"],
         "display_name": user["display_name"],
         "email": user["email"],
+        "admin_email": user["admin_email"],
     }

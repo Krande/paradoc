@@ -1,9 +1,9 @@
 import React from 'react'
 import type { PandocInline } from './types'
-import { attrs, resolveAssetUrl } from './utils'
+import { attrs, isOwnApiUrl, resolveAssetUrl } from './utils'
+import { isHtmlFormat, safeHtml, safeImageUrl, safeLinkUrl } from './safeHtml'
 import { useDocId } from './context'
 import { authedFetch } from '../services/auth/oidc'
-import { isDocApiPath } from '../transport/docScope'
 import { NoteMark } from './noteRenderers'
 import { revealElement, scrollToHeading } from '../components/readerNav'
 
@@ -101,7 +101,7 @@ export function AsyncImage({ src, alt, title, className, imgAttrs }: {
         // API-routed images go through authedFetch so the bearer
         // token reaches the server. We swap to a blob: URL so the
         // browser caches it and the <img> can decode normally.
-        if (resolved.startsWith('/api/') || isDocApiPath(resolved)) {
+        if (isOwnApiUrl(resolved)) {
           try {
             const res = await authedFetch(resolved)
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -129,7 +129,7 @@ export function AsyncImage({ src, alt, title, className, imgAttrs }: {
   return (
     <img
       {...imgAttrs}
-      src={resolvedSrc}
+      src={resolvedSrc || undefined}
       alt={alt}
       title={title}
       className={className}
@@ -212,7 +212,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
           <a
             key={i}
             {...linkAttrs}
-            href={href}
+            href={safeLinkUrl(href)}
             title={title}
             className={'text-blue-600 dark:text-blue-400 hover:underline cursor-pointer ' + (linkAttrs.className || '')}
             onClick={handleClick}
@@ -225,7 +225,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
       case 'Image': {
         const [a, alt, [src, title]] = x.c
         const imgAttrs = attrs(a)
-        out.push(<AsyncImage key={i} imgAttrs={imgAttrs} src={src} alt={inlineText(alt)} title={title} className={'max-w-full ' + (imgAttrs.className || '')} />)
+        out.push(<AsyncImage key={i} imgAttrs={imgAttrs} src={safeImageUrl(src) ?? ''} alt={inlineText(alt)} title={title} className={'max-w-full ' + (imgAttrs.className || '')} />)
         break
       }
       case 'Span': {
@@ -261,12 +261,10 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
       default:
         // Handle RawInline and other types
         if ((x as any).t === 'RawInline') {
-          const [, rawContent] = (x as any).c
-          if (rawContent && rawContent.includes('\\appendix')) {
-            // Skip rendering this inline element
-            break
-          }
-          out.push(<span key={i} dangerouslySetInnerHTML={{ __html: rawContent }} />)
+          // HTML through the filter; raw content for another export is left out.
+          const [format, rawContent] = (x as any).c
+          if (!isHtmlFormat(format)) break
+          out.push(<span key={i} dangerouslySetInnerHTML={{ __html: safeHtml(rawContent) }} />)
         }
         break
     }
