@@ -17,6 +17,7 @@ directly from S3 via obstore range reads.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -27,7 +28,7 @@ from urllib.parse import urlparse
 from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
-from .base import DocStore, _default_shared_scope, check_doc_id
+from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
 from .manifest import BundleManifest
 
 if TYPE_CHECKING:
@@ -406,6 +407,14 @@ class S3DocStore(DocStore):
         s = scope if scope is not None else _default_shared_scope()
         return self._fetch_object(self._key(doc_id, s, "static", *parts))
 
+    def get_static_file_tag(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[str]:
+        s = scope if scope is not None else _default_shared_scope()
+        try:
+            return self._store.head(self._key(doc_id, s, "static", *rel.split("/"))).get("e_tag")
+        except Exception:
+            # Absent or unreachable: the caller reads the object itself and keeps nothing.
+            return None
+
     def get_static_images_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
         s = scope if scope is not None else _default_shared_scope()
         return self._fetch_object(self._key(doc_id, s, "static", "images.json"))
@@ -432,27 +441,30 @@ class S3DocStore(DocStore):
         key: str,
         *,
         scope: Optional["Scope"] = None,
-        chunk_size: int = 256 * 1024,
+        chunk_size: int = 1024 * 1024,
     ) -> AsyncIterator[bytes]:
         s = scope if scope is not None else _default_shared_scope()
-        meta = self.get_three_d_meta(doc_id, key, scope=s)
-        if meta is None:
-            raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
 
-        s3_key = self._key(doc_id, s, *meta.glb_path.split("/"))
-        store = self._store
+        def _open():
+            meta = self.get_three_d_meta(doc_id, key, scope=s)
+            if meta is None:
+                raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
+            s3_key = self._key(doc_id, s, *meta.glb_path.split("/"))
 
-        async def _gen() -> AsyncIterator[bytes]:
-            offset = 0
-            while offset < meta.size:
-                end = min(offset + chunk_size, meta.size) - 1
-                # `get_range` returns an obstore `Bytes` object directly
-                # (unlike `get`, which wraps a `GetResult` you'd then call
-                # `.bytes()` on). Calling `.bytes()` here raises
-                # AttributeError and the whole HTTP/2 stream resets with
-                # INTERNAL_ERROR before any bytes hit the client.
-                payload = store.get_range(s3_key, start=offset, end=end + 1)
-                yield bytes(payload)
-                offset = end + 1
+            def _chunks():
+                for offset in range(0, meta.size, chunk_size):
+                    # `get_range` returns an obstore `Bytes` object directly
+                    # (unlike `get`, which wraps a `GetResult` you'd then call
+                    # `.bytes()` on). Calling `.bytes()` here raises
+                    # AttributeError and the whole HTTP/2 stream resets with
+                    # INTERNAL_ERROR before any bytes hit the client.
+                    payload = self._store.get_range(s3_key, start=offset, end=min(offset + chunk_size, meta.size))
+                    yield bytes(payload)
 
-        return _gen()
+            # Read the first chunk now: a missing object is found before the caller starts its answer.
+            chunks = _chunks()
+            return next(chunks, b""), chunks
+
+        first, chunks = await asyncio.to_thread(_open)
+        pending = [first]
+        return ThreadedChunks(lambda: pending.pop() if pending else next(chunks, b""))
