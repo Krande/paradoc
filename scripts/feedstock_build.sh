@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and test THIS checkout with the paradoc feedstock's recipe, exactly as conda-forge does.
+# Build and test THIS checkout with the paradoc feedstock's recipe, as conda-forge does.
 #
 # WHY THE FEEDSTOCK'S OWN BUILD AND NOT JUST ITS RECIPE. conda-forge builds inside
 # quay.io/condaforge/linux-anvil-* with the feedstock mounted at /home/conda/feedstock_root, and
@@ -38,6 +38,12 @@ mkdir -p "$SRC"
 python3 "$REPO/scripts/localise_feedstock_recipe.py" "$FEEDSTOCK/recipe/recipe.yaml" \
     --checkout /home/conda/feedstock_root/paradoc-src --pyproject "$REPO/pyproject.toml"
 sed -n '1,25p' "$FEEDSTOCK/recipe/recipe.yaml"
+
+# Off: the feedstock's last step asks conda-forge's list whether it may publish a package of this
+# name, and fails when that server does not answer. A checkout cannot change the answer and nothing
+# is uploaded from here; the build and the packaged tests are the same without it.
+sed -i 's/^conda_forge_output_validation: *true\b/conda_forge_output_validation: false/' \
+    "$FEEDSTOCK/conda-forge.yml"
 
 cd "$FEEDSTOCK"
 # CI set: run_docker_build.sh adds `docker run -it` without it, which fails with no terminal.
