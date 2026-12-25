@@ -4,6 +4,7 @@ The requests carry real API tokens and nothing of the access check is replaced: 
 run as written, against an in-memory SQLite database that stands in for the Postgres pool.
 """
 
+import dataclasses
 import datetime
 import hashlib
 import re
@@ -36,7 +37,7 @@ FILE = f"docs/{DOC}/files/a.txt"
 
 SCHEMA = """
 CREATE TABLE users (id TEXT PRIMARY KEY, oidc_iss TEXT, oidc_sub TEXT, display_name TEXT, email TEXT,
-                    last_seen_at TEXT, UNIQUE (oidc_iss, oidc_sub));
+                    last_seen_at TEXT, admin_email TEXT, UNIQUE (oidc_iss, oidc_sub));
 CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT UNIQUE, name TEXT, shelf_base_url TEXT,
                        created_at TEXT DEFAULT CURRENT_TIMESTAMP, archived_at TEXT);
 CREATE TABLE project_members (project_id TEXT, user_id TEXT, role TEXT DEFAULT 'member',
@@ -127,7 +128,8 @@ class Server:
         self.store = MemoryStore(prefixes)
         self.pool = SqlitePool()
         for name, uid in USERS.items():
-            self.pool.run("INSERT INTO users VALUES ($1, 'test', $2, $2, $3, NULL)", uid, name, f"{name}@example.com")
+            email = f"{name}@example.com"
+            self.pool.run("INSERT INTO users VALUES ($1, 'test', $2, $2, $3, NULL, $3)", uid, name, email)
             digest = hashlib.sha256(f"paradoc_{name}".encode()).digest()
             self.pool.run("INSERT INTO api_tokens (id, user_id, token_hash) VALUES ($1, $2, $3)", name, uid, digest)
         for pid, slug in ((ACTIVE, "active"), (ARCHIVED, "archived")):
@@ -311,3 +313,76 @@ def test_without_sign_in_the_headers_allow_any_cache(monkeypatch, asset):
         "public, max-age=31536000, immutable" if is_blob else "public, max-age=3600"
     )
     assert ("etag" in res.headers) == is_blob
+
+
+class _Claims:
+    """Stands in for the check of a sign-in token: every such token carries these claims."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.claims = {}
+
+    async def verify(self, token):
+        return self.claims, self.provider
+
+
+@pytest.fixture
+def sign_in(server):
+    """Signs the member in with the given claims; returns what the server says of them."""
+    provider = auth_module.ProviderConfig("test", "test", "client", "client")
+    server.app.state.auth_verifier = _Claims(provider)
+
+    def _sign_in(**claims):
+        server.app.state.auth_verifier.claims = {"sub": "member", **claims}
+        return server.client.get("/api/me", headers={"Authorization": "Bearer signed-in"}).json()
+
+    return _sign_in
+
+
+@pytest.mark.parametrize(
+    "claims, is_admin",
+    [
+        ({"email": "Admin@Example.com"}, True),
+        ({"email": "admin@example.com", "email_verified": True}, True),
+        ({"email": "admin@example.com", "email_verified": False}, False),
+        ({"email": "admin@example.com", "email_verified": "false"}, False),
+        ({"preferred_username": "admin@example.com"}, False),
+        ({"email": "other@example.com", "preferred_username": "admin@example.com"}, False),
+        ({"email": ["admin@example.com"]}, False),
+        ({}, False),
+    ],
+)
+def test_an_api_token_is_admin_only_where_signing_in_is(server, sign_in, claims, is_admin):
+    me = sign_in(**claims)
+    by_token = server.get("/api/me", "member").json()
+    assert (me["is_admin"], by_token["is_admin"]) == (is_admin, is_admin)
+    assert by_token["email"] == me["email"]
+    assert server.get("/api/admin/users", "member").status_code == (200 if is_admin else 403)
+
+
+def test_every_sign_in_renews_the_address_that_gives_admin_rights(server, sign_in):
+    def by_token():
+        return server.get("/api/me", "member").json()["is_admin"]
+
+    sign_in(email="admin@example.com")
+    assert by_token()
+    sign_in(email="admin@example.com", email_verified=False)
+    assert not by_token()
+    sign_in(email="admin@example.com", email_verified=True)
+    assert by_token()
+    sign_in()
+    assert not by_token()
+
+
+def test_a_user_from_before_the_address_was_stored_has_no_admin_token(server):
+    assert server.get("/api/me", "admin").json()["is_admin"]
+    server.pool.run("UPDATE users SET admin_email = NULL")
+    me = server.get("/api/me", "admin").json()
+    assert (me["email"], me["is_admin"]) == ("admin@example.com", False)
+
+
+def test_an_address_taken_off_the_list_ends_admin_tokens_at_once(server):
+    assert server.get("/api/admin/users", "admin").status_code == 200
+    config = server.app.state.auth_config
+    server.app.state.auth_config = dataclasses.replace(config, admin_emails=frozenset())
+    assert server.get("/api/admin/users", "admin").status_code == 403
