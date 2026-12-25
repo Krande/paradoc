@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import pypandoc
 from docx import Document
 from docx.table import Table as DocxTable
@@ -104,7 +107,7 @@ class WordExporter:
         """
         logger.info("[WordExporter] Converting markdown files to DOCX")
 
-        for mdf in one_doc.md_files_main + one_doc.md_files_app:
+        def convert(mdf) -> None:
             # Use build_file parent as resource path since images are stored relative to build location
             resource_paths = f"--resource-path={mdf.build_file.parent.absolute()}"
             pypandoc.convert_file(
@@ -126,6 +129,10 @@ class WordExporter:
             # pandoc >= 3.12 hashes ids like "eq:basic" into bookmark names; the steps below
             # find equations and cross-references by those ids.
             restore_pandoc_bookmark_names(mdf.new_file, identifiers_in_markdown(mdf.read_built_file()))
+
+        # One pandoc process per file, each with files of its own: run some side by side.
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            list(pool.map(convert, one_doc.md_files_main + one_doc.md_files_app))
 
         logger.info(f"[WordExporter] Converted {len(one_doc.md_files_main) + len(one_doc.md_files_app)} markdown files")
 

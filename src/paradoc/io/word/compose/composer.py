@@ -50,13 +50,17 @@ class Composer(object):
         self.anum_id_mapping = {}
         self._numbering_restarted = set()
 
-    def append(self, doc, remove_property_fields=True):
-        """Append the given document."""
+    def append(self, doc, remove_property_fields=True, renumber=True):
+        """Append the given document. See :meth:`insert` for ``renumber``."""
         index = self.append_index()
-        self.insert(index, doc, remove_property_fields=remove_property_fields)
+        self.insert(index, doc, remove_property_fields=remove_property_fields, renumber=renumber)
 
-    def insert(self, index, doc, remove_property_fields=True):
-        """Insert the given document at the given index."""
+    def insert(self, index, doc, remove_property_fields=True, renumber=True):
+        """Insert the given document at the given index.
+
+        ``renumber=False`` leaves the ids of bookmarks and drawings as they are. They are numbered over the whole
+        composed document, so a caller that adds many documents calls :meth:`renumber_ids` once, after the last.
+        """
         self.reset_reference_mapping()
 
         # Remove custom property fields but keep the values
@@ -91,9 +95,8 @@ class Composer(object):
             index += 1
 
         self.add_styles_from_other_parts(doc)
-        self.renumber_bookmarks()
-        self.renumber_docpr_ids()
-        self.renumber_nvpicpr_ids()
+        if renumber:
+            self.renumber_ids()
         # The two methods below attempt to fix a general issue we have with
         # sections and their properties which is not correctly solved yet.
         # Right now the situation is really messy. When there is only one
@@ -282,7 +285,7 @@ class Composer(object):
 
     def add_styles(self, doc, element):
         """Add styles from the given document used in the given element."""
-        our_style_ids = [s.style_id for s in self.doc.styles]
+        our_style_ids = self._our_style_ids()
         # de-duplicate ids and keep order to make sure tests are not flaky
         used_style_ids = list(
             OrderedDict.fromkeys([e.val for e in xpath(element, ".//w:tblStyle|.//w:pStyle|.//w:rStyle")])
@@ -339,7 +342,12 @@ class Composer(object):
                 for el in style_elements:
                     el.val = our_style_id
             # Update our style ids
-            our_style_ids = [s.style_id for s in self.doc.styles]
+            our_style_ids = self._our_style_ids()
+
+    def _our_style_ids(self):
+        """The ids of our styles, read from the XML: python-docx makes an object per style, for every element added."""
+        w = "{%s}" % NS["w"]
+        return {s.get(w + "styleId") for s in self.doc.styles.element.iterchildren(w + "style")}
 
     def add_numberings(self, doc, element):
         """Add numberings from the given document used in the given element."""
@@ -582,6 +590,12 @@ class Composer(object):
         refs = xpath(element, ".//w:headerReference|.//w:footerReference")
         for ref in refs:
             ref.getparent().remove(ref)
+
+    def renumber_ids(self):
+        """Give the bookmarks and drawings of the composed document unique ids."""
+        self.renumber_bookmarks()
+        self.renumber_docpr_ids()
+        self.renumber_nvpicpr_ids()
 
     def renumber_bookmarks(self):
         """Renumber bookmark IDs while maintaining start/end pairing.
