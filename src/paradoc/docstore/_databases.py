@@ -34,6 +34,9 @@ _OPEN_ATTEMPTS = 5
 READ_ATTEMPTS = 5
 READ_ATTEMPTS_S = 10.0
 
+# How long a change of a database file waits for the reads under way.
+CHANGE_WAIT_S = 10.0
+
 
 def read_attempts() -> Iterator[None]:
     """One item for each attempt that a read may make."""
@@ -118,6 +121,9 @@ class OpenDatabases:
         self._lock = threading.Lock()
         self._idle: list[_Open] = []  # least recently used first
         self._lent: set[_Open] = set()
+        self._changed = threading.Condition(self._lock)  # one of the next two lost an item
+        self._users: list[tuple[str, int]] = []  # key and thread of each use, from before it opens
+        self._changing: set[str] = set()  # keys that are not lent now, see `alone`
 
     @contextmanager
     def use(self, key: str, version: Hashable, path: Path, *, keep: bool = True) -> Iterator[DbManager]:
@@ -126,19 +132,45 @@ class OpenDatabases:
         With ``keep=False`` it is opened for this use alone. Raises FileNotFoundError when it has to
         be opened and there is no such file.
         """
-        entry = self._borrow(key, version, path, keep)
+        user = (key, threading.get_ident())
+        with self._changed:
+            self._changed.wait_for(lambda: key not in self._changing)
+            self._users.append(user)
         try:
-            yield entry.manager
+            entry = self._borrow(key, version, path, keep)
+            try:
+                yield entry.manager
+            finally:
+                self._give_back(entry)
         finally:
-            with self._lock:
-                self._lent.remove(entry)
-                if entry.replaced:
-                    unused = [entry]
-                else:
-                    self._idle.append(entry)
-                    unused = self._idle[:-MAX_IDLE]
-                    del self._idle[:-MAX_IDLE]
-            self._close(unused)
+            with self._changed:
+                self._users.remove(user)
+                self._changed.notify_all()
+
+    @contextmanager
+    def alone(self, key: str) -> Iterator[None]:
+        """Keep the database of ``key`` closed: new uses of it wait until the end of this block.
+
+        Those under way are waited for, without holding the lock, so other keys are not held up.
+        Raises TimeoutError when they, or another such block, take longer than CHANGE_WAIT_S.
+        """
+        ends = time.monotonic() + CHANGE_WAIT_S
+        with self._changed:
+            if (key, threading.get_ident()) in self._users:
+                raise RuntimeError(f"{key} can't be changed by the same thread that reads from it")
+            if not self._changed.wait_for(lambda: key not in self._changing, CHANGE_WAIT_S):
+                raise TimeoutError(f"{key} is still being changed after {CHANGE_WAIT_S} s")
+            self._changing.add(key)
+        try:
+            self.forget(key)
+            with self._changed:
+                if not self._changed.wait_for(lambda: all(k != key for k, _ in self._users), ends - time.monotonic()):
+                    raise TimeoutError(f"{key} is still being read after {CHANGE_WAIT_S} s")
+            yield
+        finally:
+            with self._changed:
+                self._changing.remove(key)
+                self._changed.notify_all()
 
     def forget(self, key: str) -> None:
         """Close the connections to the database of ``key``; those in use after their use."""
@@ -161,6 +193,17 @@ class OpenDatabases:
             with self._lock:
                 self._lent.add(entry)
         return entry
+
+    def _give_back(self, entry: _Open) -> None:
+        with self._lock:
+            self._lent.remove(entry)
+            if entry.replaced:
+                unused = [entry]
+            else:
+                self._idle.append(entry)
+                unused = self._idle[:-MAX_IDLE]
+                del self._idle[:-MAX_IDLE]
+        self._close(unused)
 
     def _retire(self, key: str, but: Optional[Hashable] = None) -> list[_Open]:
         """Take the connections to other versions out of use; returns the idle ones, to be closed.

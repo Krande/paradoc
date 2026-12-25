@@ -16,6 +16,7 @@ from paradoc.db import DbManager, ThreeDData, dataframe_to_table_data
 from paradoc.docstore import LocalDocStore
 
 DOC = "doc_a"
+WINDOWS = os.name == "nt"
 WAIT = 60  # seconds until an event that never comes fails the test; a slow disk alone must not
 
 
@@ -47,7 +48,13 @@ class Folder:
     def open(self) -> LocalDocStore:
         return LocalDocStore(self.root)
 
-    def replace(self, data: bytes) -> None:
+    def replace(self, data: bytes, while_read_by: LocalDocStore | None = None) -> None:
+        """Replace the database from outside, as another program does.
+
+        Windows refuses that while a connection is open. There it goes through the store that reads.
+        """
+        if WINDOWS and while_read_by is not None:
+            return while_read_by.put_bundle_file(DOC, "paradoc.sqlite", data)
         new = self.bundle / "new"
         new.write_bytes(data)
         os.replace(new, self.path)
@@ -104,7 +111,7 @@ class Objects:
     def add_file(self, rel: str, data: bytes) -> None:
         self.memory.put(f"shared/{DOC}/{rel}", data)
 
-    def replace(self, data: bytes) -> None:
+    def replace(self, data: bytes, while_read_by=None) -> None:
         self.memory.put(self.KEY, data)
 
     def remove(self) -> None:
@@ -136,6 +143,44 @@ def objects(tmp_path):
 @pytest.fixture(params=["folder", "objects"])
 def storage(request):
     return request.getfixturevalue(request.param)
+
+
+# For tests in which another program replaces the file while a read has it open.
+not_on_windows = pytest.mark.skipif(WINDOWS, reason="Windows refuses to replace a file that is open")
+
+
+@pytest.fixture
+def windows_rule(monkeypatch):
+    """Everywhere as on Windows: a database can't be replaced or removed while a connection is open."""
+    if WINDOWS:
+        return
+    from paradoc.docstore import _databases, local
+
+    monkeypatch.setattr(local, "_KEEP_OPEN", False, raising=False)
+    lock = threading.Lock()  # nothing is opened between the check and the change
+    opened = []
+    open_existing = _databases._open_existing
+
+    def register(path):
+        with lock:
+            opened.append((path, open_existing(path)))
+            return opened[-1][1]
+
+    def refusing(change, position):
+        def changed(*args, dir_fd=None, **kwargs):
+            path = os.fspath(args[position])
+            with lock:
+                for open_path, manager in opened:
+                    # `rmtree` gives the name in an open folder; the tests have one database then.
+                    if manager.connection is not None and path in (str(open_path), open_path.name):
+                        raise PermissionError(13, "Access is denied", path)
+                return change(*args, **kwargs) if dir_fd is None else change(*args, dir_fd=dir_fd, **kwargs)
+
+        return changed
+
+    monkeypatch.setattr(_databases, "_open_existing", register)
+    monkeypatch.setattr(os, "replace", refusing(os.replace, 1))
+    monkeypatch.setattr(os, "unlink", refusing(os.unlink, 0))
 
 
 def text(store, doc_id=DOC):
@@ -210,6 +255,7 @@ def test_a_document_without_a_database_has_no_tables_until_one_is_uploaded(stora
     assert text(store) == "one"
 
 
+@pytest.mark.parametrize("storage", [pytest.param("folder", marks=not_on_windows), "objects"], indirect=True)
 def test_a_read_under_way_is_not_disturbed_by_a_replacement(storage, database, held_read):
     storage.replace(database("one"))
     store = storage.open()
@@ -240,7 +286,7 @@ def test_many_threads_read_while_the_database_is_replaced(storage, database):
         readers = [pool.submit(read) for _ in range(4)]
         try:
             for number, data in enumerate(versions):
-                storage.replace(data)
+                storage.replace(data, while_read_by=store)
                 stored = number
                 assert text(store) == f"v{number}"
         finally:
@@ -330,7 +376,7 @@ def test_a_replacement_during_a_3d_download_and_table_reads(storage, tmp_path):
         try:
             assert started.wait(WAIT)
             for number, data in enumerate(versions):
-                storage.replace(data)
+                storage.replace(data, while_read_by=store)
                 stored = number
                 assert [rows(key) for key in keys] == [number] * 2
                 assert store.get_three_d_meta(DOC, "m1").caption == str(number)
@@ -353,6 +399,7 @@ def test_a_database_rewritten_in_place_is_read_again(folder, database):
     assert text(store) == "two"
 
 
+@not_on_windows
 def test_a_database_replaced_during_a_read_is_read_again(folder, database, held_read):
     folder.replace(database("one"))
     store = folder.open()
@@ -364,6 +411,7 @@ def test_a_database_replaced_during_a_read_is_read_again(folder, database, held_
         assert under_way.result(WAIT) == "two"
 
 
+@not_on_windows
 def test_a_read_that_fails_because_of_a_replacement_is_repeated(folder, database, monkeypatch):
     folder.replace(database("one"))
     store = folder.open()
@@ -381,6 +429,7 @@ def test_a_read_that_fails_because_of_a_replacement_is_repeated(folder, database
     assert text(store) == "two"
 
 
+@not_on_windows
 def test_replacements_in_quick_succession_do_not_fail_a_read(folder, database, monkeypatch):
     folder.replace(database("one"))
     store = folder.open()
@@ -416,8 +465,9 @@ def test_copies_removed_in_quick_succession_do_not_fail_a_read(objects, database
 
 
 def test_an_unchanged_file_keeps_its_connection(folder, database, monkeypatch):
-    from paradoc.docstore import _databases
+    from paradoc.docstore import _databases, local
 
+    monkeypatch.setattr(local, "_KEEP_OPEN", True)
     folder.replace(database("one"))
     later = time.time() + 60
     monkeypatch.setattr(_databases.time, "time", lambda: later)
@@ -428,8 +478,9 @@ def test_an_unchanged_file_keeps_its_connection(folder, database, monkeypatch):
 
 
 def test_the_number_of_open_connections_is_bounded(folder, database, monkeypatch):
-    from paradoc.docstore import _databases
+    from paradoc.docstore import _databases, local
 
+    monkeypatch.setattr(local, "_KEEP_OPEN", True)
     later = time.time() + 60
     monkeypatch.setattr(_databases.time, "time", lambda: later)
     monkeypatch.setattr(_databases, "MAX_IDLE", 3)
@@ -458,6 +509,137 @@ def _count_opened(monkeypatch) -> list[DbManager]:
 
     monkeypatch.setattr(_databases, "_open_existing", open_existing)
     return opened
+
+
+# ---------------- folder: changes through the store while the database is open ----------------
+
+
+def _until(condition) -> None:
+    ends = time.monotonic() + WAIT
+    while not condition():
+        assert time.monotonic() < ends
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def steady_readers(folder, database):
+    """A store that four threads read from all the time."""
+    folder.replace(database("v0"))
+    store = folder.open()
+    done = threading.Event()
+
+    def read():
+        while not done.is_set():
+            assert text(store) in (None, *(f"v{i}" for i in range(10)))
+
+    with ThreadPoolExecutor(4) as pool:
+        readers = [pool.submit(read) for _ in range(4)]
+        try:
+            yield store
+        finally:
+            done.set()
+        for reader in readers:
+            reader.result(WAIT)
+
+
+def test_uploads_succeed_while_readers_keep_coming(windows_rule, steady_readers, folder, database):
+    for i in range(10):
+        steady_readers.put_bundle_file(DOC, "paradoc.sqlite", database(f"v{i}"))
+        assert text(steady_readers) == f"v{i}"
+    assert [p.name for p in folder.bundle.iterdir()] == ["paradoc.sqlite"]
+
+
+def test_uploads_of_one_document_at_once_all_succeed(windows_rule, steady_readers, folder, database):
+    contents = [database(f"v{i}") for i in range(8)]
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda data: steady_readers.put_bundle_file(DOC, "paradoc.sqlite", data), contents))
+    assert folder.path.read_bytes() in contents
+
+
+def test_a_delete_succeeds_while_readers_keep_coming(windows_rule, steady_readers, folder):
+    folder.add_file("static/manifest.json", b"{}")
+    assert steady_readers.delete_doc(DOC) == 2
+    assert not folder.bundle.exists()
+    assert text(steady_readers) is None
+
+
+def test_an_upload_waits_for_a_read_and_holds_back_only_its_document(windows_rule, folder, database, held_read):
+    folder.replace(database("one"))
+    other = folder.root / "shared" / "doc_b"
+    other.mkdir()
+    (other / "paradoc.sqlite").write_bytes(database("six"))
+    store = folder.open()
+    with ThreadPoolExecutor(3) as pool:
+        under_way = pool.submit(text, store)
+        assert held_read.reached.wait(WAIT)
+        upload = pool.submit(store.put_bundle_file, DOC, "paradoc.sqlite", database("two"))
+        try:
+            _until(lambda: store._databases._changing)
+            later = pool.submit(text, store)
+            assert text(store, "doc_b") == "six"
+            assert not upload.done() and not later.done()
+        finally:
+            held_read.release.set()
+        upload.result(WAIT)
+        assert later.result(WAIT) == "two"
+        assert under_way.result(WAIT) in ("one", "two")
+
+
+@pytest.mark.parametrize("action", ["upload", "delete"])
+def test_a_read_that_does_not_end_fails_the_change(windows_rule, folder, database, held_read, monkeypatch, action):
+    from paradoc.docstore import _databases
+
+    monkeypatch.setattr(_databases, "CHANGE_WAIT_S", 0.2)
+    folder.replace(database("one"))
+    folder.add_file("static/manifest.json", b"{}")
+    store = folder.open()
+    with ThreadPoolExecutor(1) as pool:
+        under_way = pool.submit(text, store)
+        assert held_read.reached.wait(WAIT)
+        with pytest.raises(TimeoutError, match="still being read"):
+            if action == "upload":
+                store.put_bundle_file(DOC, "paradoc.sqlite", database("two"))
+            else:
+                store.delete_doc(DOC)
+        assert text(store) == "one"
+        assert sorted(p.name for p in folder.bundle.iterdir()) == ["paradoc.sqlite", "static"]
+        assert (folder.bundle / "static" / "manifest.json").exists()
+        held_read.release.set()
+        assert under_way.result(WAIT) == "one"
+    store.put_bundle_file(DOC, "paradoc.sqlite", database("two"))
+    assert text(store) == "two"
+
+
+def test_an_idle_store_does_not_block_an_upload_through_another(windows_rule, folder, database, monkeypatch):
+    from paradoc.docstore import _databases
+
+    later = time.time() + 60  # the file is old enough for its connection to be kept
+    monkeypatch.setattr(_databases.time, "time", lambda: later)
+    folder.replace(database("one"))
+    reader, writer = folder.open(), folder.open()
+    assert text(reader) == "one"
+    writer.put_bundle_file(DOC, "paradoc.sqlite", database("two"))
+    assert text(reader) == "two"
+
+
+def test_a_failed_change_lets_the_readers_go_on(folder, database):
+    folder.replace(database("one"))
+    store = folder.open()
+    with pytest.raises(ValueError):
+        with store._databases.alone(str(folder.path)):
+            raise ValueError
+    assert text(store) == "one"
+
+
+def test_a_change_inside_a_read_of_the_same_thread_is_an_error(folder, database):
+    from paradoc.docstore._databases import FileVersion
+
+    folder.replace(database("one"))
+    databases = folder.open()._databases
+    with databases.use("key", FileVersion.of(folder.path), folder.path):
+        with pytest.raises(RuntimeError, match="same thread"):
+            with databases.alone("key"):
+                pass
 
 
 # ---------------- object store ----------------

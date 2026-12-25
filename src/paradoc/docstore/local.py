@@ -44,6 +44,10 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
+# Windows refuses to replace or remove a file that is open. An idle connection would keep every other
+# process from doing so, for as long as this one runs.
+_KEEP_OPEN = os.name != "nt"
+
 
 class LocalDocStore(DocStore):
     """Filesystem-backed doc store. Scope-aware in multi-doc mode."""
@@ -108,8 +112,9 @@ class LocalDocStore(DocStore):
             if version is None:
                 self._databases.forget(str(path))
                 return None
+            keep = _KEEP_OPEN and version.is_settled()
             try:
-                with self._databases.use(str(path), version, path, keep=version.is_settled()) as db:
+                with self._databases.use(str(path), version, path, keep=keep) as db:
                     result = read(db)
             except Exception:  # a mix of two contents fails in sqlite, or later when it is decoded
                 if FileVersion.of(path) == version:
@@ -122,16 +127,21 @@ class LocalDocStore(DocStore):
     def _change_db_file(self, path: Path, change: Callable[[], None]) -> None:
         """Do ``change``, which replaces or removes the database at ``path``.
 
-        Windows refuses that while the file is open, so the connection is closed first, and a read
-        that is still under way gets a moment to finish.
+        Windows refuses that while the file is open. Then the reads under way are waited for, and new
+        ones wait for the change. Another process that has the file open gets a moment to close it.
         """
-        for _ in range(20):
-            self._databases.forget(str(path))
-            try:
-                return change()
-            except PermissionError:
-                time.sleep(0.05)
-        change()
+        self._databases.forget(str(path))
+        try:
+            return change()
+        except PermissionError:
+            pass
+        with self._databases.alone(str(path)):
+            for _ in range(20):
+                try:
+                    return change()
+                except PermissionError:
+                    time.sleep(0.05)
+            change()
 
     # ---------------- DocStore interface ----------------
 
@@ -227,7 +237,14 @@ class LocalDocStore(DocStore):
         if not bundle_root.is_dir():
             return 0
         n = sum(1 for p in bundle_root.rglob("*") if p.is_file())
-        self._change_db_file(bundle_root / self.db_filename, lambda: shutil.rmtree(bundle_root))
+        database = bundle_root / self.db_filename
+
+        def remove() -> None:
+            # The database first: when it can't be removed, the document stays whole.
+            database.unlink(missing_ok=True)
+            shutil.rmtree(bundle_root)
+
+        self._change_db_file(database, remove)
         return n
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional["BundleManifest"]:
