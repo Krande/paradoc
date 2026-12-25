@@ -318,3 +318,42 @@ def test_key_is_stable_between_processes(tmp_path):
     assert _run_process(tmp_path / "doc", MANY_VALUES, seed=3) == [1, 210]
     changed = MANY_VALUES.replace("E = 210", "E = 999")
     assert _run_process(tmp_path / "doc", changed, seed=1) == [0, 999]
+
+
+def test_function_taken_into_a_class_is_followed(tmp_path):
+    source = (
+        "K = {k}\ndef compute(self):\n    return K\nclass A:\n    f = compute\n"
+        "@task\ndef read():\n    return A().f()\n"
+    )
+    _build(tmp_path / "doc", source.format(k=1))
+    assert _counts(_build(tmp_path / "doc", source.format(k=1))) == (1, 0)
+    assert _counts(_build(tmp_path / "doc", source.format(k=2))) == (0, 1)
+
+
+def test_library_class_with_a_slot_named_like_a_function_attribute(tmp_path, monkeypatch):
+    """The class then has a descriptor, not a dict, under `__globals__`."""
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "slotted_package.py").write_text(
+        "LIMIT = 3\n"
+        "class Reference:\n"
+        "    __slots__ = ('__globals__', '__closure__', '__code__', '__func__', '__self__', '__wrapped__')\n"
+        "    def limit(self):\n        return LIMIT\n"
+        "def make():\n    return Reference().limit()\n"
+    )
+    monkeypatch.syspath_prepend(str(site))
+    source = "import slotted_package\n@task\ndef read():\n    return slotted_package.make()\n"
+    _build(tmp_path / "doc", source)
+    assert _counts(_build(tmp_path / "doc", source)) == (1, 0)
+
+
+def test_class_with_a_property_named_module(tmp_path, caplog):
+    source = (
+        "class A:\n    @property\n    def __module__(self):\n        return 'a'\n    def f(self):\n        return {x}\n"
+        "@task\ndef read():\n    return A().f()\n"
+    )
+    # Its real module cannot be told, so neither can its source.
+    with caplog.at_level(logging.WARNING, logger="paradoc"):
+        for _ in range(2):
+            assert _counts(_build(tmp_path / "doc", source.format(x=1))) == (0, 1)
+    assert "no source for class A" in caplog.text

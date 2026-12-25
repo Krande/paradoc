@@ -39,9 +39,10 @@ from __future__ import annotations
 
 import contextlib
 import pickle
+import secrets
 import sys
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Iterator, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -58,7 +59,9 @@ class Serializer(Protocol):
         """Write `obj` to `path`. Caller ensures the parent dir exists.
         Implementations should be atomic (write-then-rename pattern)
         when the format permits — partial files on a crash break
-        future reads."""
+        future reads. The temporary name must be another one for each
+        write (see `atomic_write`): two processes may write one key at
+        the same time. An OSError means "not stored"; the build goes on."""
 
     def load(self, path: Path) -> Any:
         """Read and return the object at `path`. Raises whatever the
@@ -88,18 +91,30 @@ class PickleSerializer:
         self.recursion_limit = recursion_limit
 
     def dump(self, obj: Any, path: Path) -> None:
-        # Atomic publish via write-then-rename so a crash mid-write
-        # doesn't leave a half-pickled file at the destination key.
-        tmp = path.with_suffix(path.suffix + ".tmp")
         with _bumped_recursion_limit(self.recursion_limit):
-            with tmp.open("wb") as fh:
+            with atomic_write(path) as fh:
                 pickle.dump(obj, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        tmp.replace(path)
 
     def load(self, path: Path) -> Any:
         with _bumped_recursion_limit(self.recursion_limit):
             with path.open("rb") as fh:
                 return pickle.load(fh)
+
+
+@contextlib.contextmanager
+def atomic_write(path: Path) -> Iterator[BinaryIO]:
+    """Write to a file of its own beside `path`, and move it there when all is written.
+
+    When something fails that file is removed, and `path` is as it was."""
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        with tmp.open("xb") as fh:
+            yield fh
+        tmp.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 @contextlib.contextmanager

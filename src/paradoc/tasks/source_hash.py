@@ -6,7 +6,9 @@ A stale result is worse than a slow build, so whatever cannot be hashed stably r
 What we hash:
 
 - The source of the task's function, parsed to AST then `ast.dump()`-ed, so whitespace and comment
-  changes are free. Its defaults, attributes and closure count too.
+  changes are free. Its defaults, attributes and closure count too. It is proven to be the source of
+  the code that runs (`running_source.py`): when the file changed since it was imported there is no
+  hash but a `SourceChangedError`.
 - Every global or closure name that source reads, looked up when the key is computed. Functions and
   classes are followed into their own source and names; `module.NAME` is followed to the value. Any
   other object counts by value: plain values and containers directly, everything else by the state
@@ -15,7 +17,9 @@ What we hash:
   A dict counts in its order (a table built from it has that order), a set without one.
 - For library code (the standard library, installed packages, paradoc itself): the source of the
   functions reached, with `module@version` for modules and what has no Python source, and only the
-  *type* of the objects in library modules. The package a task is defined in is never library code.
+  *type* of the objects in library modules. Their bytecode counts beside the source, so a package
+  updated under a running process gives a key of its own. The package a task is defined in is never
+  library code.
 
 What cannot be hashed, and so is never reused: objects that cannot be pickled (open files,
 generators, connections) and functions without source. Locks count by type, loggers by name.
@@ -32,7 +36,9 @@ What the key does not see (`version_probe` and `@task(depends_on=[...])` are for
 
 from __future__ import annotations
 
+import array
 import ast
+import dataclasses
 import enum
 import functools
 import hashlib
@@ -48,25 +54,24 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from .models import TaskFn
+from .running_source import (
+    Source,
+    UnstableValueError,
+    class_source,
+    code_digest,
+    function_source,
+    module_name,
+)
 
 _MISSING = object()
 _ATOMS = (type(None), type(Ellipsis), type(NotImplemented), bool, int, float, complex, str, bytes)
 _LOCKS = (type(threading.Lock()), type(threading.RLock()))
 _LRU_CACHE = type(functools.lru_cache(lambda: None))
 _STDLIB = os.path.dirname(os.__file__) + os.sep
+# From Python 3.14 on, the first call gives the module `ast` another global. Hashing library code that
+# reaches `ast` would find it or not, depending on what ran before.
+ast.unparse(ast.Constant(None))
 _HEAP_TYPE = 1 << 9  # Py_TPFLAGS_HEAPTYPE: unset for the types built into the interpreter
-
-
-class UnstableValueError(ValueError):
-    """Something a task reads has no stable hash. `variable` is the path of names to it."""
-
-    def __init__(self, reason: str, variable: Optional[str] = None) -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.variable = variable
-
-    def __str__(self) -> str:
-        return f"{self.variable or 'the task'} cannot be hashed ({self.reason})"
 
 
 def ast_source_hash(fn: Any, *, owner: Optional[TaskFn] = None) -> bytes:
@@ -75,12 +80,25 @@ def ast_source_hash(fn: Any, *, owner: Optional[TaskFn] = None) -> bytes:
     `owner` is the task the hash is for, when `fn` is not that task itself: its package is hashed by
     value even when it is an installed one. Raises `UnstableValueError` when there is no stable hash.
     """
-    task = owner if owner is not None else fn
-    own_module = getattr(task.fn, "__module__", None) if isinstance(task, TaskFn) else None
-    hasher = _Hasher((own_module or "").partition(".")[0])
+    hasher = _Hasher(_package_of(owner if owner is not None else fn))
     with _reading(None):
         hasher.reference(fn)
     return hasher.digest()
+
+
+def arguments_hash(kwargs: dict[str, Any], owner: TaskFn) -> bytes:
+    """Hash the arguments of a cell of `owner`, exactly as constants are hashed: a dict counts in its
+    order. The names are sorted, as arguments are passed by name. Raises `UnstableValueError` as well."""
+    hasher = _Hasher(_package_of(owner))
+    for name, value in sorted(kwargs.items()):
+        hasher.value(name)
+        with _reading(f"argument {name}"):
+            hasher.value(value)
+    return hasher.digest()
+
+
+def _package_of(task: Any) -> str:
+    return module_name(task.fn).partition(".")[0] if isinstance(task, TaskFn) else ""
 
 
 @contextmanager
@@ -102,6 +120,7 @@ class _Hasher:
         # id -> (position, object). A second visit writes the position, so that which object is
         # meant still counts. Holding the object keeps its id from being given to another one.
         self._seen: dict[int, tuple[int, Any]] = {}
+        self._methods: dict[int, tuple[int, Any]] = {}  # not in `_seen`: their names are still to be followed
         self._library_seen: dict[int, Any] = {}
 
     def digest(self) -> bytes:
@@ -146,8 +165,9 @@ class _Hasher:
             self._add("library", label)
         elif kind in (tuple, list):
             self._add(kind.__name__, len(obj))
-            for item in obj:
-                self.value(item)
+            if len(obj) < 100 or not self._alike(obj):
+                for item in obj:
+                    self.value(item)
         elif kind in (dict, types.MappingProxyType):
             self._add(kind.__name__, len(obj))
             for key, item in obj.items():
@@ -195,10 +215,24 @@ class _Hasher:
         self.value(type(items))
         self.value(getattr(items, "__dict__", None))
 
+    def _alike(self, items: Any) -> bool:
+        """Hash a long list of only floats, ints or strings in one go. False when it is something else."""
+        kinds = set(map(type, items))
+        if kinds == {float}:
+            self._add("floats", array.array("d", items).tobytes())
+        elif kinds == {int}:
+            self._add("ints", ",".join(map(hex, items)))
+        elif kinds == {str}:
+            self._add("texts", ",".join(map(str, map(len, items))))
+            self._add("text", "".join(items))
+        else:
+            return False
+        return True
+
     def _object(self, obj: Any) -> None:
         """Any other instance: the state it gives to pickle, which refuses what has hidden state."""
         kind = type(obj)
-        type_name = f"{kind.__module__}.{kind.__qualname__}"
+        type_name = f"{module_name(kind)}.{kind.__qualname__}"
         try:
             reduce = dispatch_table.get(kind)
             state = reduce(obj) if reduce is not None else obj.__reduce_ex__(4)
@@ -209,7 +243,7 @@ class _Hasher:
             raise
         except Exception as exc:  # noqa: BLE001 - the object's own code; whatever fails has no hash
             raise UnstableValueError(f"{type_name}: {exc}") from exc
-        if isinstance(state, str) and kind.__module__ != "typing":
+        if isinstance(state, str) and module_name(kind) != "typing":
             # Pickled by name alone, which says nothing about its value. A TypeVar is its name.
             raise UnstableValueError(f"{type_name} has only a name")
         self._add("object", type_name)
@@ -228,7 +262,7 @@ class _Hasher:
                 with _reading(name):
                     self.value(item)
         else:
-            source = _user_source(fn)
+            source = function_source(fn.__code__, fn.__globals__)
             if source is None:
                 raise UnstableValueError(f"no source for function {fn.__qualname__}")
             self._source(source, {**fn.__globals__, **_closure(fn)})
@@ -237,15 +271,24 @@ class _Hasher:
         self.value(fn.__dict__)  # holds `__wrapped__` for a functools.wraps decorator
 
     def _class(self, cls: type) -> None:
-        self._add("class", f"{cls.__module__}.{cls.__qualname__}")
+        self._add("class", f"{module_name(cls)}.{cls.__qualname__}")
         if not cls.__flags__ & _HEAP_TYPE:
             return
-        source = _user_source(cls)
-        if self._is_library(cls.__module__) and source is not None:
+        if self._is_library(module_name(cls)) and _safe_getsource(cls) is not None:
             self._library_source(cls)
             return
+        source = class_source(cls)
+        # The text is that of the file, and a class does not keep the code of its body. So what the
+        # body made counts as well: the text of a new version never goes with the class of the old one.
+        for part in (type(cls), *cls.__bases__):
+            self._add("base", f"{module_name(part)}.{part.__qualname__}")
+        for name, attr in vars(cls).items():
+            for fn in _member_functions(attr):
+                self._add("method", name)
+                with _reading(f"{cls.__qualname__}.{name}"):
+                    self._method(fn)
         if source is not None:
-            scope = dict(getattr(sys.modules.get(cls.__module__), "__dict__", {}))
+            scope = dict(getattr(sys.modules.get(module_name(cls)), "__dict__", {}))
             for attr in vars(cls).values():
                 scope.update(_closure(getattr(attr, "__func__", attr)))
             self._source(source, scope)
@@ -254,19 +297,56 @@ class _Hasher:
         else:
             raise UnstableValueError(f"no source for class {cls.__qualname__}")
         for name, attr in vars(cls).items():
-            # Methods and descriptors are in the source.
+            if isinstance(attr, type) and (module_name(attr), attr.__qualname__) == (
+                module_name(cls),
+                f"{cls.__qualname__}.{name}",
+            ):
+                with _reading(f"{cls.__qualname__}.{name}"):
+                    self.value(attr)
+            # Methods are done, descriptors are in the source.
             if name.startswith("__") or name == "_abc_impl" or callable(attr) or hasattr(type(attr), "__get__"):
                 continue
+            if name == "_value2member_map_":
+                continue  # of an enum: its members, and each combination of flags once it was used
             self._add("attribute", name)
             with _reading(f"{cls.__qualname__}.{name}"):
                 self.value(attr)
+        fields = vars(cls).get("__dataclass_fields__")
+        for field in fields.values() if isinstance(fields, dict) else ():
+            if field.default_factory is not dataclasses.MISSING:  # a default is an attribute
+                with _reading(f"{cls.__qualname__}.{field.name}"):
+                    self.value(field.default_factory)
 
-    def _source(self, source: str, scope: dict[str, Any]) -> None:
-        tree = ast.parse(source)
-        self._add("source", ast.dump(tree, annotate_fields=False))
-        global_names = _global_names(source)
+    def _method(self, fn: types.FunctionType) -> None:
+        """Prove a method's code, and hash what it holds that its class's source shows only as text.
+
+        The names it reads are followed with that source."""
+        if id(fn) in self._methods:
+            self._add("seen", self._methods[id(fn)][0])
+            return
+        self._methods[id(fn)] = (len(self._methods), fn)
+        source = None
+        if not self._is_library(fn.__globals__.get("__name__") or ""):
+            source = function_source(fn.__code__, fn.__globals__)
+        if source is None:  # by a library's decorator, or generated (`__init__` of a dataclass)
+            self._add("code", code_digest(fn.__code__))
+        else:
+            self._add("source", source.dump)
+            self.value(fn.__defaults__)
+            self.value(fn.__kwdefaults__)
+        for item in _closure(fn).values():
+            if isinstance(item, types.FunctionType):
+                self._method(item)
+            elif type(item) in _ATOMS:
+                self.value(item)
+            else:
+                self._add("closure", type(item).__qualname__)
+
+    def _source(self, source: Source, scope: dict[str, Any]) -> None:
+        self._add("source", source.dump)
+        global_names = _global_names(source.text)
         done = set()
-        for chain in _referenced_names(tree):
+        for chain in _referenced_names(source.tree):
             if global_names is not None and chain[0] not in global_names:
                 continue  # a local variable, whatever the module has under that name
             obj = scope.get(chain[0], _MISSING)
@@ -307,10 +387,10 @@ class _Hasher:
             return None
         names = [n for n in (getattr(obj, a, None) for a in ("__qualname__", "__name__")) if isinstance(n, str)]
         owner = getattr(obj, "__self__", None)
-        for module_name in (getattr(obj, "__module__", None), type(obj).__module__, type(owner).__module__):
-            if not isinstance(module_name, str) or not self._is_library(module_name):
+        for offered_by in map(module_name, (obj, type(obj), type(owner))):
+            if not self._is_library(offered_by):
                 continue
-            for module in (sys.modules.get(module_name), sys.modules.get(module_name.partition(".")[0])):
+            for module in (sys.modules.get(offered_by), sys.modules.get(offered_by.partition(".")[0])):
                 for name in names:
                     found: Any = module
                     for part in name.split("."):
@@ -323,6 +403,15 @@ class _Hasher:
     def _library_source(self, obj: Any) -> None:
         source = _safe_getsource(obj)
         self._add("source", source if source is not None else _module_fingerprint(obj))
+        self._library_code(obj)
+
+    def _library_code(self, obj: Any) -> None:
+        """What runs, next to the text: the package may have been updated since it was imported.
+
+        Then the two are of different versions, a pair that no other process has a key for."""
+        members = vars(obj).values() if isinstance(obj, type) else (obj,)
+        for fn in (fn for member in members for fn in _member_functions(member)):
+            self._add("code", code_digest(fn.__code__))
 
     def _library(self, root: Any) -> None:
         """The source of the library functions reached from `root`; other objects by type or version."""
@@ -336,6 +425,7 @@ class _Hasher:
             if id(obj) in self._library_seen:
                 continue
             self._library_seen[id(obj)] = obj
+            self._library_code(obj)
             source = _safe_getsource(obj)
             if source is None:
                 self._add("library", _module_fingerprint(obj))
@@ -361,25 +451,15 @@ def _closure(fn: Any) -> dict[str, Any]:
     return cells
 
 
-def _user_source(obj: Any) -> Optional[str]:
-    """The source of a function or class as text that parses by itself, or None."""
-    code = getattr(obj, "__code__", None)
-    try:
-        if code is not None and code.co_name == "<lambda>":
-            # getsource() cuts a lambda at the end of a line; take it from the parsed file. Those that
-            # start on the same line cannot be told apart, so all of them count.
-            lines, _ = inspect.findsource(code)
-            nodes = ast.walk(ast.parse("".join(lines)))
-            found = [n for n in nodes if isinstance(n, ast.Lambda) and n.lineno == code.co_firstlineno]
-            return "\n".join(ast.unparse(n) for n in found) or None
-        # Of the code object: getsource(fn) would skip a decorator's wrapper.
-        source = inspect.getsource(code or obj)
-        if source[:1].isspace():
-            source = "if 1:\n" + source  # a method or nested function
-        ast.parse(source)
-        return source
-    except (OSError, TypeError, SyntaxError):
-        return None
+def _member_functions(attr: Any) -> list[types.FunctionType]:
+    """The Python functions a function, method or attribute of a class calls directly."""
+    if isinstance(attr, property):
+        parts = (attr.fget, attr.fset, attr.fdel)
+    elif isinstance(attr, functools.cached_property):
+        parts = (attr.func,)
+    else:
+        parts = (getattr(attr, "__func__", attr),)  # of a classmethod, staticmethod or bound method
+    return [part for part in parts if isinstance(part, types.FunctionType)]
 
 
 def _global_names(source: str) -> Optional[set[str]]:
@@ -445,7 +525,9 @@ def _attribute_chain(node: ast.Attribute) -> Optional[tuple[str, ...]]:
 def _resolve_library_name(fn: Any, chain: tuple[str, ...]) -> Any:
     """Walk a name chain through closure / fn.__globals__ -> attributes. None when it leads nowhere."""
     closure = _closure(fn)
-    obj = closure[chain[0]] if chain[0] in closure else getattr(fn, "__globals__", {}).get(chain[0])
+    # A class may have a slot or property of that name, and then a descriptor is found.
+    scope = getattr(fn, "__globals__", None)
+    obj = closure[chain[0]] if chain[0] in closure else scope.get(chain[0]) if isinstance(scope, dict) else None
     for part in chain[1:]:
         if obj is None or obj is _MISSING:
             return None
@@ -471,4 +553,4 @@ def _module_fingerprint(obj: Any) -> str:
             return f"{mod.__name__}@{version}"
         return mod.__name__
     tp = type(obj)
-    return f"<instance:{tp.__module__}.{tp.__qualname__}>"
+    return f"<instance:{module_name(tp)}.{tp.__qualname__}>"
