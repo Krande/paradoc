@@ -126,10 +126,13 @@ def dispatch_outcomes(runner, one) -> int:
     from paradoc.db import dataframe_to_table_data, plotly_figure_to_plot_data
 
     count = 0
-    for cell_id, result in runner._results.items():
-        for outcome in iter_outcomes(result):
-            _dispatch_one(outcome, one, dataframe_to_table_data, plotly_figure_to_plot_data)
-            count += 1
+    with one.db_manager.registering("task"):
+        for cell_id, result in runner._results.items():
+            for outcome in iter_outcomes(result):
+                _dispatch_one(outcome, one, dataframe_to_table_data, plotly_figure_to_plot_data)
+                count += 1
+    # The database outlives the build: what a task registered in an earlier one and none does now must go.
+    one.db_manager.drop_unregistered("task", one.source_dir / "data.db")
     return count
 
 

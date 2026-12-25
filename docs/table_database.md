@@ -94,6 +94,23 @@ with DbManager("my_data.db") as db:
     print(f"Available tables: {all_tables}")
 ```
 
+### 4. The database of a document
+
+`OneDoc` reads `data.db` in its work directory, `one.db_manager`:
+
+- A `data.db` in the source directory is copied there, again whenever its content changes (its file time does
+  not matter), and removed with it. The new copy replaces the rows a script had added to the old one.
+- Rows a script adds with `one.db_manager.add_table(...)` stay for later builds in the same work directory.
+- Rows that a task's outcome or a figure block registers last until a build in which nothing registers them.
+- A work directory last used for another source directory is started clean.
+- A `data.db` you put in the work directory yourself is used, but the source directory is the lasting place
+  for it. When the work directory is started clean or the source's `data.db` changes, yours is set aside as
+  `data.db.old` (`data.db.old.1`, ... when the name is taken), with the rows scripts have added to it. To use
+  it again, copy it to the source directory as `data.db`, if there is none.
+- A database paradoc made itself is deleted then, with the rows scripts have added to it.
+- A `data.db` found beside the output of a paradoc version that did not note the source is set aside too, as
+  its origin is unknown.
+
 ## Markdown Annotations
 
 ### Syntax
