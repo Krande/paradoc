@@ -2,6 +2,7 @@ import type { Attr } from './types'
 import { getEmbeddedImage, getStaticBasePath, isStaticMode } from '../sections/store'
 import { getRuntimeConfig } from '../transport'
 import { docApiPath, isDocApiPath } from '../transport/docScope'
+import { safeClasses, safeId, safeProps } from './safeHtml'
 
 /**
  * Check if a URL is absolute or a data URL
@@ -95,10 +96,17 @@ export async function resolveAssetUrl(src: string, docId?: string): Promise<stri
   }
 }
 
+/** Whether an address is the server's own API, the only place the reader's bearer token may go. */
+export function isOwnApiUrl(url: string): boolean {
+  const base = (getRuntimeConfig().apiBase || '').replace(/\/$/, '')
+  return url.startsWith('/api/') || (base !== '' && url.startsWith(`${base}/api/`))
+}
+
 /**
- * Convert Pandoc Attr to React props
+ * Convert Pandoc Attr to React props. Only the attributes `safeProps` lists get through, so that no
+ * attribute of a document can replace an address or a prop the reader sets.
  */
-export function attrs(a: Attr | undefined): { id?: string; className?: string; [k: string]: string | undefined } {
+export function attrs(a: Attr | undefined): { id?: string; className?: string; [k: string]: any } {
   if (!a) return {}
 
   // Handle both array form [id, classes, attributes] and object form {id, classes, attributes}
@@ -118,29 +126,15 @@ export function attrs(a: Attr | undefined): { id?: string; className?: string; [
     attributes = a.attributes || []
   }
 
-  const other: Record<string, string> = {}
-
-  // Handle attributes as array of [key, value] pairs (Pandoc format)
-  if (Array.isArray(attributes)) {
-    for (const attr of attributes) {
-      if (Array.isArray(attr) && attr.length >= 2) {
-        const [k, v] = attr
-        if (typeof k === 'string' && typeof v === 'string') {
-          other[k] = v
-        }
-      }
-    }
-  } else {
-    // Handle attributes as object (legacy format)
-    for (const k in attributes || {}) {
-      const v = attributes[k]
-      if (typeof v === 'string') other[k] = v
-    }
-  }
+  // Attributes as an array of [key, value] pairs (Pandoc format) or as an object (legacy format)
+  const entries: unknown[] = Array.isArray(attributes) ? attributes : Object.entries(attributes)
+  const pairs = entries.filter(
+    (e): e is [string, string] => Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string',
+  )
 
   return {
-    id: id || undefined,
-    className: (classes || []).join(' ') || undefined,
-    ...other
+    ...safeProps(pairs),
+    id: (id && safeId(id)) || undefined,
+    className: safeClasses(classes).join(' ') || undefined,
   }
 }

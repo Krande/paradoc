@@ -2,6 +2,7 @@ import React from 'react'
 import type { Plain, Para, Header, BulletList, OrderedList, CodeBlock, BlockQuote, RawBlock, PandocInline } from './types'
 import type { HeadingNumbering } from './headingNumbers'
 import { attrs } from './utils'
+import { isHtmlFormat, safeHtml } from './safeHtml'
 import { renderInlines } from './inlineRenderers'
 import { PlotRenderer } from '../components/PlotRenderer'
 import { TableRenderer } from '../components/TableRenderer'
@@ -123,14 +124,11 @@ export function renderHorizontalRule(key?: React.Key, sourceInfo?: { source_file
 }
 
 /**
- * Render a RawBlock
+ * Render a RawBlock: HTML through the filter; raw content for another export (LaTeX such as the
+ * \appendix marker, OpenXML) is left out.
  */
 export function renderRawBlock(b: RawBlock, key?: React.Key, sourceInfo?: { source_file?: string; source_dir?: string }): React.ReactElement | null {
-  const [, html] = b.c
-  // Filter out \appendix LaTeX commands - they're used internally to mark appendix sections
-  // but should not be rendered in the frontend
-  if (html.includes('\\appendix')) {
-    return null
-  }
-    return <SourceBadge key={key} sourceInfo={sourceInfo}><div dangerouslySetInnerHTML={{ __html: html }} /></SourceBadge>
+  const [format, html] = b.c
+  if (!isHtmlFormat(format)) return null
+    return <SourceBadge key={key} sourceInfo={sourceInfo}><div dangerouslySetInnerHTML={{ __html: safeHtml(html) }} /></SourceBadge>
 }

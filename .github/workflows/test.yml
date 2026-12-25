@@ -83,7 +83,7 @@ jobs:
           pixi-version: v0.68.0
           environments: frontend
           cache: true
-      # The unit tests need no packages, only a Node that runs TypeScript; the typecheck needs them.
-      - run: pixi run -e frontend npm test
+      # The unit tests of the HTML filter and the typecheck need the packages.
       - run: pixi run -e frontend npm ci
+      - run: pixi run -e frontend npm test
       - run: pixi run -e frontend npm run typecheck
