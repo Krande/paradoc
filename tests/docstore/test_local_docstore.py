@@ -87,7 +87,7 @@ def test_open_binary_unknown_key(tmp_path):
 
 
 def test_traversal_attempt_rejected(tmp_path):
-    # Multi-doc store: an empty root (no db file) keeps `_is_single_doc()`
+    # Multi-doc store: an empty root (no manifest, no db file) keeps `_is_single_doc()`
     # False, so the scope-relative traversal guard in `_bundle_dir` runs
     # (single-doc mode treats the root as the bundle and ignores doc_id).
     store = LocalDocStore(tmp_path)
@@ -132,3 +132,63 @@ def test_republish_replaces_cached_metadata(tmp_path):
     assert second is not None
     assert second.size == len(glb2)
     assert second.sha256 == hashlib.sha256(glb2).hexdigest()
+
+
+def _files(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def test_root_bundle_without_database_is_a_single_doc(tmp_path):
+    write_manifest(tmp_path, doc_id="plain")
+    before = _files(tmp_path)
+    store = LocalDocStore(tmp_path)
+
+    assert store.list_doc_ids() == ["plain"]
+    assert store.list_doc_ids(Scope.user("u1")) == []
+    assert store.get_bundle_manifest("plain").doc_id == "plain"
+    assert store.get_table("plain", "nope") is None
+    assert store.get_plot("plain", "nope") is None
+    assert store.get_three_d_meta("plain", "nope") is None
+    assert store.get_three_d_poster("plain", "nope") is None
+    with pytest.raises(KeyError):
+        asyncio.run(store.open_binary("plain", "nope"))
+    # As for a root bundle with a database, its files can't be replaced or deleted through the store.
+    with pytest.raises(PermissionError):
+        store.put_bundle_file("plain", "files/a.txt", b"a")
+    with pytest.raises(PermissionError):
+        store.delete_doc("plain")
+    # Looking for a key must not create a database in the served folder.
+    assert _files(tmp_path) == before
+
+
+def test_root_database_without_manifest_is_a_single_doc(tmp_path):
+    bundle, _, _ = _build_single_doc_bundle(tmp_path)
+    (bundle / "manifest.json").unlink()
+    store = LocalDocStore(bundle)
+    assert store.list_doc_ids() == ["bundle"]
+    assert store.get_table("bundle", "t1") is not None
+
+
+def test_root_bundle_written_after_the_store_was_created(tmp_path):
+    src, doc_id, _ = _build_single_doc_bundle(tmp_path)
+    root = tmp_path / "root"
+    store = LocalDocStore(root)
+    assert store.list_doc_ids() == []
+
+    write_manifest(root, doc_id=doc_id)
+    assert store.list_doc_ids() == [doc_id]
+    assert store.get_table(doc_id, "t1") is None
+
+    # The database is copied after the manifest: an earlier miss must not hide it.
+    (root / "paradoc.sqlite").write_bytes((src / "paradoc.sqlite").read_bytes())
+    assert store.get_table(doc_id, "t1") is not None
+
+
+@pytest.mark.parametrize(
+    "text", ['{"docId": "other", "sections": []}', '{"doc_id": ', "[]"], ids=["export", "cut", "list"]
+)
+def test_other_manifest_in_a_multi_doc_root_is_not_a_bundle(tmp_path, text):
+    """A static export also has a manifest.json, of another form."""
+    write_manifest(tmp_path / "shared" / "plain", doc_id="plain")
+    (tmp_path / "manifest.json").write_text(text, encoding="utf-8")
+    assert LocalDocStore(tmp_path).list_doc_ids() == ["plain"]

@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import aclosing
 from typing import Any
 
 from paradoc.docstore import DocStore
@@ -100,7 +101,7 @@ async def handle_binary_fetch_request(
 
     async with lock:
         try:
-            meta = doc_store.get_three_d_meta(doc_id, key)
+            meta = await asyncio.to_thread(doc_store.get_three_d_meta, doc_id, key)
         except (PermissionError, FileNotFoundError) as exc:
             await _send_error(ws, request_id, str(exc))
             return
@@ -145,11 +146,12 @@ async def handle_binary_fetch_request(
 
         sent = 0
         try:
-            async for chunk in stream:
-                if not chunk:
-                    continue
-                await ws.send(chunk)
-                sent += 1
+            async with aclosing(stream):
+                async for chunk in stream:
+                    if not chunk:
+                        continue
+                    await ws.send(chunk)
+                    sent += 1
         except Exception as exc:
             logger.error(f"binary stream send failed: {exc}", exc_info=True)
             await _send_error(ws, request_id, "stream interrupted")
