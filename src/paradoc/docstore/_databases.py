@@ -86,9 +86,11 @@ def _open_existing(path: Path) -> DbManager:
         except sqlite3.OperationalError:
             if not path.exists():
                 raise FileNotFoundError(f"no such database: {path}") from None
-            # It may have been missing a moment ago: another thread removes and downloads copies.
+            # It may have been missing a moment ago: another thread removes and downloads copies. Or
+            # it is just being deleted, which Windows shows as a file that can't be opened.
             if attempt == _OPEN_ATTEMPTS:
                 raise
+            time.sleep(0.02)
     connection.row_factory = sqlite3.Row
     manager = DbManager(path)
     manager.connection = connection

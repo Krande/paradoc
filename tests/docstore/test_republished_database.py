@@ -627,6 +627,60 @@ def test_an_idle_store_does_not_block_an_upload_through_another(windows_rule, fo
     assert text(reader) == "two"
 
 
+@pytest.fixture
+def refused_stat(folder, monkeypatch):
+    """Refuse some looks at the database, by number, as Windows does while a file is being deleted."""
+
+    def _refuse(refused):
+        numbers = iter(range(1000))
+        stat = os.stat
+
+        def refusing(path, *args, **kwargs):
+            if os.fspath(path) == str(folder.path) and next(numbers) in refused:
+                raise PermissionError(13, "Access is denied", str(path))
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", refusing)
+
+    return _refuse
+
+
+@pytest.mark.parametrize("number", [0, 1], ids=["before-the-read", "after-the-read"])
+def test_a_look_at_the_file_that_is_refused_once_is_repeated(folder, database, refused_stat, number):
+    folder.replace(database("one"))
+    store = folder.open()
+    refused_stat({number})
+    assert text(store) == "one"
+
+
+def test_a_file_that_stays_refused_is_an_error(folder, database, refused_stat, monkeypatch):
+    from paradoc.docstore import local
+
+    monkeypatch.setattr(local.time, "sleep", lambda seconds: None)
+    folder.replace(database("one"))
+    store = folder.open()
+    refused_stat(range(1000))
+    with pytest.raises(PermissionError):
+        text(store)
+
+
+def test_a_folder_that_is_refused_once_and_then_gone_is_an_unknown_document(folder, monkeypatch):
+    store = folder.open()
+    exists = pathlib.Path.exists
+    refusals = []
+
+    def refusing(self, **kwargs):
+        if self == folder.bundle and not refusals:
+            refusals.append(self)
+            folder.bundle.rmdir()
+            raise PermissionError(13, "Access is denied", str(self))
+        return exists(self, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "exists", refusing)
+    assert text(store) is None
+    assert len(refusals) == 1
+
+
 def test_a_failed_change_lets_the_readers_go_on(folder, database):
     folder.replace(database("one"))
     store = folder.open()

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -49,11 +50,41 @@ _T = TypeVar("_T")
 _KEEP_OPEN = os.name != "nt"
 
 
+def _without_prefix(path: str) -> str:
+    r"""``\\?\D:\x`` as ``D:\x`` and ``\\?\UNC\server\share`` as ``\\server\share``; others as they are."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    return path[4:] if re.match(r"\\\\\?\\[A-Za-z]:\\", path) else path
+
+
+def _resolve(path: Path) -> Path:
+    r"""``path.resolve()``, without a ``\\?\`` prefix that ``path`` did not have.
+
+    On Windows the result keeps that prefix when the file disappears meanwhile, and is then no longer
+    below its own parent folder. A path that is given with the prefix keeps it, as in ``resolve()``.
+    """
+    resolved = path.resolve()
+    return resolved if str(path).startswith("\\\\?\\") else Path(_without_prefix(str(resolved)))
+
+
+def _when_allowed(action: Callable[[], _T]) -> _T:
+    """The result of ``action``, tried again for a second while it raises PermissionError.
+
+    Windows refuses access to a file that another process has open, or that is just being deleted.
+    """
+    for _ in range(20):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.05)
+    return action()
+
+
 class LocalDocStore(DocStore):
     """Filesystem-backed doc store. Scope-aware in multi-doc mode."""
 
     def __init__(self, root: Path, *, db_filename: str = "paradoc.sqlite") -> None:
-        self.root = Path(root).resolve()
+        self.root = _resolve(Path(root))
         self.db_filename = db_filename
         self._databases = OpenDatabases()
 
@@ -77,7 +108,7 @@ class LocalDocStore(DocStore):
         ignored upstream — callers shouldn't ask for a scope_root here.
         """
         prefix_parts = scope.prefix().split("/")
-        out = (self.root.joinpath(*prefix_parts)).resolve()
+        out = _resolve(self.root.joinpath(*prefix_parts))
         if not out.is_relative_to(self.root):
             raise PermissionError(f"scope {scope!r} escapes the doc root")
         return out
@@ -93,10 +124,10 @@ class LocalDocStore(DocStore):
             return self.root
 
         scope_root = self._scope_root(scope)
-        candidate = (scope_root / doc_id).resolve()
+        candidate = _resolve(scope_root / doc_id)
         if not candidate.is_relative_to(scope_root):
             raise PermissionError(f"doc_id {doc_id!r} escapes the scope root")
-        if not candidate.exists():
+        if not _when_allowed(candidate.exists):
             raise FileNotFoundError(f"unknown doc_id: {doc_id!r}")
         return candidate
 
@@ -107,8 +138,13 @@ class LocalDocStore(DocStore):
         have seen some of both contents and starts over.
         """
         path = self._bundle_dir(doc_id, scope) / self.db_filename
+
+        def stored() -> Optional[FileVersion]:
+            # Refused while the file is being deleted: neither a version nor "no such file" yet.
+            return _when_allowed(lambda: FileVersion.of(path))
+
         for _ in read_attempts():
-            version = FileVersion.of(path)
+            version = stored()
             if version is None:
                 self._databases.forget(str(path))
                 return None
@@ -117,10 +153,10 @@ class LocalDocStore(DocStore):
                 with self._databases.use(str(path), version, path, keep=keep) as db:
                     result = read(db)
             except Exception:  # a mix of two contents fails in sqlite, or later when it is decoded
-                if FileVersion.of(path) == version:
+                if stored() == version:
                     raise
                 continue
-            if FileVersion.of(path) == version:
+            if stored() == version:
                 return result
         raise RuntimeError(f"the database of {doc_id!r} was replaced during every attempt to read it")
 
@@ -136,12 +172,7 @@ class LocalDocStore(DocStore):
         except PermissionError:
             pass
         with self._databases.alone(str(path)):
-            for _ in range(20):
-                try:
-                    return change()
-                except PermissionError:
-                    time.sleep(0.05)
-            change()
+            _when_allowed(change)
 
     # ---------------- DocStore interface ----------------
 
@@ -183,8 +214,8 @@ class LocalDocStore(DocStore):
         # images the static-export pipeline drops into
         # ``static/images/...`` — kept in S3 layout sync with this).
         for subdir in ("files", "static"):
-            root = (bundle / subdir).resolve()
-            candidate = (root / rel_path).resolve()
+            root = _resolve(bundle / subdir)
+            candidate = _resolve(root / rel_path)
             if not candidate.is_relative_to(root):
                 continue
             if candidate.is_file():
@@ -205,14 +236,14 @@ class LocalDocStore(DocStore):
         if self._is_single_doc():
             raise PermissionError("uploads not supported on single-doc deployments")
         scope_root = self._scope_root(s)
-        bundle_root = (scope_root / doc_id).resolve()
+        bundle_root = _resolve(scope_root / doc_id)
         if not bundle_root.is_relative_to(scope_root):
             raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
-        target = (bundle_root / rel_path).resolve()
+        target = _resolve(bundle_root / rel_path)
         if not target.is_relative_to(bundle_root):
             raise PermissionError(f"rel_path {rel_path!r} escapes bundle root")
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target == (bundle_root / self.db_filename).resolve():
+        if target == _resolve(bundle_root / self.db_filename):
             # In one step, so that no reader opens a half-written database.
             part = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
             try:
@@ -231,7 +262,7 @@ class LocalDocStore(DocStore):
             raise PermissionError("deletes not supported on single-doc deployments")
         check_doc_id(doc_id)
         scope_root = self._scope_root(s)
-        bundle_root = (scope_root / doc_id).resolve()
+        bundle_root = _resolve(scope_root / doc_id)
         if bundle_root == scope_root or not bundle_root.is_relative_to(scope_root):
             raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
         if not bundle_root.is_dir():
@@ -286,7 +317,7 @@ class LocalDocStore(DocStore):
 
         s = scope if scope is not None else _default_shared_scope()
         try:
-            bundle = self._bundle_dir(doc_id, s).resolve()
+            bundle = _resolve(self._bundle_dir(doc_id, s))
         except (FileNotFoundError, PermissionError):
             return []
         out: list[BundleFileEntry] = []
@@ -312,7 +343,7 @@ class LocalDocStore(DocStore):
     ) -> Optional[bytes]:
         s = scope if scope is not None else _default_shared_scope()
         try:
-            bundle = self._bundle_dir(doc_id, s).resolve()
+            bundle = _resolve(self._bundle_dir(doc_id, s))
         except (FileNotFoundError, PermissionError):
             return None
         # Reject path traversal: filename must resolve under
@@ -320,8 +351,8 @@ class LocalDocStore(DocStore):
         clean = filename.replace("\\", "/").strip("/")
         if not clean or ".." in clean.split("/") or "/" in key or ".." in key:
             return None
-        artefact_root = (bundle / "assets" / "3d" / key).resolve()
-        candidate = (artefact_root / clean).resolve()
+        artefact_root = _resolve(bundle / "assets" / "3d" / key)
+        candidate = _resolve(artefact_root / clean)
         if not candidate.is_relative_to(artefact_root):
             return None
         if not candidate.is_file():
@@ -343,8 +374,8 @@ class LocalDocStore(DocStore):
         # `assets/3d/<key>.png` lives outside <bundle>/files/, so we
         # resolve from the bundle root and just gate the result with
         # `is_relative_to(bundle)`.
-        candidate = (bundle / image_path).resolve()
-        bundle = bundle.resolve()
+        candidate = _resolve(bundle / image_path)
+        bundle = _resolve(bundle)
         if not candidate.is_relative_to(bundle):
             return None
         if not candidate.is_file():
@@ -388,7 +419,7 @@ class LocalDocStore(DocStore):
             bundle = self._bundle_dir(doc_id, s)
         except FileNotFoundError:
             return None
-        path = (bundle / "assets" / "presets.json").resolve()
+        path = _resolve(bundle / "assets" / "presets.json")
         if not path.is_relative_to(bundle):
             raise PermissionError("presets path escapes bundle")
         if not path.is_file():
@@ -405,8 +436,8 @@ class LocalDocStore(DocStore):
             bundle = self._bundle_dir(doc_id, s)
         except FileNotFoundError:
             return None
-        path = (bundle / "static" / rel).resolve()
-        if not path.is_relative_to((bundle / "static").resolve()):
+        path = _resolve(bundle / "static" / rel)
+        if not path.is_relative_to(_resolve(bundle / "static")):
             raise PermissionError(f"static path escapes bundle: {rel!r}")
         return path if path.is_file() else None
 
@@ -427,7 +458,7 @@ class LocalDocStore(DocStore):
 
             bundle = self._bundle_dir(doc_id, s)
             # `glb_path` is bundle-relative — enforce that here too.
-            full_path = (bundle / meta.glb_path).resolve()
+            full_path = _resolve(bundle / meta.glb_path)
             if not full_path.is_relative_to(bundle):
                 raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
             if not full_path.exists():
