@@ -14,10 +14,12 @@ content written down in a test:
 * ``("footnote", text)``                     after all others
 
 A PDF keeps no such structure: ``read_pdf`` returns its text and the pictures it draws, and
-``unprinted`` tells which of the expected pieces are missing.
+``assert_printed`` compares that text with the blocks. ``assert_same`` compares two lists of blocks.
 """
 
 import hashlib
+import itertools
+import os
 import pathlib
 import re
 import sys
@@ -50,6 +52,34 @@ def _equation(text: str) -> tuple:
     text = re.sub(r"\s+", "", text)
     formula, number = re.fullmatch(r"(.*?)(?:\((?:Eq\.)?((?:\d+|[A-Z])\.\d+)\))?", text).groups()
     return "equation", formula, number or ""
+
+
+# --- comparing -------------------------------------------------------------------------------
+
+
+def _fail(what: str, got: str, expected: str, at: int):
+    """Fail with a few lines, which show both texts around the character ``at``, the first to differ."""
+    __tracebackhide__ = True
+
+    def excerpt(text):
+        start, end = max(at - 40, 0), at + 80
+        return ("..." if start else "") + text[start:end] + ("..." if end < len(text) else "")
+
+    test = os.environ.get("PYTEST_CURRENT_TEST", "").removesuffix(" (call)")
+    raise AssertionError(f"{what}, in {test}\n  got:      {excerpt(got)}\n  expected: {excerpt(expected)}")
+
+
+def assert_same(got, expected):
+    """Both lists are equal; else tell the first difference only, so that a cut log still shows it."""
+    __tracebackhide__ = True
+    for position, pair in enumerate(itertools.zip_longest(got, expected, fillvalue=_NOTHING)):
+        if pair[0] != pair[1]:
+            texts = [ascii(value) if value is not _NOTHING else "nothing" for value in pair]
+            at = len(os.path.commonprefix(texts))
+            _fail(f"entry {position} differs ({len(got)} entries, {len(expected)} expected)", *texts, at)
+
+
+_NOTHING = object()
 
 
 # --- DOCX ------------------------------------------------------------------------------------
@@ -567,18 +597,38 @@ def printed_pieces(blocks) -> list[str]:
     return pieces
 
 
-def unprinted(text: str, pieces) -> tuple[list[str], str]:
-    """The pieces that are not in the text of a PDF in this order, and the text left without them."""
-    missing, position = [], 0
-    for piece in pieces:
-        piece = squeezed(piece)
-        found = text.find(piece, position)
-        if found < 0:
-            missing.append(piece)
-        else:
-            text = text[:found] + text[found + len(piece) :]
-            position = found
-    return missing, text
+def _printed_pattern(piece: str) -> str:
+    """The piece as a PDF's text may give it, for a search in ``squeezed()`` text.
+
+    A font can draw the f before an f, i or l with a glyph of its own that has no character. The PDF
+    then lacks a ToUnicode entry for it and pypdf returns the glyph's number as a character, so
+    "figure" reads "\u03b2igure" where that number is 0x3b2. Any one character outside ASCII is
+    taken for such an f, but not for another letter, nor for an f that ends a word.
+    """
+    words = unicodedata.normalize("NFKC", piece).split()
+    return "".join(re.sub("f(?=[fil])", r"(?:f|[^\\x00-\\x7f])", re.escape(word)) for word in words)
+
+
+def assert_printed(text: str, blocks):
+    """A PDF's text has the blocks in this order, footnotes anywhere, and else only numbers: those of
+    pages and footnote marks."""
+    __tracebackhide__ = True
+    footnotes = [text for _, text in of_kind(blocks, "footnote")]
+    position = 0
+    for number, piece in enumerate(footnotes + printed_pieces(blocks)):
+        if number <= len(footnotes):
+            position = 0
+        found = re.compile(_printed_pattern(piece)).search(text, position)
+        if not found:
+            piece = squeezed(piece)
+            length = next(n for n in range(len(piece), -1, -1) if piece[:n] in text[position:])
+            start = text.find(piece[:length], position)
+            _fail(f"piece {number} is not printed", text[start:], piece, length)
+        text = text[: found.start()] + text[found.end() :]
+        position = found.start()
+    extra = re.search(r"\D", text)
+    if extra:
+        _fail("the PDF prints more than expected", text, "", extra.start())
 
 
 def same_picture(drawn, source: pathlib.Path) -> bool:

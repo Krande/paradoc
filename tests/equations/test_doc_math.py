@@ -1,8 +1,9 @@
 import functools
 import re
+import sys
 
 import pytest
-from exported_content import READERS, export, of_kind, printed_pieces, unprinted
+from exported_content import READERS, assert_printed, assert_same, export, of_kind
 
 from paradoc import OneDoc
 from paradoc.utils import make_df
@@ -85,28 +86,48 @@ def exported(files_dir, tmp_path_factory):
 
 
 def _comparable(blocks):
-    """The blocks without heading numbers and the numbers of referenced equations, which have
-    tests of their own. An unresolved reference reads "eq. ¿eq:key?"."""
+    """The blocks without heading numbers, the numbers of referenced equations and empty lines in
+    code, which have tests of their own. An unresolved reference reads "eq. ¿eq:key?"."""
     out = []
     for block in blocks:
         if block[0] == "heading":
             block = ("heading", block[1], block[3])
         elif block[0] == "text":
             block = ("text", re.sub(r"eq\. (\d+\.\d+|¿.*?\?)", "eq. #", block[1], flags=re.IGNORECASE))
+        elif block[0] == "code":
+            block = ("code", re.sub(r"\n+", "\n", block[1]))
         out.append(block)
     return out
 
 
 @pytest.mark.parametrize("export_format", ["docx", "odt", "html"])
 def test_math_content(exported, export_format):
-    assert _comparable(exported(export_format)) == _comparable(CONTENT)
+    assert_same(_comparable(exported(export_format)), _comparable(CONTENT))
+
+
+@pytest.mark.parametrize(
+    "export_format",
+    [
+        "docx",
+        "odt",
+        pytest.param(
+            "html",
+            marks=pytest.mark.xfail(
+                sys.platform == "win32",
+                strict=True,
+                raises=AssertionError,
+                reason="pandoc's output has CRLF line ends on Windows, and writing it to a file in text mode makes "
+                "them CR CR LF, which shows an empty line after every line of code",
+            ),
+        ),
+    ],
+)
+def test_code_lines(exported, export_format):
+    assert_same(of_kind(exported(export_format), "code"), [("code", CODE)])
 
 
 def test_math_pdf(exported):
-    pdf = exported("pdf")
-    missing, left = unprinted(pdf.text, printed_pieces(CONTENT))
-    assert not missing, pdf.text
-    assert re.fullmatch(r"\d*", left), left  # page numbers
+    assert_printed(exported("pdf").text, CONTENT)
 
 
 def _sentences_with_equation_references(blocks, table: bool):
@@ -118,7 +139,7 @@ def _sentences_with_equation_references(blocks, table: bool):
 @pytest.mark.parametrize("export_format", ["docx", "odt", "html"])
 def test_equation_references_in_the_main_part(exported, export_format):
     expected = ["Here are two basic function eq. 1.1 and eq. 1.2."]
-    assert _sentences_with_equation_references(exported(export_format), table=False) == expected
+    assert_same(_sentences_with_equation_references(exported(export_format), table=False), expected)
 
 
 @pytest.mark.parametrize(
@@ -138,10 +159,11 @@ def test_equation_references_in_the_main_part(exported, export_format):
     ],
 )
 def test_equation_references_from_the_appendix_to_the_main_part(exported, export_format):
-    assert _sentences_with_equation_references(exported(export_format), table=True) == [
+    expected = [
         "The results from equation eq. 1.1 is presented in table Table A.1 below.",
         "The results from equation eq. 1.2 is presented in table Table A.2 below.",
     ]
+    assert_same(_sentences_with_equation_references(exported(export_format), table=True), expected)
 
 
 @pytest.mark.parametrize(
@@ -162,10 +184,10 @@ def test_equation_references_from_the_appendix_to_the_main_part(exported, export
 )
 def test_appendix_subheading_numbers(exported, export_format):
     headings = [b[2:] for b in of_kind(exported(export_format), "heading") if b[1] == 2]
-    assert headings == [("A.1", "Equation 1"), ("A.2", "Equation 2")]
+    assert_same(headings, [("A.1", "Equation 1"), ("A.2", "Equation 2")])
 
 
 @pytest.mark.parametrize("export_format", ["docx", "odt", "html"])
 def test_top_level_heading_numbers(exported, export_format):
     headings = [b[2:] for b in of_kind(exported(export_format), "heading") if b[1] == 1]
-    assert headings == [("1", "A List of functions"), ("Appendix A", "Results in tabular form")]
+    assert_same(headings, [("1", "A List of functions"), ("Appendix A", "Results in tabular form")])

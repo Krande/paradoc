@@ -6,13 +6,14 @@ import re
 import pytest
 from exported_content import (
     READERS,
+    assert_printed,
+    assert_same,
     digest,
     export,
     of_kind,
     printed_pieces,
     same_picture,
     squeezed,
-    unprinted,
 )
 
 from paradoc import OneDoc
@@ -88,14 +89,9 @@ def _comparable(blocks):
     return [(b[0], b[1], b[3]) if b[0] == "heading" else tuple(map(same_delimiter, b)) for b in blocks]
 
 
-def _assert_printed(pdf, blocks):
-    text = pdf.text
-    for _, footnote in of_kind(blocks, "footnote"):
-        missing, text = unprinted(text, [footnote])
-        assert not missing
-    missing, left = unprinted(text, printed_pieces(blocks))
-    assert not missing, pdf.text
-    assert re.fullmatch(r"\d*", left), left  # page numbers and footnote marks
+def _assert_pictures(pdf, blocks):
+    drawn, expected = len(pdf.pictures), len(of_kind(blocks, "figure"))
+    assert drawn == expected
 
 
 @pytest.mark.parametrize("export_format", STRUCTURED)
@@ -103,15 +99,16 @@ def _assert_printed(pdf, blocks):
 def test_content(files_dir, exported, doc_name, export_format):
     cube = digest((files_dir / CUBE).read_bytes())
     expected = [tuple(cube if value == CUBE else value for value in b) for b in CONTENT[doc_name]]
-    assert _comparable(exported(doc_name, export_format)) == _comparable(expected)
+    assert_same(_comparable(exported(doc_name, export_format)), _comparable(expected))
 
 
 @pytest.mark.parametrize("doc_name", DOCS)
 def test_pdf_content(files_dir, exported, doc_name):
     pdf = exported(doc_name, "pdf")
-    _assert_printed(pdf, CONTENT[doc_name])
-    assert len(pdf.pictures) == len(of_kind(CONTENT[doc_name], "figure"))
-    assert all(same_picture(picture, files_dir / CUBE) for picture in pdf.pictures)
+    assert_printed(pdf.text, CONTENT[doc_name])
+    _assert_pictures(pdf, CONTENT[doc_name])
+    others = [n for n, picture in enumerate(pdf.pictures) if not same_picture(picture, files_dir / CUBE)]
+    assert not others
 
 
 @pytest.mark.parametrize("export_format", ["docx", "odt", "pdf"])
@@ -120,10 +117,10 @@ def test_same_content_as_html(exported, doc_name, export_format):
     html, other = exported(doc_name, "html"), exported(doc_name, export_format)
     if export_format == "pdf":
         numbered = [tuple(re.sub(r"(Figure \d+)-", r"\1.", v) if isinstance(v, str) else v for v in b) for b in html]
-        _assert_printed(other, numbered)
-        assert len(other.pictures) == len(of_kind(html, "figure"))
+        assert_printed(other.text, numbered)
+        _assert_pictures(other, html)
     else:
-        assert _comparable(other) == _comparable(html)
+        assert_same(_comparable(other), _comparable(html))
 
 
 def _numbers(blocks, appendix_subheadings: bool):
@@ -133,12 +130,12 @@ def _numbers(blocks, appendix_subheadings: bool):
 @pytest.mark.parametrize("export_format", STRUCTURED)
 @pytest.mark.parametrize("doc_name", DOCS)
 def test_heading_numbers(exported, doc_name, export_format):
-    assert _numbers(exported(doc_name, export_format), False) == _numbers(CONTENT[doc_name], False)
+    assert_same(_numbers(exported(doc_name, export_format), False), _numbers(CONTENT[doc_name], False))
 
 
 @pytest.mark.parametrize("export_format", ["html", "odt", pytest.param("docx", marks=appendix_subheading_restarts)])
 def test_appendix_subheading_number(exported, export_format):
-    assert _numbers(exported("doc2", export_format), True) == [("A.1", "Appendix Subheading")]
+    assert_same(_numbers(exported("doc2", export_format), True), [("A.1", "Appendix Subheading")])
 
 
 @pytest.mark.parametrize(
@@ -155,4 +152,4 @@ def test_figure_numbers_have_the_delimiter_of_the_metadata(exported, export_form
     content = exported("doc1", export_format)
     text = content.text if export_format == "pdf" else squeezed(" ".join(printed_pieces(content)))
     # Each number twice: in the caption and in the reference.
-    assert sorted(re.findall(r"Figure\d\D\d", text)) == ["Figure1-1"] * 2 + ["Figure2-1"] * 2
+    assert_same(sorted(re.findall(r"Figure\d\D\d", text)), ["Figure1-1"] * 2 + ["Figure2-1"] * 2)

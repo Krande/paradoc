@@ -1,5 +1,5 @@
 from docx import Document
-from exported_content import read_docx
+from exported_content import assert_same, read_docx
 
 from paradoc import MY_DOCX_TMPL
 
@@ -18,7 +18,7 @@ def test_basic_document_from_template(tmp_path):
 
     document.save(tmp_path / "my_demo.docx")
 
-    assert read_docx(tmp_path / "my_demo.docx") == [
+    expected = [
         ("heading", 1, "1", "My Main Report"),
         ("heading", 2, "1.1", "A subheading"),
         ("heading", 3, "1.1.1", "A subheading of a Subheading"),
@@ -26,3 +26,4 @@ def test_basic_document_from_template(tmp_path):
         ("heading", 2, "A.1", "A subheading of my app"),
         ("heading", 3, "A.1.1", "A subheading of a subheading in my app"),
     ]
+    assert_same(read_docx(tmp_path / "my_demo.docx"), expected)

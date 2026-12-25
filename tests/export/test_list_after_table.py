@@ -1,6 +1,6 @@
 """DOCX export of a bullet list that directly follows a table."""
 
-from exported_content import BULLET, export, read_docx
+from exported_content import BULLET, assert_same, export, read_docx
 
 from paradoc import OneDoc
 
@@ -24,9 +24,10 @@ def test_bullet_list_after_table_exports(tmp_path):
 
     one = OneDoc(src, work_dir=tmp_path / "work")
 
-    assert read_docx(export(one, "list_after_table", "docx")) == [
+    expected = [
         ("heading", 1, "1", "Section"),
         ("table", "", (("Item", "Value"), ("a", "1"), ("b", "2"))),
         ("item", 1, BULLET, "first point"),
         ("item", 1, BULLET, "second point"),
     ]
+    assert_same(read_docx(export(one, "list_after_table", "docx")), expected)

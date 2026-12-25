@@ -1,7 +1,7 @@
 import functools
 
 import pytest
-from exported_content import BULLET, READERS, export, undefined_docx_styles
+from exported_content import BULLET, READERS, assert_same, export, undefined_docx_styles
 
 from paradoc import OneDoc
 
@@ -42,7 +42,7 @@ def exported_file(files_dir, tmp_path_factory):
 
 @pytest.mark.parametrize("export_format", ["docx", "odt", "html"])
 def test_lists_keep_their_levels_and_numbers(exported_file, export_format):
-    assert READERS[export_format](exported_file(export_format)) == CONTENT
+    assert_same(READERS[export_format](exported_file(export_format)), CONTENT)
 
 
 @pytest.mark.xfail(
