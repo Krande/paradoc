@@ -14,9 +14,10 @@ multi-doc S3-backed deployments.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncIterator, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
 
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
@@ -65,6 +66,38 @@ def check_doc_id(doc_id: str) -> None:
     """Refuse a doc id that is not one plain path segment (empty, ``.``/``..``, or with a separator)."""
     if not doc_id or doc_id in (".", "..") or "/" in doc_id or "\\" in doc_id:
         raise PermissionError(f"doc_id {doc_id!r} is not a single path segment")
+
+
+class ThreadedChunks:
+    """Async iterator over a blocking ``read``, called once per chunk in a worker thread.
+
+    The event loop stays free while storage answers, and only the chunk being sent is held in memory.
+    ``read`` returns ``b""`` at the end. ``close`` runs in a worker thread too, at the end or in
+    :meth:`aclose`. It is a class and not an async generator because closing a generator that was
+    never started skips its ``finally``, which would leave the source open.
+    """
+
+    def __init__(self, read: Callable[[], bytes], close: Optional[Callable[[], None]] = None) -> None:
+        self._read = read
+        self._close = close
+        self._done = False
+
+    def __aiter__(self) -> "ThreadedChunks":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if not self._done:
+            chunk = await asyncio.to_thread(self._read)
+            if chunk:
+                return chunk
+            await self.aclose()
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        self._done = True
+        close, self._close = self._close, None
+        if close is not None:
+            await asyncio.to_thread(close)
 
 
 class DocStore(ABC):
@@ -175,9 +208,15 @@ class DocStore(ABC):
         key: str,
         *,
         scope: Optional["Scope"] = None,
-        chunk_size: int = 256 * 1024,
+        chunk_size: int = 1024 * 1024,
     ) -> AsyncIterator[bytes]:
-        """Yield binary payload (currently glb) in `chunk_size` chunks."""
+        """Open the binary payload (currently glb) and return its chunks of `chunk_size` bytes.
+
+        The default size keeps the cost of one thread switch per chunk small beside the reading itself.
+        Awaited on the event loop, so implementations must not block it (see :class:`ThreadedChunks`).
+        A missing asset raises ``KeyError`` or ``FileNotFoundError`` here, not at the first chunk. The
+        result has ``aclose()``, as an async generator has; a caller that stops early must await it.
+        """
 
     def get_three_d_fea_artefact(
         self,
@@ -244,6 +283,14 @@ class DocStore(ABC):
         Generic accessor for the static-export files that have no dedicated method (the plot index
         and the per-plot files, see `paradoc.docstore.static_plots`). `rel` is bundle-static-relative
         and must not escape `static/`.
+        """
+        return None
+
+    def get_static_file_tag(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[str]:
+        """Return a string that changes whenever `static/<rel>` is replaced, without reading the file.
+
+        Lets a caller keep what it derived from the file for as long as the file is the same, whoever
+        replaces it. None when the file is absent or the store can't tell: then nothing may be kept.
         """
         return None
 
