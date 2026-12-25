@@ -37,7 +37,12 @@ from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .pandoc_helper import ensure_pandoc_path
-from .substitution.legacy import LegacyReference, find_legacy_references
+from .substitution.legacy import (
+    LegacyReference,
+    blank_unprinted,
+    find_labels,
+    find_legacy_references,
+)
 from .utils import ImageNames, get_list_of_files
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
@@ -259,6 +264,9 @@ class OneDoc:
         # Track table key usage to ensure unique keys when tables are reused with different filters/sorts
         self._table_key_usage_count: Dict[str, int] = {}
         self._plot_key_usage_count: Dict[str, int] = {}
+        # The labels a repeated table or plot can't have, and the references in comments. See _collect_labels.
+        self._printed_labels: set[str] = set()
+        self._commented_references: set[tuple[pathlib.Path, int]] = set()
 
         # The pictures the current build has rendered or found valid, by _plot_id. See _plot_png.
         self._build_plots: Dict[str, pathlib.Path] = {}
@@ -679,13 +687,14 @@ class OneDoc:
             raise TypeError(f"add_filter takes a paradoc.filters.Filter instance, got {type(instance).__name__}")
         self._filter_registry.register(instance)
 
-    def _get_table_markdown_from_db(self, full_reference: str, key_clean: str):
+    def _get_table_markdown_from_db(self, full_reference: str, key_clean: str, commented: bool = False):
         """
         Generate markdown table from database using annotations.
 
         Args:
             full_reference: Full markdown reference including annotations (e.g., {{__my_table__}}{tbl:index:no})
             key_clean: Clean table key (without __ markers)
+            commented: Whether the reference is in a comment, where its label is not printed
 
         Returns:
             Markdown table string or None if not found in database
@@ -712,12 +721,8 @@ class OneDoc:
 
         # Generate unique key for this table instance
         # Track usage count and append numeric suffix for reused tables
-        if key_clean not in self._table_key_usage_count:
-            self._table_key_usage_count[key_clean] = 0
-            unique_key = key_clean
-        else:
-            self._table_key_usage_count[key_clean] += 1
-            unique_key = f"{key_clean}_{self._table_key_usage_count[key_clean]}"
+        captioned = not (annotation and annotation.no_caption)
+        unique_key = self._unique_key(self._table_key_usage_count, "tbl", key_clean, captioned and not commented)
 
         # NOTE: We no longer need to inject the table name into the first cell
         # Table identification now uses the bookmark/hyperlink anchor system from pandoc-crossref
@@ -738,6 +743,62 @@ class OneDoc:
         self._register_generated(self.tables, unique_key, table_obj)
 
         return tbl_str
+
+    def _unique_key(self, usage: Dict[str, int], kind: str, key: str, labelled: bool) -> str:
+        """The key of this use of a stored table or plot: `key`, then `key_1`, `key_2`, ... for its repeats.
+
+        A repeat with a label (``labelled``) leaves out each number whose label the document prints elsewhere.
+        """
+        if key not in usage:
+            usage[key] = 0
+            return key
+        usage[key] += 1
+        while labelled and f"{kind}:{key}_{usage[key]}" in self._printed_labels:
+            usage[key] += 1
+        return f"{key}_{usage[key]}"
+
+    def _collect_labels(self) -> None:
+        """Find the labels the document prints, except those of repeated tables and plots.
+
+        These are the labels in the desugared text (written by hand, or from a value, a figure block or a
+        filter), those a `{{name}}` brings, and the first use of each stored table and plot. pandoc-crossref
+        stops at a label that is there twice. It numbers nothing without a caption, or in code or a comment.
+        """
+        self._printed_labels.clear()
+        self._commented_references.clear()
+        stored_tables, stored_plots = set(self.db_manager.list_tables()), set(self.db_manager.list_plots())
+        used = set()
+        for mdf in self.md_files_main + self.md_files_app:
+            md_str = self._desugared_md_cache[mdf.path]
+            printed = blank_unprinted(md_str)
+            self._printed_labels |= find_labels(printed)
+            for ref in self._find_references(md_str, mdf):
+                name = ref.name
+                commented = printed[ref.start] == " "
+                if commented:
+                    self._commented_references.add((mdf.path, ref.start))
+                if ref.is_db_key and (name in stored_tables or name in stored_plots):
+                    kind, parse = (
+                        ("tbl", parse_table_reference) if name in stored_tables else ("fig", parse_plot_reference)
+                    )
+                    label = f"{kind}:{name}"
+                    if label in used:
+                        continue
+                    used.add(label)
+                    try:
+                        annotation = parse(ref.full)[1]
+                    except (ValueError, AttributeError):
+                        annotation = None
+                    if commented or (annotation and annotation.no_caption):
+                        continue
+                    if kind == "tbl" or self.db_manager.get_plot(name).caption:
+                        self._printed_labels.add(label)
+                elif commented:
+                    continue
+                elif name in self.tables:
+                    self._printed_labels |= find_labels(self.tables[name].to_markdown(flags=ref.flags))
+                elif name not in self.equations and name in self.variables:
+                    self._printed_labels |= find_labels(blank_unprinted(str(self.variables[name])))
 
     @property
     def _plot_cache_dir(self) -> pathlib.Path:
@@ -813,7 +874,7 @@ class OneDoc:
                 except OSError as e:  # e.g. open in a viewer on Windows; never used again either way
                     logger.debug(f'Could not remove "{file}": {e}')
 
-    def _get_plot_markdown_from_db(self, full_reference: str, key_clean: str, mdf) -> str:
+    def _get_plot_markdown_from_db(self, full_reference: str, key_clean: str, mdf, commented: bool = False) -> str:
         """
         Generate markdown image from database plot using annotations.
         An unchanged plot is not rendered again: see _plot_png.
@@ -822,6 +883,7 @@ class OneDoc:
             full_reference: Full markdown reference including annotations (e.g., {{__my_plot__}}{plt:width:800})
             key_clean: Clean plot key (without __ markers)
             mdf: MarkDownFile instance for path context
+            commented: Whether the reference is in a comment, where its label is not printed
 
         Returns:
             Markdown image string or empty string if not found in database
@@ -843,12 +905,8 @@ class OneDoc:
             logger.warning(f"Failed to parse plot annotation: {e}")
 
         # Generate unique key for this plot instance
-        if key_clean not in self._plot_key_usage_count:
-            self._plot_key_usage_count[key_clean] = 0
-            unique_key = key_clean
-        else:
-            self._plot_key_usage_count[key_clean] += 1
-            unique_key = f"{key_clean}_{self._plot_key_usage_count[key_clean]}"
+        captioned = bool(plot_data.caption) and not (annotation and annotation.no_caption)
+        unique_key = self._unique_key(self._plot_key_usage_count, "fig", key_clean, captioned and not commented)
 
         # Determine size
         width = annotation.width if annotation and annotation.width else plot_data.width or 800
@@ -1036,6 +1094,8 @@ class OneDoc:
             after_figsrc = self._preprocess_figure_sources(conditioned, mdf)
             self._desugared_md_cache[mdf.path] = self._desugar_new_syntax(after_figsrc, mdf)
 
+        self._collect_labels()
+
         # Pre-render all plots in parallel before substitution
         self._collect_and_render_plots_parallel()
 
@@ -1053,6 +1113,7 @@ class OneDoc:
 
                 # Check database first for table/plot keys (keys with __ markers)
                 if ref.is_db_key:
+                    commented = (mdf.path, ref.start) in self._commented_references
                     # Skip the deprecation warning when the legacy match was
                     # produced by our own ${...} → {{__key__}} desugar pass
                     # rather than the user's source. We test by substring
@@ -1062,7 +1123,7 @@ class OneDoc:
                         self._warn_legacy_syntax(ref.raw, md_str, mdf)
 
                     # Try table substitution first
-                    db_table_markdown = self._get_table_markdown_from_db(full_reference, key_clean)
+                    db_table_markdown = self._get_table_markdown_from_db(full_reference, key_clean, commented)
                     if db_table_markdown is not None:
                         logger.info(f'Substituting table "{key_clean}" from database')
                         # Replace both the variable and annotation if present
@@ -1071,7 +1132,7 @@ class OneDoc:
                         continue
 
                     # Try plot substitution
-                    db_plot_markdown = self._get_plot_markdown_from_db(full_reference, key_clean, mdf)
+                    db_plot_markdown = self._get_plot_markdown_from_db(full_reference, key_clean, mdf, commented)
                     if db_plot_markdown != "":
                         logger.info(f'Substituting plot "{key_clean}" from database')
                         # Replace both the variable and annotation if present
