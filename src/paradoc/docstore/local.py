@@ -25,18 +25,24 @@ implicitly serves ``Scope.shared()``; non-shared scopes return
 from __future__ import annotations
 
 import asyncio
+import os
+import time
+import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional, TypeVar
 
 from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
+from ._databases import FileVersion, OpenDatabases, read_attempts
 from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
 from .manifest import read_manifest
 
 if TYPE_CHECKING:
     from .manifest import BundleManifest
     from .scope import Scope
+
+_T = TypeVar("_T")
 
 
 class LocalDocStore(DocStore):
@@ -45,7 +51,7 @@ class LocalDocStore(DocStore):
     def __init__(self, root: Path, *, db_filename: str = "paradoc.sqlite") -> None:
         self.root = Path(root).resolve()
         self.db_filename = db_filename
-        self._managers: dict[str, DbManager] = {}
+        self._databases = OpenDatabases()
 
     # ---------------- doc layout helpers ----------------
 
@@ -90,14 +96,42 @@ class LocalDocStore(DocStore):
             raise FileNotFoundError(f"unknown doc_id: {doc_id!r}")
         return candidate
 
-    def _db(self, doc_id: str, scope: "Scope") -> DbManager:
-        bundle = self._bundle_dir(doc_id, scope)
-        cached = self._managers.get(str(bundle))
-        if cached is not None:
-            return cached
-        manager = DbManager(bundle / self.db_filename)
-        self._managers[str(bundle)] = manager
-        return manager
+    def _read_db(self, doc_id: str, scope: "Scope", read: Callable[[DbManager], Optional[_T]]) -> Optional[_T]:
+        """What ``read`` finds in the doc's database as it is on disk now; None without a database.
+
+        The file is looked at before and after the read. When it changed in between, the read may
+        have seen some of both contents and starts over.
+        """
+        path = self._bundle_dir(doc_id, scope) / self.db_filename
+        for _ in read_attempts():
+            version = FileVersion.of(path)
+            if version is None:
+                self._databases.forget(str(path))
+                return None
+            try:
+                with self._databases.use(str(path), version, path, keep=version.is_settled()) as db:
+                    result = read(db)
+            except Exception:  # a mix of two contents fails in sqlite, or later when it is decoded
+                if FileVersion.of(path) == version:
+                    raise
+                continue
+            if FileVersion.of(path) == version:
+                return result
+        raise RuntimeError(f"the database of {doc_id!r} was replaced during every attempt to read it")
+
+    def _change_db_file(self, path: Path, change: Callable[[], None]) -> None:
+        """Do ``change``, which replaces or removes the database at ``path``.
+
+        Windows refuses that while the file is open, so the connection is closed first, and a read
+        that is still under way gets a moment to finish.
+        """
+        for _ in range(20):
+            self._databases.forget(str(path))
+            try:
+                return change()
+            except PermissionError:
+                time.sleep(0.05)
+        change()
 
     # ---------------- DocStore interface ----------------
 
@@ -169,11 +203,14 @@ class LocalDocStore(DocStore):
             raise PermissionError(f"rel_path {rel_path!r} escapes bundle root")
         target.parent.mkdir(parents=True, exist_ok=True)
         if target == (bundle_root / self.db_filename).resolve():
-            # Close the cached connection before the sqlite file is replaced (a re-publish), so the next read
-            # opens the new file instead of serving the previous publish's metadata.
-            manager = self._managers.pop(str(bundle_root), None)
-            if manager is not None:
-                manager.close()
+            # In one step, so that no reader opens a half-written database.
+            part = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+            try:
+                part.write_bytes(data)
+                self._change_db_file(target, lambda: os.replace(part, target))
+            finally:
+                part.unlink(missing_ok=True)
+            return
         target.write_bytes(data)
 
     def delete_doc(self, doc_id: str, *, scope: Optional["Scope"] = None) -> int:
@@ -190,10 +227,7 @@ class LocalDocStore(DocStore):
         if not bundle_root.is_dir():
             return 0
         n = sum(1 for p in bundle_root.rglob("*") if p.is_file())
-        manager = self._managers.pop(str(bundle_root), None)
-        if manager is not None:
-            manager.close()
-        shutil.rmtree(bundle_root)
+        self._change_db_file(bundle_root / self.db_filename, lambda: shutil.rmtree(bundle_root))
         return n
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional["BundleManifest"]:
@@ -210,21 +244,21 @@ class LocalDocStore(DocStore):
     def get_table(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[TableData]:
         s = scope if scope is not None else _default_shared_scope()
         try:
-            return self._db(doc_id, s).get_table(key)
+            return self._read_db(doc_id, s, lambda db: db.get_table(key))
         except FileNotFoundError:
             return None
 
     def get_plot(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[PlotData]:
         s = scope if scope is not None else _default_shared_scope()
         try:
-            return self._db(doc_id, s).get_plot(key)
+            return self._read_db(doc_id, s, lambda db: db.get_plot(key))
         except FileNotFoundError:
             return None
 
     def get_three_d_meta(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[ThreeDData]:
         s = scope if scope is not None else _default_shared_scope()
         try:
-            return self._db(doc_id, s).get_three_d(key)
+            return self._read_db(doc_id, s, lambda db: db.get_three_d(key))
         except FileNotFoundError:
             return None
 
@@ -323,13 +357,10 @@ class LocalDocStore(DocStore):
     def get_static_file_tag(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[str]:
         try:
             path = self._static_path(doc_id, rel, scope)
-            if path is None:
-                return None
-            st = path.stat()
+            version = None if path is None else FileVersion.of(path)
         except OSError:
             return None
-        # The change time and the inode also tell a copy that kept the size and the modification time.
-        return f"{st.st_mtime_ns}-{st.st_ctime_ns}-{st.st_ino}-{st.st_size}"
+        return None if version is None else str(version)
 
     def get_static_images_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
         return self._read_static(doc_id, "images.json", scope)
