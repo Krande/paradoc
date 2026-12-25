@@ -14,6 +14,9 @@ Single-doc layout (legacy, for the CLI's ``paradoc-serve <bundle>``)::
 
     <root>/{manifest.json, paradoc.sqlite, ...}
 
+Either file at the root is enough to recognise it: a document without
+tables, plots and 3D figures has no database.
+
 In single-doc mode the entire root *is* the bundle and the store
 implicitly serves ``Scope.shared()``; non-shared scopes return
 ``None`` / 404 since there's nowhere for them to live.
@@ -47,7 +50,15 @@ class LocalDocStore(DocStore):
     # ---------------- doc layout helpers ----------------
 
     def _is_single_doc(self) -> bool:
-        return (self.root / self.db_filename).exists()
+        if (self.root / self.db_filename).exists():
+            return True
+        # A document without tables, plots and 3D figures has no database. The manifest must be a
+        # bundle's: a static export writes a manifest.json of another form.
+        try:
+            read_manifest(self.root)
+        except (OSError, ValueError, TypeError):
+            return False
+        return True
 
     def _scope_root(self, scope: "Scope") -> Path:
         """Resolve ``<root>/<scope.prefix()>`` for multi-doc mode.
