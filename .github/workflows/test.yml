@@ -1,8 +1,15 @@
 name: ci-branch-tests
 
 
-on: push
+on:
+  pull_request:
+  push:
+    # Not tags: a release would test the commit it tags a second time. The caches a run on main saves
+    # are the only ones that every pull request can use.
+    branches:
+      - main
 
+# One group per pull request (its ref is refs/pull/<number>/merge) and one for main.
 concurrency:
   group: paradoc-quick-tests-${{ github.ref }}
   cancel-in-progress: true
@@ -27,7 +34,32 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A pull request is checked out as its merge with the base: 2 commits deep, so that the next
+          # step can compare the merge with the base.
+          fetch-depth: 2
+
+      # Inside the job rather than an `on: paths:` filter, so that the job always reports a status.
+      # The list names only what no Python test reads. The browser tests read the packed frontend.zip in
+      # src/paradoc, not src/frontend. README.md, LICENSE, MANIFEST.in and most of scripts/ are missing
+      # on purpose: tests read them. Everything runs on main, and whenever the comparison is not certain.
+      - name: Could this change affect a Python test?
+        id: scope
+        run: |
+          UNRELATED='^(src/frontend/|docs/|deploy/|CHANGELOG\.md$|scripts/feedstock_build\.sh$|\.github/workflows/(feedstock-package\.yml|pr-checks\.yaml|pr-review\.yaml|publish-image\.yaml|tag-on-pr-merge\.yaml)$)'
+          RUN=true
+          # --no-renames: a file moved out of src/paradoc counts under its old name too.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --quiet --verify 'HEAD^2' &&
+              CHANGED="$(git diff --no-renames --name-only 'HEAD^1' HEAD)" && [ -n "$CHANGED" ]; then
+            RELATED="$(grep -vE "$UNRELATED" <<< "$CHANGED")"
+            # 1: no line is left. Anything above is an error of grep.
+            if [ $? -eq 1 ]; then RUN=false; fi
+            echo "Changed files that a test may depend on: ${RELATED:-none}"
+          fi
+          echo "run=$RUN" | tee -a "$GITHUB_OUTPUT"
+
       - uses: prefix-dev/setup-pixi@v0.11.4 # https://github.com/prefix-dev/setup-pixi
+        if: steps.scope.outputs.run != 'false'
         with:
           pixi-version: v0.68.0
           environments: ${{ matrix.environment }}
@@ -35,43 +67,61 @@ jobs:
 
       # tectonic (the PDF engine of both runners) fetches the TeX files a document needs on first use
       # into its per-user cache; without this, every run re-downloads them (~1 min of the PDF
-      # test) and fails when the download does. Keyed on the lock, so a tectonic upgrade starts a
-      # fresh cache.
-      - name: Cache tectonic's TeX files
-        uses: actions/cache@v6
+      # test) and fails when the download does. A stored cache is never replaced, and one made before a
+      # test needed another file would lack it for good. So each run on main stores what it ends with
+      # under a key of its own, and a run starts from the newest one. Files of another tectonic do no
+      # harm: it keeps them by the digest of its bundle.
+      - name: Restore tectonic's TeX files
+        if: steps.scope.outputs.run != 'false'
+        uses: actions/cache/restore@v6
         with:
           # The folder on Linux, then on Windows; only the runner's own one exists.
           path: |
-            ~/.cache/Tectonic
+            ~/.cache/tectonic
             ~/AppData/Local/TectonicProject/Tectonic
-          key: tectonic-${{ runner.os }}-${{ hashFiles('pixi.lock') }}
-          restore-keys: tectonic-${{ runner.os }}-
+          key: tectonic-files-${{ runner.os }}-${{ hashFiles('pixi.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            tectonic-files-${{ runner.os }}-${{ hashFiles('pixi.lock') }}-
+            tectonic-files-${{ runner.os }}-
 
       # The frontend tests drive Playwright's Chromium. It is installed with the system packages it
       # needs, which `--with-deps` picks for the runner's Ubuntu release.
       - name: Playwright version
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.scope.outputs.run != 'false'
         id: playwright
         run: echo "version=$(pixi run -e ${{ matrix.environment }} python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright's browsers
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.scope.outputs.run != 'false'
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
 
       - name: Install Playwright's Chromium and its system dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.scope.outputs.run != 'false'
         run: pixi run -e ${{ matrix.environment }} python -m playwright install --with-deps chromium
 
       - name: Runs Tests
+        if: steps.scope.outputs.run != 'false'
         # Explicit env: several environments provide the `test` task, so a bare `pixi run test` is
         # ambiguous. The tests that need the server's dependencies skip in `test`; on Linux, where
         # `e2e` has them all, a missing import fails the run instead (see tests/conftest.py).
         env:
           PARADOC_TEST_REQUIRE_IMPORTS: ${{ runner.os == 'Linux' && '1' || '' }}
-        run: pixi run -e ${{ matrix.environment }} test
+        # In parts side by side, on the runner's 4 processors; the failed tests of all parts are listed
+        # at the end of the log.
+        run: pixi run -e ${{ matrix.environment }} python scripts/run_test_parts.py --durations=0
+
+      - name: Store tectonic's TeX files
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          # The same paths as above: they are part of what identifies a cache.
+          path: |
+            ~/.cache/tectonic
+            ~/AppData/Local/TectonicProject/Tectonic
+          key: tectonic-files-${{ runner.os }}-${{ hashFiles('pixi.lock') }}-${{ github.run_id }}
 
   frontend:
     name: Frontend unit tests and typecheck
