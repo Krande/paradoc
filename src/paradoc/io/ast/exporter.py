@@ -5,7 +5,8 @@ import json
 import mimetypes
 import os
 import pathlib
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+import urllib.parse
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Tuple
 
 import pypandoc
 
@@ -19,6 +20,7 @@ from paradoc.docstore.static_plots import (
     plot_file_name,
 )
 from paradoc.numbering import crossref_args, crossref_filters
+from paradoc.utils import ImageNames
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
@@ -106,6 +108,70 @@ def _resolve_beside_markdown(img_info: Dict[str, Any], variants) -> "pathlib.Pat
             if candidate.is_file():
                 return candidate
     return None
+
+
+def _plain_text(inlines: List[Any]) -> str:
+    """The text of Pandoc inline elements, in dict form (``{"t": "Str", "c": ...}``) or list form
+    (``["Str", ...]``). Footnotes and raw markup are left out."""
+    parts: List[str] = []
+    for item in inlines or []:
+        if isinstance(item, dict):
+            t, c = item.get("t"), item.get("c")
+        elif isinstance(item, list) and item:
+            t, c = item[0], item[1] if len(item) > 1 else None
+        else:
+            continue
+        if t == "Str":
+            parts.append(c)
+        elif t in ("Space", "SoftBreak", "LineBreak"):
+            parts.append(" ")
+        elif t in ("Code", "Math"):
+            parts.append(c[1])
+        elif t == "Quoted":
+            parts.append(("‘{}’" if c[0]["t"] == "SingleQuote" else "“{}”").format(_plain_text(c[1])))
+        elif t in ("Link", "Image", "Span", "Cite"):
+            parts.append(_plain_text(c[1]))
+        elif t in ("Emph", "Strong", "Underline", "Strikeout", "Superscript", "Subscript", "SmallCaps"):
+            parts.append(_plain_text(c))
+    return "".join(parts)
+
+
+def _walk_images(node: Any, source: Dict[str, Any] | None = None) -> Iterator[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Every Image element under a Pandoc AST node, in document order, with its source file context.
+
+    Goes through all content, whatever element it is in (table cells, captions, links, definitions ...).
+    Only top-level blocks have a source context (_map_blocks_to_sources), so what is nested takes its parent's.
+    """
+    if isinstance(node, list):
+        for item in node:
+            yield from _walk_images(item, source)
+    elif isinstance(node, dict):
+        source = node.get("_paradoc_source") or source
+        if node.get("t") == "Image":
+            yield node, source or {}
+        else:
+            yield from _walk_images(node.get("c"), source)
+
+
+def _replace_definition_lists(node: Any) -> None:
+    """Turn every DefinitionList under a Pandoc AST node, in place, into Divs: the terms, and the
+    definitions indented below them. The web reader has no renderer for the list, and leaves it out."""
+    if isinstance(node, list):
+        for item in node:
+            _replace_definition_lists(item)
+    elif isinstance(node, dict):
+        _replace_definition_lists(node.get("c"))
+        if node.get("t") == "DefinitionList":
+            blocks: List[Any] = []
+            for term, definitions in node["c"]:
+                blocks.append({"t": "Para", "c": term})
+                blocks.extend({"t": "Div", "c": [["", ["ml-6"], []], definition]} for definition in definitions)
+            node.update(t="Div", c=[["", ["definition-list"], []], blocks])
+
+
+def _image_path(src: str) -> str:
+    """The file path an image reference names: pandoc percent-encodes it (a space is ``%20``)."""
+    return urllib.parse.unquote(src.removeprefix("./"))
 
 
 class ASTExporter:
@@ -224,28 +290,8 @@ class ASTExporter:
 
     @staticmethod
     def _header_text(inlines: List[Any]) -> str:
-        # Extract plain text from a list of Pandoc inline elements (supports list- and dict-form)
-        parts: List[str] = []
-        for item in inlines or []:
-            # Dict-form: {"t": "Str", "c": "Text"} or {"t": "Space"}
-            if isinstance(item, dict):
-                t = item.get("t")
-                if t == "Str":
-                    c = item.get("c")
-                    if isinstance(c, str):
-                        parts.append(c)
-                elif t == "Space":
-                    parts.append(" ")
-                # Ignore other inline types for title extraction
-                continue
-            # List-form: ["Str", "Text"] or ["Space"]
-            if isinstance(item, list) and item:
-                t = item[0]
-                if t == "Str" and len(item) >= 2 and isinstance(item[1], str):
-                    parts.append(item[1])
-                elif t == "Space":
-                    parts.append(" ")
-        return "".join(parts).strip()
+        """A heading's text for the outline: every word the reader shows, without the formatting."""
+        return _plain_text(inlines).strip()
 
     def slice_sections(self, ast: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """
@@ -255,11 +301,15 @@ class ASTExporter:
         Returns (manifest, section_bundles)
         - manifest: { docId, sections: [{ id, title, level, index, isAppendix }] } - includes ALL headers
         - section_bundles: list of { section: meta, doc: { blocks: [...] } } - split by H1 only
+
+        Blocks before the first H1 open the first section's bundle, ahead of its heading: the reader fetches
+        one bundle per H1 of the manifest and numbers the chapters by them, so they can't have their own.
         """
         blocks = ast.get("blocks") or ast.get("pandoc-api-version") and ast.get("blocks")
         # Some Pandoc versions wrap under {"blocks": ...}; ensure we have a list
         if not isinstance(blocks, list):
             blocks = ast.get("blocks", [])
+        _replace_definition_lists(blocks)
 
         # Section bundles: split by H1 for content delivery
         sections: List[Dict[str, Any]] = []
@@ -285,12 +335,14 @@ class ASTExporter:
             )
 
         for blk in blocks:
+            other_format = False  # raw markup the reader can't show, the \appendix marker included
             # Check for \appendix marker in RawBlock
             if isinstance(blk, dict) and blk.get("t") == "RawBlock":
                 try:
                     content = blk.get("c", [])
                     if isinstance(content, list) and len(content) >= 2:
                         raw_text = content[1]
+                        other_format = not str(content[0]).startswith("html")
                         if isinstance(raw_text, str) and "\\appendix" in raw_text:
                             in_appendix = True
                 except Exception:
@@ -347,16 +399,16 @@ class ASTExporter:
             # H1 headers create new section bundles
             if level == 1:
                 # Finish previous
-                push_current()
-                current = []
+                if current_meta is not None:
+                    push_current()
+                    current = []
                 section_index += 1
                 # Reuse the header metadata we just added
                 current_meta = all_headers[-1].copy()
                 current_meta["index"] = section_index  # Section bundle index (different from header index)
 
             # Accumulate blocks into current H1 section bundle
-            if current_meta is None:
-                # Before first H1, skip content (optional: could create a preface section)
+            if other_format and current_meta is None:
                 continue
             current.append(blk)
 
@@ -420,67 +472,14 @@ class ASTExporter:
     # -------------------------------
     # Image embedding utilities
     # -------------------------------
-    def _extract_image_paths(self, blocks: List[Any]) -> List[str]:
-        """Recursively extract all image paths from Pandoc blocks."""
-        image_paths = []
-
-        def extract_from_inlines(inlines: List[Any]):
-            for inline in inlines or []:
-                if isinstance(inline, dict) and inline.get("t") == "Image":
-                    try:
-                        # Image: c = [Attr, [alt inlines], [src, title]]
-                        content = inline.get("c", [])
-                        if isinstance(content, list) and len(content) >= 3:
-                            src_info = content[2]
-                            if isinstance(src_info, list) and len(src_info) >= 1:
-                                src = src_info[0]
-                                if isinstance(src, str) and not src.startswith(("http://", "https://", "data:")):
-                                    image_paths.append(src)
-                    except Exception:
-                        pass
-
-        def extract_from_blocks(blks: List[Any]):
-            for blk in blks or []:
-                if not isinstance(blk, dict):
-                    continue
-
-                t = blk.get("t")
-                c = blk.get("c", [])
-
-                # Handle different block types that might contain images
-                if t == "Para" or t == "Plain":
-                    extract_from_inlines(c)
-                elif t == "Figure":
-                    # Figure: c = [Attr, caption, content_blocks]
-                    if isinstance(c, list) and len(c) >= 3:
-                        content_blocks = c[2]
-                        extract_from_blocks(content_blocks)
-                elif t == "Div":
-                    # Div: c = [Attr, blocks]
-                    if isinstance(c, list) and len(c) >= 2:
-                        extract_from_blocks(c[1])
-                elif t == "BulletList" or t == "OrderedList":
-                    # Lists contain list of block lists
-                    if t == "BulletList" and isinstance(c, list):
-                        for item in c:
-                            if isinstance(item, list):
-                                extract_from_blocks(item)
-                    elif t == "OrderedList" and isinstance(c, list) and len(c) >= 2:
-                        items = c[1]
-                        for item in items:
-                            if isinstance(item, list):
-                                extract_from_blocks(item)
-                elif t == "BlockQuote":
-                    extract_from_blocks(c)
-
-        extract_from_blocks(blocks)
-        return list(set(image_paths))  # Remove duplicates
-
-    def _embed_images_in_bundle(self, bundle: Dict[str, Dict[str, str]]) -> Dict[str, Dict[str, str]]:
+    def _embed_images_in_bundle(self, bundle: Dict[str, Any], names: ImageNames) -> Dict[str, Dict[str, str]]:
         """
         Extract image paths from bundle and return embedded image data.
         Uses source file tracking to resolve images relative to their original markdown file.
         Returns dict mapping image path -> {data: base64_data, mimeType: mime_type}
+
+        The reader stores the images of all bundles by path, so ``names`` is one for the document; an
+        Image whose path another file has is rewritten in the bundle.
         """
         import base64
 
@@ -498,10 +497,9 @@ class ASTExporter:
             img_path = img_info["path"]
 
             try:
-                # Normalize path: remove leading ./ if present
-                normalized_path = img_path.replace("./", "", 1) if img_path.startswith("./") else img_path
+                path = _image_path(img_path)
 
-                resolved_path = self._resolve_image(img_info, (img_path, normalized_path))
+                resolved_path = self._resolve_image(img_info, (path, img_path))
                 if resolved_path is None:
                     continue
 
@@ -512,10 +510,12 @@ class ASTExporter:
                 b64_data = base64.b64encode(img_data).decode("ascii")
                 mime_type = mimetypes.guess_type(str(resolved_path))[0] or "application/octet-stream"
 
-                # Store with normalized path (without ./)
-                embedded_images[normalized_path] = {"data": b64_data, "mimeType": mime_type}
+                # The reader looks the image up by the exact text of its reference
+                name = names.name(path, resolved_path)
+                embedded_images[name] = {"data": b64_data, "mimeType": mime_type}
+                img_info["target"][0] = name
 
-                logger.debug(f"Embedded image: {img_path} -> {normalized_path} ({len(img_data)} bytes, {mime_type})")
+                logger.debug(f"Embedded image: {img_path} -> {name} ({len(img_data)} bytes, {mime_type})")
 
             except Exception as e:
                 logger.warning(f"Failed to embed image {img_path}: {e}")
@@ -535,11 +535,14 @@ class ASTExporter:
         found = _resolve_beside_markdown(img_info, variants)
         if found is not None:
             return found
+        where = img_info.get("build_dir") or img_info.get("source_dir")
         bases = [b for b in (self.one_doc.dist_dir, self.one_doc.build_dir, self.one_doc.source_dir) if b]
         for base in bases:
             for variant in variants:
                 candidate = pathlib.Path(base) / variant
                 if candidate.is_file():
+                    if base == self.one_doc.dist_dir:  # the files of all folders: it may be another one's
+                        logger.warning(f"Image {variants[0]} is not beside the markdown in {where}: using {candidate}")
                     return candidate
         name = pathlib.PurePosixPath(variants[0]).name
         matches = sorted(
@@ -554,7 +557,6 @@ class ASTExporter:
         if len(matches) == 1:
             logger.debug(f"Resolved {variants[0]} by its file name: {matches[0]}")
             return matches[0]
-        where = img_info.get("build_dir") or img_info.get("source_dir")
         if matches:
             shown = ", ".join(str(m) for m in matches[:3]) + (" ..." if len(matches) > 3 else "")
             logger.warning(
@@ -565,74 +567,22 @@ class ASTExporter:
             logger.warning(f"Could not find image file: {variants[0]} (referenced from {where})")
         return None
 
-    def _extract_images_with_source(self, blocks: List[Any]) -> List[Dict[str, str]]:
+    def _extract_images_with_source(self, blocks: List[Any]) -> List[Dict[str, Any]]:
         """
-        Recursively extract all image paths from Pandoc blocks along with their source file context.
-        Returns list of dicts with 'path' and 'source_dir' keys.
+        Extract the local image paths from Pandoc blocks along with their source file context.
+        Returns list of dicts with 'path', 'source_dir' and 'build_dir' keys, and 'target': the Image's own
+        ``[src, title]`` list, to rewrite the path in place.
         """
-        images_with_context = []
-
-        def extract_from_inlines(inlines: List[Any], source_info: Dict[str, Any]):
-            for inline in inlines or []:
-                if isinstance(inline, dict) and inline.get("t") == "Image":
-                    try:
-                        # Image: c = [Attr, [alt inlines], [src, title]]
-                        content = inline.get("c", [])
-                        if isinstance(content, list) and len(content) >= 3:
-                            src_info = content[2]
-                            if isinstance(src_info, list) and len(src_info) >= 1:
-                                src = src_info[0]
-                                if isinstance(src, str) and not src.startswith(("http://", "https://", "data:")):
-                                    images_with_context.append(
-                                        {
-                                            "path": src,
-                                            "source_dir": source_info.get("source_dir"),
-                                            "build_dir": source_info.get("build_dir"),
-                                        }
-                                    )
-                    except Exception:
-                        pass
-
-        def extract_from_blocks(blks: List[Any], inherited: Dict[str, Any] | None = None):
-            for blk in blks or []:
-                if not isinstance(blk, dict):
-                    continue
-
-                # Source file context: only top-level blocks are annotated (_map_blocks_to_sources), so a
-                # block nested in a Figure / Div / list takes its parent's.
-                source_info = blk.get("_paradoc_source") or inherited or {}
-
-                t = blk.get("t")
-                c = blk.get("c", [])
-
-                # Handle different block types that might contain images
-                if t == "Para" or t == "Plain":
-                    extract_from_inlines(c, source_info)
-                elif t == "Figure":
-                    # Figure: c = [Attr, caption, content_blocks]
-                    if isinstance(c, list) and len(c) >= 3:
-                        content_blocks = c[2]
-                        extract_from_blocks(content_blocks, source_info)
-                elif t == "Div":
-                    # Div: c = [Attr, blocks]
-                    if isinstance(c, list) and len(c) >= 2:
-                        extract_from_blocks(c[1], source_info)
-                elif t == "BulletList" or t == "OrderedList":
-                    # Lists contain list of block lists
-                    if t == "BulletList" and isinstance(c, list):
-                        for item in c:
-                            if isinstance(item, list):
-                                extract_from_blocks(item, source_info)
-                    elif t == "OrderedList" and isinstance(c, list) and len(c) >= 2:
-                        items = c[1]
-                        for item in items:
-                            if isinstance(item, list):
-                                extract_from_blocks(item, source_info)
-                elif t == "BlockQuote":
-                    extract_from_blocks(c, source_info)
-
-        extract_from_blocks(blocks)
-        return images_with_context
+        return [
+            {
+                "path": image["c"][2][0],
+                "target": image["c"][2],
+                "source_dir": source.get("source_dir"),
+                "build_dir": source.get("build_dir"),
+            }
+            for image, source in _walk_images(blocks)
+            if not image["c"][2][0].startswith(("http://", "https://", "data:"))
+        ]
 
     # -------------------------------
     # WebSocket streaming
@@ -805,6 +755,9 @@ class ASTExporter:
             # Ensure dist_dir exists
             self.one_doc.dist_dir.mkdir(exist_ok=True, parents=True)
 
+            # The reader asks this server for the images by the path in the sections.
+            self._export_images_for_static(self.one_doc.dist_dir, sections)
+
             # Write JSON artifacts
             base_dir = self.one_doc.dist_dir / "doc" / doc_id
             section_dir = base_dir / "section"
@@ -867,8 +820,9 @@ class ASTExporter:
         # Prepare embedded images if requested
         embedded_images_list = []
         if embed_images:
+            names = ImageNames()
             for bundle in sections:
-                embedded_images = self._embed_images_in_bundle(bundle)
+                embedded_images = self._embed_images_in_bundle(bundle, names)
                 embedded_images_list.append(embedded_images)
 
         # Send using WSClient
@@ -1128,30 +1082,18 @@ class ASTExporter:
             manifest_path.write_text(compact_json(manifest), encoding="utf-8")
             logger.info(f"Wrote manifest to {manifest_path}")
 
-            # Copy image files into the static bundle and build a
-            # mapping {original_src: output_relpath}. Absolute paths
-            # (e.g. `/work/adapy/.../fea.mesh.png` from FEA report
-            # build) are flattened under `_images/`; relative paths
-            # keep their shape. Each bundle's Image srcs are rewritten
-            # in-place to the new relpaths BEFORE serializing, so the
-            # static-mode frontend resolves to URLs that actually exist
-            # on disk. Replaces the legacy bulk images.json (base64
+            # Copy image files into the static bundle, and rewrite the Image srcs in the bundles
+            # in-place BEFORE serializing, so the static-mode frontend resolves to URLs that
+            # actually exist on disk. Replaces the legacy bulk images.json (base64
             # dict) which gated the React render on a ~10MB upfront
             # fetch — see plan/v1/notes_frontend_render_pipelines.md.
-            image_mapping: Dict[str, str] = {}
             if embed_images:
-                image_mapping = self._export_images_for_static(
-                    output_dir,
-                    sections,
-                    copy_relative=include_frontend,
-                )
+                self._export_images_for_static(output_dir, sections, standalone=include_frontend)
 
             # Write section bundles (with rewritten image srcs).
             for bundle in sections:
                 sec = bundle["section"]
                 idx = sec.get("index", 0)
-                if image_mapping:
-                    self._rewrite_bundle_image_srcs(bundle, image_mapping)
                 section_path = sections_dir / f"{idx}.json"
                 section_path.write_text(compact_json(bundle), encoding="utf-8")
                 logger.debug(f"Wrote section {idx} to {section_path}")
@@ -1308,150 +1250,61 @@ class ASTExporter:
         output_dir: pathlib.Path,
         sections: List[Dict[str, Any]],
         *,
-        copy_relative: bool = True,
-    ) -> Dict[str, str]:
-        """Copy referenced image files into the static bundle.
+        standalone: bool = True,
+    ) -> None:
+        """Copy referenced image files into the static bundle and point the section bundles at them.
 
-        Markdown ``<img src>`` values come in two shapes:
+        A relative ``src`` keeps its path (``images/bar.png`` is copied to ``output_dir/images/bar.png``),
+        unless another file of the document has it. That one, and any path outside the bundle (absolute,
+        ``../``), goes to ``_images/<sha8>-<basename>``: see :class:`~paradoc.utils.ImageNames`.
+        Must run BEFORE the bundles are serialized.
 
-        * **Relative** (``files/foo.png``, ``images/bar.png``) — kept
-          as-is; the file is copied to ``output_dir/<src>`` so the
-          frontend's static-mode ``resolveAssetUrl`` can construct
-          ``<basePath>/<src>`` directly.
-        * **Absolute** to a build-container path
-          (``/work/adapy/.../_assets/case/fea.mesh.png``) — flattened
-          into ``_images/<sha8>-<basename>`` so the static bundle has a
-          sane layout, then the Image src in the bundle JSON is
-          rewritten to the new relpath (see ``_rewrite_bundle_image_srcs``).
-
-        Returns a ``{original_src: output_relpath}`` mapping that the
-        caller must use to rewrite section bundles BEFORE serializing
-        them to JSON. Without the rewrite the frontend sees the old
-        absolute path and can't resolve it.
+        ``standalone=False`` is the REST bundle, ``output_dir`` being ``<bundle>/static``. The docstore
+        answers a request for ``<rel>`` from ``<bundle>/files/<rel>``, then from ``<bundle>/static/<rel>``,
+        and the reader leaves a leading ``files/`` out of the request. There the reader percent-encodes the
+        reference itself; otherwise it uses it as a URL, so the bundle holds it encoded.
         """
-        import hashlib
         import shutil
 
-        all_paths: List[Dict[str, str]] = []
-        for bundle in sections:
-            doc = bundle.get("doc", {})
-            blocks = doc.get("blocks", [])
-            all_paths.extend(self._extract_images_with_source(blocks))
-
-        mapping: Dict[str, str] = {}
-        if not all_paths:
-            return mapping
-
+        names = ImageNames()
         copied = skipped = 0
-        for img_info in all_paths:
-            img_src = img_info["path"]
-            if img_src in mapping:
-                continue
+        for bundle in sections:
+            for img_info in self._extract_images_with_source(bundle.get("doc", {}).get("blocks", [])):
+                src = img_info["path"].removeprefix("./")
+                file_path = _image_path(src)
+                resolved = self._resolve_image(img_info, (file_path, src))
+                if resolved is None:
+                    skipped += 1
+                    continue
 
-            # Strip a leading `./` for resolution, but keep the original
-            # `img_src` as the dict key (we rewrite by exact-match).
-            normalized = img_src.replace("./", "", 1) if img_src.startswith("./") else img_src
+                path, stored = file_path, None
+                if not standalone:
+                    src = file_path
+                    path = file_path.removeprefix("files/")
+                    stored = output_dir.parent / "files" / path
+                    if stored.is_file():
+                        names.name(path, stored)  # the docstore finds this one first
+                name = names.name(path, resolved)
+                # A kept path is the same URL across rebuilds: version it by content, so a changed
+                # image is a new URL to every cache (the hashed `_images/` names already are).
+                if name == path:
+                    img_info["target"][0] = f"{src}?v={_content_hash(resolved)}"
+                else:
+                    img_info["target"][0] = urllib.parse.quote(name) if standalone else name
+                if name == path and stored is not None and stored.is_file():
+                    continue
 
-            resolved = self._resolve_image(img_info, (img_src, normalized))
-            if resolved is None:
-                skipped += 1
-                continue
-
-            # Decide the output relpath:
-            # * Relative srcs keep their shape so existing markdown refs
-            #   line up with the on-disk layout (predictable, debuggable).
-            # * Absolute srcs, and relative ones that climb out of the
-            #   bundle (`../`), are flattened under `_images/` with a short
-            #   content hash to avoid collisions between like-named files
-            #   from different source dirs (e.g. `fea.mesh.png` repeats
-            #   under every `_assets/<case>/`). Kept as-is, a `../` path
-            #   would point (and be copied) outside the bundle.
-            outside = normalized.startswith("/") or ".." in pathlib.PurePosixPath(normalized).parts
-            if outside:
-                with open(resolved, "rb") as f:
-                    digest = hashlib.sha256(f.read()).hexdigest()[:8]
-                output_relpath = f"_images/{digest}-{resolved.name}"
-            else:
-                output_relpath = normalized
-
-            # A kept-shape path is the same URL across rebuilds: version it by content, so a changed
-            # image is a new URL to every cache (the hashed `_images/` names already are).
-            mapping[img_src] = output_relpath if outside else f"{output_relpath}?v={_content_hash(resolved)}"
-
-            # ``copy_relative=False`` is the REST-bundle case: relative
-            # markdown refs already line up with files on disk at
-            # ``<bundle>/<rel>`` (copied there by ``_prep_compilation``).
-            # Copying them into ``<bundle>/static/<rel>`` would double
-            # the bundle size and clutter the
-            # ``/api/docs/{id}/manifest/files`` payload with phantom
-            # duplicates the REST docstore never reads. Absolute paths
-            # and ``../`` paths still need the copy — they're flattened into
-            # ``_images/`` and exist nowhere else in the bundle.
-            if not copy_relative and not outside:
-                continue
-
-            dest = output_dir / output_relpath
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                shutil.copyfile(resolved, dest)
-                copied += 1
-            except Exception as exc:
-                logger.warning(f"image copy {resolved} → {dest} failed: {exc}")
-                skipped += 1
+                dest = output_dir / name
+                try:
+                    if dest.resolve() != resolved.resolve():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(resolved, dest)
+                    copied += 1
+                except Exception as exc:
+                    logger.warning(f"image copy {resolved} → {dest} failed: {exc}")
+                    skipped += 1
 
         logger.info(f"Copied {copied} images into static bundle ({skipped} skipped)")
-        return mapping
-
-    def _rewrite_bundle_image_srcs(self, bundle: Dict[str, Any], mapping: Dict[str, str]) -> None:
-        """In-place rewrite Image inline srcs using the mapping.
-
-        Mirrors the block/inline traversal in
-        ``_extract_images_with_source``. Called once per bundle right
-        before serializing to JSON, so the static-mode frontend sees
-        the new flattened paths instead of the original (often
-        absolute) build-container paths.
-        """
-
-        def rewrite_inlines(inlines):
-            for inline in inlines or []:
-                if not isinstance(inline, dict):
-                    continue
-                if inline.get("t") == "Image":
-                    c = inline.get("c", [])
-                    if isinstance(c, list) and len(c) >= 3:
-                        src_info = c[2]
-                        if isinstance(src_info, list) and len(src_info) >= 1:
-                            src = src_info[0]
-                            if isinstance(src, str) and src in mapping:
-                                src_info[0] = mapping[src]
-
-        def rewrite_blocks(blks):
-            for blk in blks or []:
-                if not isinstance(blk, dict):
-                    continue
-                t = blk.get("t")
-                c = blk.get("c", [])
-                if t == "Para" or t == "Plain":
-                    rewrite_inlines(c)
-                elif t == "Figure":
-                    if isinstance(c, list) and len(c) >= 3:
-                        rewrite_blocks(c[2])
-                elif t == "Div":
-                    if isinstance(c, list) and len(c) >= 2:
-                        rewrite_blocks(c[1])
-                elif t == "BulletList" and isinstance(c, list):
-                    for item in c:
-                        if isinstance(item, list):
-                            rewrite_blocks(item)
-                elif t == "OrderedList" and isinstance(c, list) and len(c) >= 2:
-                    for item in c[1]:
-                        if isinstance(item, list):
-                            rewrite_blocks(item)
-                elif t == "BlockQuote":
-                    rewrite_blocks(c)
-
-        doc = bundle.get("doc", {})
-        rewrite_blocks(doc.get("blocks", []))
 
     def _export_three_d_assets_for_static(self, output_dir: pathlib.Path) -> None:
         """Copy ThreeDData GLBs into the static bundle + write three_d.json.

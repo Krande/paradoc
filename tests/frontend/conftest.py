@@ -122,6 +122,27 @@ def wait_for_frontend():
     return _wait
 
 
+@pytest.fixture
+def open_interactive_viewer():
+    """Switch a 3D figure from its static poster to the live viewer."""
+
+    def _open(page: Page):
+        """
+        The figure's `Static | Interactive` toggle only shows while the figure is hovered. Click
+        `Interactive`, then wait for the viewer to mount (GLB download + load): a canvas, or the
+        ada-viewer embed's fallback where the browser has no WebGPU.
+        """
+        wrapper = page.locator("div.group.relative").first
+        wrapper.wait_for(timeout=10000)
+        wrapper.hover()
+        interactive_btn = wrapper.locator('button:has-text("Interactive")').first
+        interactive_btn.wait_for(state="visible", timeout=10000)
+        interactive_btn.click()
+        page.wait_for_selector("canvas, .ada-viewer-fallback", timeout=15000)
+
+    return _open
+
+
 @pytest.fixture(scope="session")
 def ws_server():
     """

@@ -82,8 +82,9 @@ class AuthConfig:
     use a group name for Authentik, a group object id for Azure AD.
 
     ``admin_emails`` (lower-cased) also grant admin: a user whose email is
-    listed is an admin whether they sign in or use an API token. It is
-    evaluated on every request, so removing an address revokes at once.
+    listed is an admin whether they sign in or use an API token (see
+    :func:`admin_email` for which address counts). It is evaluated on every
+    request, so removing an address revokes at once.
     """
 
     enabled: bool
@@ -395,7 +396,8 @@ async def _resolve_api_token(request: Request, token: str) -> Optional["User"]:
         return None
     # API tokens inherit the issuing user's identity. Group membership isn't
     # stored on `users` rows, so the admin group can't apply here; an admin
-    # email can (the row's email is the one their OIDC sign-in recorded).
+    # email can: the address the latest sign-in accepted for that, never the
+    # displayed email. NULL until the user signs in again after the upgrade.
     config: Optional[AuthConfig] = getattr(request.app.state, "auth_config", None)
     return User(
         id=row["id"],
@@ -404,8 +406,20 @@ async def _resolve_api_token(request: Request, token: str) -> Optional["User"]:
         email=row["email"] or "",
         display_name=row["display_name"] or row["oidc_sub"],
         groups=frozenset(),
-        is_admin=bool(config is not None and config.is_admin_email(row["email"])),
+        is_admin=bool(config is not None and config.is_admin_email(row["admin_email"])),
     )
+
+
+def admin_email(claims: dict[str, Any]) -> Optional[str]:
+    """The address in verified claims that may give admin rights, or ``None``.
+
+    Only the ``email`` claim counts (``preferred_username`` is for display),
+    and not when the IdP marks it unverified; some send that as a string.
+    """
+    email = claims.get("email")
+    if not isinstance(email, str) or str(claims.get("email_verified")).strip().lower() == "false":
+        return None
+    return email.strip() or None
 
 
 def _claims_to_partial_user(
@@ -425,10 +439,8 @@ def _claims_to_partial_user(
         raw_groups = [raw_groups]
     groups = frozenset(str(g) for g in raw_groups)
     is_admin = bool(admin_group) and admin_group in groups
-    # Admin by email uses the `email` claim only (not the preferred_username
-    # fallback above) and never one the IdP marks unverified.
-    if not is_admin and config is not None and claims.get("email_verified") is not False:
-        is_admin = config.is_admin_email(claims.get("email"))
+    if not is_admin and config is not None:
+        is_admin = config.is_admin_email(admin_email(claims))
     return subject, email, display_name, groups, is_admin
 
 
@@ -505,6 +517,7 @@ async def current_user(request: Request) -> User:
             oidc_sub=subject,
             display_name=display_name,
             email=email,
+            admin_email=admin_email(claims),
         )
     else:
         user_id = subject

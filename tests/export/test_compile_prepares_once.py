@@ -105,3 +105,13 @@ def test_a_relative_metadata_file_is_found_from_the_current_directory(one, tmp_p
     monkeypatch.chdir(tmp_path)
     _compile(one, "html", metadata_file="Bilde.yaml")
     assert "Bilde" in _text(one, "html") and "Bilde" in _web_text(one)
+
+
+def test_the_source_directory_as_work_directory_does_not_copy_its_own_output(one):
+    one = OneDoc(one.source_dir, work_dir=one.source_dir)
+    files = []
+    for _ in range(2):
+        _compile(one, "html")
+        files.append(sorted(p.relative_to(one.work_dir).as_posix() for p in one.work_dir.rglob("*") if p.is_file()))
+    assert files[0] == files[1]
+    assert "_dist/images/pic.png" in files[0] and not [f for f in files[0] if "_build/_" in f or "_dist/_" in f]

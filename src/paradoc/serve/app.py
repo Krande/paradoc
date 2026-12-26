@@ -12,14 +12,14 @@ were lazy strings, causing every `request: Request` route to 422 with
 "missing query param 'request'".
 """
 
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
-import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -31,6 +31,7 @@ from paradoc.docstore.static_plots import (
 )
 
 from .auth import AuthConfig, User
+from .headers import DocumentFileHeaders, page_policy
 from .scope import Scope, ScopeParseError, can_access, parse_scope, resolve_project_slug
 
 logger = logging.getLogger(__name__)
@@ -176,6 +177,7 @@ def create_app(
     from . import auth as auth_module
 
     auth_module.install(app)
+    app.add_middleware(DocumentFileHeaders)
 
     # Compute build info once at app create. Env vars don't change after
     # process start, so caching at the closure level is safe and saves a
@@ -335,6 +337,31 @@ def create_app(
     # the doc identifier; route handlers wire either Scope.shared() or
     # the Depends(scope_from_path()) dep result.
 
+    def _cache_headers(without_sign_in: str) -> dict[str, str]:
+        """The Cache-Control of a file, poster, FEA file or 3D blob, in any scope."""
+        # A request is authenticated by its Authorization header alone (no cookie). A shared cache may not
+        # store the answer to such a request unless the answer says "public" -- and must not here, as
+        # `user:me` is one address for every user. `no-cache` lets the browser keep its copy but makes it
+        # ask each time, so the access check runs again (another user, a removed member) and unchanged
+        # content costs a 304. Shared documents too: "shared" is every signed-in user, not everyone.
+        if app.state.auth_config.enabled:
+            return {"Cache-Control": "private, no-cache"}
+        return {"Cache-Control": without_sign_in}
+
+    def _is_unchanged(request: Request, sha256: str) -> bool:
+        """Whether If-None-Match names this content; a proxy that compresses makes the ETag weak (``W/``)."""
+        sent = request.headers.get("if-none-match", "").split(",")
+        return bool(sha256) and sha256 in [tag.strip().removeprefix("W/").strip('"') for tag in sent]
+
+    def _file_response(data: bytes, media_type: str, request: Request):
+        headers = _cache_headers("public, max-age=3600")
+        if app.state.auth_config.enabled:
+            sha256 = hashlib.sha256(data).hexdigest()
+            headers["ETag"] = f'"{sha256}"'
+            if _is_unchanged(request, sha256):
+                return Response(status_code=304, headers=headers)
+        return Response(content=data, media_type=media_type, headers=headers)
+
     def _list_docs(scope: Scope) -> dict[str, Any]:
         groups = doc_store.list_doc_groups()
         return {
@@ -363,21 +390,24 @@ def create_app(
     # Lazy plot loading. The reader fetches the small plot index at load and one plot's figure
     # when it goes interactive, instead of the whole `plots.json`. Bundles published before the
     # per-plot split have only `plots.json`: parse it once and serve the index and the single
-    # figures out of that, cached briefly so a reader opening several plots does not refetch and
-    # reparse a multi-megabyte file for each.
-    _bulk_plot_cache: "OrderedDict[tuple[str, str], tuple[float, dict]]" = OrderedDict()
+    # figures out of that, cached so a reader opening several plots does not refetch and reparse a
+    # multi-megabyte file for each. An entry counts only while the stored file has the tag it had
+    # before it was read. So an upload or a delete, from any process and also during a read, never
+    # leaves old plots behind.
+    _bulk_plot_cache: "OrderedDict[tuple[str, str], tuple[str, dict]]" = OrderedDict()
     _bulk_plot_lock = threading.Lock()
-    _BULK_PLOT_TTL_S = 120.0
     _BULK_PLOT_MAX = 4
 
     def _bulk_plots(doc_id: str, scope: Scope) -> Optional[dict]:
         ck = (scope.prefix(), doc_id)
-        now = time.monotonic()
+        tag = doc_store.get_static_file_tag(doc_id, "plots.json", scope=scope)
         with _bulk_plot_lock:
             hit = _bulk_plot_cache.get(ck)
-            if hit is not None and now - hit[0] < _BULK_PLOT_TTL_S:
-                _bulk_plot_cache.move_to_end(ck)
-                return hit[1]
+            if hit is not None:
+                if hit[0] == tag:
+                    _bulk_plot_cache.move_to_end(ck)
+                    return hit[1]
+                del _bulk_plot_cache[ck]
         data = doc_store.get_static_plots_bytes(doc_id, scope=scope)
         if data is None:
             return None
@@ -387,8 +417,10 @@ def create_app(
             return None
         if not isinstance(plots, dict):
             return None
+        if tag is None:
+            return plots
         with _bulk_plot_lock:
-            _bulk_plot_cache[ck] = (now, plots)
+            _bulk_plot_cache[ck] = (tag, plots)
             _bulk_plot_cache.move_to_end(ck)
             while len(_bulk_plot_cache) > _BULK_PLOT_MAX:
                 _bulk_plot_cache.popitem(last=False)
@@ -491,7 +523,7 @@ def create_app(
             ],
         }
 
-    def _get_3d_fea_artefact(doc_id: str, key: str, filename: str, scope: Scope):
+    def _get_3d_fea_artefact(doc_id: str, key: str, filename: str, scope: Scope, request: Request):
         data = doc_store.get_three_d_fea_artefact(doc_id, key, filename, scope=scope)
         if data is None:
             raise HTTPException(
@@ -506,34 +538,20 @@ def create_app(
             # back to octet-stream so browsers don't try to decode
             # them as text.
             media_type = "application/octet-stream"
-        return Response(
-            content=data,
-            media_type=media_type,
-            headers={
-                # Artefacts are bundle-immutable per published_at; the
-                # frontend revalidates via the bundle's manifest sha.
-                "Cache-Control": "public, max-age=3600",
-            },
-        )
+        return _file_response(data, media_type, request)
 
-    def _get_3d_poster(doc_id: str, key: str, scope: Scope):
+    def _get_3d_poster(doc_id: str, key: str, scope: Scope, request: Request):
         data = doc_store.get_three_d_poster(doc_id, key, scope=scope)
         if data is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"3D asset {key!r} has no poster (no metadata.image_path or file missing)",
             )
-        return Response(
-            content=data,
-            media_type="image/png",
-            headers={
-                # Poster contents are bundle-immutable per published_at.
-                # Long browser cache + revalidation on bundle rebuild.
-                "Cache-Control": "public, max-age=3600",
-            },
-        )
+        return _file_response(data, "image/png", request)
 
-    def _get_file(doc_id: str, rel_path: str, scope: Scope):
+    def _get_file(doc_id: str, rel_path: str, scope: Scope, request: Request):
+        # An image's `?v=<hash>` in the section JSON arrives percent-encoded, as part of the path.
+        rel_path = rel_path.partition("?v=")[0]
         data = doc_store.get_file_bytes(doc_id, rel_path, scope=scope)
         if data is None:
             raise HTTPException(status_code=404, detail=f"file not found: {rel_path!r}")
@@ -546,39 +564,40 @@ def create_app(
         # add or it falls back here and downloads instead of inlines.
         if media_type is None:
             media_type = "application/octet-stream"
-        return Response(
-            content=data,
-            media_type=media_type,
-            headers={
-                # Bundle files are immutable per published_at — long
-                # cache + revalidation via the bundle's etag at the
-                # browser-cache layer is safe.
-                "Cache-Control": "public, max-age=3600",
-            },
-        )
+        return _file_response(data, media_type, request)
+
+    class _ClosingStreamingResponse(StreamingResponse):
+        """Closes its source when the answer ends, also when the client left or nothing was sent."""
+
+        async def __call__(self, scope, receive, send) -> None:
+            async with aclosing(self.body_iterator):
+                await super().__call__(scope, receive, send)
 
     async def _get_3d_blob(doc_id: str, key: str, scope: Scope, request: Request):
-        meta = doc_store.get_three_d_meta(doc_id, key, scope=scope)
+        try:
+            meta = await run_in_threadpool(doc_store.get_three_d_meta, doc_id, key, scope=scope)
+        except FileNotFoundError:
+            meta = None
         if meta is None:
             raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
 
         # Honor If-None-Match for strong-etag short-circuit (sha256 is the etag).
-        inm = request.headers.get("if-none-match")
-        if inm and inm.strip('"') == meta.sha256:
-            return Response(status_code=304, headers={"ETag": f'"{meta.sha256}"'})
+        cache_headers = {"ETag": f'"{meta.sha256}"', **_cache_headers("public, max-age=31536000, immutable")}
+        if _is_unchanged(request, meta.sha256):
+            return Response(status_code=304, headers=cache_headers)
 
-        async def gen():
+        # Open before the answer starts: a missing file is a 404, not a 200 that breaks off.
+        try:
             stream = await doc_store.open_binary(doc_id, key, scope=scope)
-            async for chunk in stream:
-                yield chunk
+        except (KeyError, FileNotFoundError, PermissionError):
+            raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
 
-        return StreamingResponse(
-            gen(),
+        return _ClosingStreamingResponse(
+            stream,
             media_type="model/gltf-binary",
             headers={
                 "Content-Length": str(meta.size),
-                "ETag": f'"{meta.sha256}"',
-                "Cache-Control": "public, max-age=31536000, immutable",
+                **cache_headers,
                 "X-Paradoc-Sha256": meta.sha256,
                 "X-Paradoc-Camera-Pos": meta.camera_pos,
             },
@@ -656,25 +675,27 @@ def create_app(
         return await _get_3d_blob(doc_id, key, _shared, request)
 
     @app.get("/api/docs/{doc_id}/3d/{key}/poster")
-    def get_3d_poster(doc_id: str, key: str, user: User = Depends(auth_module.current_user)):
-        return _get_3d_poster(doc_id, key, _shared)
+    def get_3d_poster(doc_id: str, key: str, request: Request, user: User = Depends(auth_module.current_user)):
+        return _get_3d_poster(doc_id, key, _shared, request)
 
     @app.get("/api/docs/{doc_id}/3d/{key}/fea/{filename:path}")
     def get_3d_fea_artefact(
         doc_id: str,
         key: str,
         filename: str,
+        request: Request,
         user: User = Depends(auth_module.current_user),
     ):
-        return _get_3d_fea_artefact(doc_id, key, filename, _shared)
+        return _get_3d_fea_artefact(doc_id, key, filename, _shared, request)
 
     @app.get("/api/docs/{doc_id}/files/{rel_path:path}")
     def get_doc_file(
         doc_id: str,
         rel_path: str,
+        request: Request,
         user: User = Depends(auth_module.current_user),
     ):
-        return _get_file(doc_id, rel_path, _shared)
+        return _get_file(doc_id, rel_path, _shared, request)
 
     @app.get("/api/docs/{doc_id}/manifest/files")
     def list_doc_files(doc_id: str, user: User = Depends(auth_module.current_user)):
@@ -742,25 +763,27 @@ def create_app(
         return await _get_3d_blob(doc_id, key, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/3d/{key}/poster")
-    def s_get_3d_poster(doc_id: str, key: str, scope_obj: Scope = Depends(_scope_dep)):
-        return _get_3d_poster(doc_id, key, scope_obj)
+    def s_get_3d_poster(doc_id: str, key: str, request: Request, scope_obj: Scope = Depends(_scope_dep)):
+        return _get_3d_poster(doc_id, key, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/3d/{key}/fea/{filename:path}")
     def s_get_3d_fea_artefact(
         doc_id: str,
         key: str,
         filename: str,
+        request: Request,
         scope_obj: Scope = Depends(_scope_dep),
     ):
-        return _get_3d_fea_artefact(doc_id, key, filename, scope_obj)
+        return _get_3d_fea_artefact(doc_id, key, filename, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/files/{rel_path:path}")
     def s_get_doc_file(
         doc_id: str,
         rel_path: str,
+        request: Request,
         scope_obj: Scope = Depends(_scope_dep),
     ):
-        return _get_file(doc_id, rel_path, scope_obj)
+        return _get_file(doc_id, rel_path, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/manifest/files")
     def s_list_doc_files(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
@@ -1174,21 +1197,23 @@ def create_app(
         _static_dir = Path(static_dir).resolve()
 
         @app.get("/{full_path:path}")
-        async def spa_fallback(full_path: str):
+        def spa_fallback(full_path: str):
             # Try the literal file first (e.g. assets/foo.js); fall back
             # to index.html for any unknown path so client-side routes
             # resolve. The API routes above the mount win their paths
             # via FastAPI's route-resolution order.
             candidate = (static_dir / full_path).resolve()
             if candidate.is_relative_to(_static_dir) and candidate.is_file():
-                return Response(
-                    content=candidate.read_bytes(),
-                    media_type=_guess_media_type(candidate.name),
-                )
+                data = candidate.read_bytes()
+                media_type = _guess_media_type(candidate.name)
+                headers = {"Content-Security-Policy": page_policy(data)} if media_type == "text/html" else None
+                return Response(content=data, media_type=media_type, headers=headers)
             if _index_path.is_file():
+                data = _index_path.read_bytes()
                 return Response(
-                    content=_index_path.read_bytes(),
+                    content=data,
                     media_type="text/html; charset=utf-8",
+                    headers={"Content-Security-Policy": page_policy(data)},
                 )
             raise HTTPException(status_code=404, detail="not found")
 

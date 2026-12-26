@@ -310,3 +310,37 @@ def test_local_delete_doc_refuses_path_tricks(tmp_path):
             store.delete_doc(bad, scope=Scope.shared())
     assert store.delete_doc("no-such-doc", scope=Scope.shared()) == 0
     assert (root / "shared" / "shared-doc").is_dir()
+
+
+def test_an_image_is_served_under_its_versioned_path(tmp_path):
+    """The reader percent-encodes the whole path in the section JSON, with the `?v=<hash>` after it."""
+    bundle, doc_id, _ = _build_bundle(tmp_path)
+    (bundle / "static" / "images").mkdir(parents=True)
+    (bundle / "static" / "images" / "p.png").write_bytes(b"made-up image")
+    client = TestClient(create_app(doc_store=LocalDocStore(bundle)))
+    for path in ("images/p.png", "images/p.png%3Fv%3D0123456789ab"):
+        res = client.get(f"/api/docs/{doc_id}/files/{path}")
+        assert res.status_code == 200 and res.content == b"made-up image"
+        assert res.headers["content-type"] == "image/png"
+
+
+@pytest.mark.parametrize("bundle_path", [".", "shared/plain"])
+def test_bundle_without_database_is_served(tmp_path, bundle_path):
+    """A document without tables, plots and 3D figures has no sqlite file in its bundle."""
+    bundle = tmp_path / bundle_path
+    write_manifest(bundle, doc_id="plain")
+    sections = bundle / "static" / "sections"
+    sections.mkdir(parents=True)
+    (bundle / "static" / "manifest.json").write_text('{"sections": []}')
+    (sections / "0.json").write_text('{"doc": {"blocks": []}}')
+    before = sorted(tmp_path.rglob("*"))
+    client = TestClient(create_app(doc_store=LocalDocStore(tmp_path)))
+
+    assert client.get("/api/docs").json()["docs"] == ["plain"]
+    assert [d["id"] for d in client.get("/api/landing").json()["shared"]] == ["plain"]
+    base = "/api/docs/plain"
+    assert client.get(f"{base}/manifest").status_code == 200
+    assert client.get(f"{base}/sections/0").status_code == 200
+    for path in ("tables/x", "plots/x", "plots/x/figure", "3d/x/meta", "3d/x/blob", "3d/x/poster"):
+        assert client.get(f"{base}/{path}").status_code == 404, path
+    assert sorted(tmp_path.rglob("*")) == before

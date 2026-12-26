@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import os
 import pathlib
+import posixpath
 import re
 import shutil
 from typing import TYPE_CHECKING
@@ -16,6 +18,27 @@ from .equations import Equation
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
+
+
+class ImageNames:
+    """The names a document's images are published under, all in one folder.
+
+    An image keeps the path the markdown gives it. Markdown files in different folders can use one path
+    for different files, though: the first keeps it, and another content gets ``_images/<hash>-<name>``.
+    So does a path that leaves the folder (``../``, absolute).
+    """
+
+    def __init__(self) -> None:
+        self._content: dict[str, str] = {}
+
+    def name(self, path: str, file: pathlib.Path) -> str:
+        """The name to publish ``file`` under, which the markdown calls ``path``."""
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        key = os.path.normcase(posixpath.normpath(path))
+        outside = path.startswith("/") or ".." in pathlib.PurePosixPath(path).parts
+        if not outside and self._content.setdefault(key, digest) == digest:
+            return path
+        return f"_images/{digest[:8]}-{file.name}"
 
 
 def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
@@ -51,6 +74,8 @@ def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
         new_fig_path = dest_dir / fig.file_path
         if not new_fig_path.parent.exists():
             new_fig_path.parent.mkdir(parents=True)
+        if new_fig_path.is_file() and filecmp.cmp(source_path, new_fig_path, shallow=False):
+            continue  # the build put it there already, or an earlier one did
         shutil.copy(source_path, new_fig_path)
 
 

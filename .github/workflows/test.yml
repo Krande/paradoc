@@ -17,14 +17,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        # `e2e` is `test` plus the server's dependencies (fastapi, uvicorn), which tests/serve and
+        # some browser tests need.
+        include:
+          - os: ubuntu-latest
+            environment: e2e
+          - os: windows-latest
+            environment: test
 
     steps:
       - uses: actions/checkout@v7
       - uses: prefix-dev/setup-pixi@v0.11.4 # https://github.com/prefix-dev/setup-pixi
         with:
           pixi-version: v0.68.0
-          environments: test
+          environments: ${{ matrix.environment }}
           cache: true
 
       # tectonic (the PDF engine of both runners) fetches the TeX files a document needs on first use
@@ -46,7 +52,7 @@ jobs:
       - name: Playwright version
         if: runner.os == 'Linux'
         id: playwright
-        run: echo "version=$(pixi run -e test python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(pixi run -e ${{ matrix.environment }} python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright's browsers
         if: runner.os == 'Linux'
@@ -57,11 +63,27 @@ jobs:
 
       - name: Install Playwright's Chromium and its system dependencies
         if: runner.os == 'Linux'
-        run: pixi run -e test python -m playwright install --with-deps chromium
+        run: pixi run -e ${{ matrix.environment }} python -m playwright install --with-deps chromium
 
       - name: Runs Tests
-        # Explicit env: the `test` task is also provided by the `e2e`
-        # environment (it shares the `test` feature), so a bare
-        # `pixi run test` is ambiguous. Serve/e2e-only tests skip
-        # cleanly here via `pytest.importorskip` (fastapi/uvicorn).
-        run: pixi run -e test test
+        # Explicit env: several environments provide the `test` task, so a bare `pixi run test` is
+        # ambiguous. The tests that need the server's dependencies skip in `test`; on Linux, where
+        # `e2e` has them all, a missing import fails the run instead (see tests/conftest.py).
+        env:
+          PARADOC_TEST_REQUIRE_IMPORTS: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: pixi run -e ${{ matrix.environment }} test
+
+  frontend:
+    name: Frontend unit tests and typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          pixi-version: v0.68.0
+          environments: frontend
+          cache: true
+      # The unit tests of the HTML filter and the typecheck need the packages.
+      - run: pixi run -e frontend npm ci
+      - run: pixi run -e frontend npm test
+      - run: pixi run -e frontend npm run typecheck

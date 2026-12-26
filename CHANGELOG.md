@@ -1,6 +1,133 @@
 # CHANGELOG
 
 
+## v0.14.4 (2026-12-26)
+
+### Bug Fixes
+
+- A build no longer prints data of another source directory or of an earlier build
+  ([#68](https://github.com/Krande/paradoc/pull/68),
+  [`e21d8cc`](https://github.com/Krande/paradoc/commit/e21d8ccee4c6fd38da03d32909fc133d7f72259d))
+
+- **serve**: Draw only safe HTML from documents, and limit admin rights of API tokens
+  ([#83](https://github.com/Krande/paradoc/pull/83),
+  [`977b5e9`](https://github.com/Krande/paradoc/commit/977b5e9e91fca46b4bcd84ec3e54e4b56839ef5e))
+
+- **tasks**: No crash when a cache key covers certain classes
+  ([#89](https://github.com/Krande/paradoc/pull/89),
+  [`a77ea82`](https://github.com/Krande/paradoc/commit/a77ea821da572ef5a3d8de36420840ff4096a383))
+
+### Chores
+
+- Remove the benchmarks folder ([#88](https://github.com/Krande/paradoc/pull/88),
+  [`a9a16a1`](https://github.com/Krande/paradoc/commit/a9a16a1d0935c959957b8f7c21cab2d17602d4bc))
+
+
+## v0.14.3 (2026-12-25)
+
+### Bug Fixes
+
+- A web export prepares the document once, and a repeated build no longer reuses the previous one's
+  tables and figures ([#62](https://github.com/Krande/paradoc/pull/62),
+  [`6cfab56`](https://github.com/Krande/paradoc/commit/6cfab569238eb4542fdb9f04a91bc8fab9ea1049))
+
+- **docx**: Export reports of many files faster ([#87](https://github.com/Krande/paradoc/pull/87),
+  [`72fd5f2`](https://github.com/Krande/paradoc/commit/72fd5f2467ec30f0ef90ffe543ca44cead6ee1b3))
+
+- **docx**: Number tables and figures by their label, not their caption text
+  ([#67](https://github.com/Krande/paradoc/pull/67),
+  [`6f6cc6d`](https://github.com/Krande/paradoc/commit/6f6cc6d0bd8f1ce27bb5d840fb4773b1a9680fe3))
+
+- **docx**: Number the first sub-headings of an appendix A.1, not Appendix A
+  ([#77](https://github.com/Krande/paradoc/pull/77),
+  [`fd2f222`](https://github.com/Krande/paradoc/commit/fd2f222b85ade4a8dee8f37db22a74011a0d984b))
+
+- **export**: Show each markdown file its own image in ODT and LaTeX PDF, in every image form
+  ([#78](https://github.com/Krande/paradoc/pull/78),
+  [`1607a3f`](https://github.com/Krande/paradoc/commit/1607a3fe780fcad7c4ef45ef2962e1bc038c34bf))
+
+- **export**: Show each markdown file its own image when two use the same path
+  ([#66](https://github.com/Krande/paradoc/pull/66),
+  [`157f5b5`](https://github.com/Krande/paradoc/commit/157f5b581ffe1ebc19ca990e17b772ae88c41551))
+
+- **figures**: Print the current picture of a changed image or plot
+  ([#65](https://github.com/Krande/paradoc/pull/65),
+  [`4668665`](https://github.com/Krande/paradoc/commit/4668665a9ccfdaa56eebc5483e9117af4e382128))
+
+- **frontend**: Keep the row order of any table, show footnotes, and draw documents without a level
+  1 heading ([#75](https://github.com/Krande/paradoc/pull/75),
+  [`d582ccd`](https://github.com/Krande/paradoc/commit/d582ccd3bbcd89c546ea1e71f3d93b46bd38f5f3))
+
+- **pdf**: Name the PDF engine and its error on the first line of a failed export
+  ([#59](https://github.com/Krande/paradoc/pull/59),
+  [`651c4a9`](https://github.com/Krande/paradoc/commit/651c4a9bd7f6156e6c1657859b056019fa77a87c))
+
+- **serve**: Answer other requests during a 3D download, and never serve plots of a replaced
+  document ([#74](https://github.com/Krande/paradoc/pull/74),
+  [`43ebf6d`](https://github.com/Krande/paradoc/commit/43ebf6d0c309b7922edafb76392cf466007c7f1e))
+
+- **serve**: Bring a project id in the address to one form
+  ([#76](https://github.com/Krande/paradoc/pull/76),
+  [`e545693`](https://github.com/Krande/paradoc/commit/e545693a87b6bf2d8a1a3c64263abdcc6906bb22))
+
+- **serve**: Close archived projects under their id, and keep private files out of shared caches
+  ([#72](https://github.com/Krande/paradoc/pull/72),
+  [`77a6afa`](https://github.com/Krande/paradoc/commit/77a6afaef0f7981e60c664d791547179391a8371))
+
+- **serve**: List and serve a bundle that has no database
+  ([#73](https://github.com/Krande/paradoc/pull/73),
+  [`5dbf2ed`](https://github.com/Krande/paradoc/commit/5dbf2ed792510a3a21e9001b56c789b3ce142f57))
+
+- **substitution**: Replace every {{name}} on a line, at its own position, and leave code alone
+  ([#70](https://github.com/Krande/paradoc/pull/70),
+  [`05804bc`](https://github.com/Krande/paradoc/commit/05804bc1f2caa81e752ba069459fab50f8a5eb8a))
+
+- **tables**: Give a repeated table or plot a label that nothing else in the document has
+  ([#84](https://github.com/Krande/paradoc/pull/84),
+  [`a0214ff`](https://github.com/Krande/paradoc/commit/a0214ffa69776c5cef583ae60737863c43e7aebb))
+
+- **tables**: Keep bools and row order of tables stored in the database
+  ([#63](https://github.com/Krande/paradoc/pull/63),
+  [`d92d57f`](https://github.com/Krande/paradoc/commit/d92d57f9bf5dfb674655d4e99c794831049d049e))
+
+- **tasks**: A changed constant or helper value no longer gives a stale cache hit
+  ([#64](https://github.com/Krande/paradoc/pull/64),
+  [`6aebc51`](https://github.com/Krande/paradoc/commit/6aebc51e55a962ab60267f64138c584ee4d6a24d))
+
+- **web**: Show the text before the first heading, whole outline titles and every image
+  ([#69](https://github.com/Krande/paradoc/pull/69),
+  [`355807f`](https://github.com/Krande/paradoc/commit/355807fc0c14c65116093ca2afc5f9f031170844))
+
+### Chores
+
+- Bump prefix-dev/setup-pixi from 0.11.3 to 0.11.4 in the dependencies group
+  ([#58](https://github.com/Krande/paradoc/pull/58),
+  [`26af97f`](https://github.com/Krande/paradoc/commit/26af97ff9aa77db745b109913cab6e7bf80802a4))
+
+- **ci**: Make PDFs with Tectonic on Windows and cache its TeX files
+  ([#61](https://github.com/Krande/paradoc/pull/61),
+  [`c74a461`](https://github.com/Krande/paradoc/commit/c74a4612cb87e9b1805b7c8ee04d6d5f4a3fed60))
+
+- **ci**: Run the server and frontend tests, and fail when their dependencies are missing
+  ([#71](https://github.com/Krande/paradoc/pull/71),
+  [`43e2f18`](https://github.com/Krande/paradoc/commit/43e2f182395d3e1cc76d5c551bb3df8386c5eb4b))
+
+- **ci**: Skip the package name lookup in the conda package check
+  ([#81](https://github.com/Krande/paradoc/pull/81),
+  [`7303020`](https://github.com/Krande/paradoc/commit/730302086cf47e0f6b04a1320681d09219da7499))
+
+- **deps**: Pin Playwright to 1.66.1 ([#60](https://github.com/Krande/paradoc/pull/60),
+  [`205ba15`](https://github.com/Krande/paradoc/commit/205ba151f17b8466c2b76c86adb8e7617e75013b))
+
+- **tests**: Check the content of exported documents
+  ([#80](https://github.com/Krande/paradoc/pull/80),
+  [`abe2010`](https://github.com/Krande/paradoc/commit/abe2010817c661e8b2917e68ed270af1a2211822))
+
+- **tests**: Cover how the server's routes are registered
+  ([#79](https://github.com/Krande/paradoc/pull/79),
+  [`4800087`](https://github.com/Krande/paradoc/commit/48000877e16e6773a58c82309c0f854f44a16dd8))
+
+
 ## v0.14.2 (2026-12-19)
 
 ### Bug Fixes
