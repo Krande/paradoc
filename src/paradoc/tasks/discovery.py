@@ -61,7 +61,9 @@ def _load_path_module(path: Path, *, name: str):
         raise ImportError(f"could not load task module from {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    # Not from a .pyc: that one counts as current for an edit of the same size within the same second.
+    source = spec.loader.get_data(str(path))
+    exec(spec.loader.source_to_code(source, str(path)), module.__dict__)
     return module
 
 

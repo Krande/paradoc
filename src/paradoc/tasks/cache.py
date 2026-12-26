@@ -7,7 +7,7 @@ Layout:
         <hex_key>.pkl     # pickled cell result
         <hex_key>.meta    # JSON sidecar (kwargs, version_probe, parent_key)
 
-The hex_key is sha256(qualname + ast_source_hash + canonical_kwargs +
+The hex_key is sha256(qualname + ast_source_hash + arguments_hash +
 version_probe + parent_key + depends_on_hashes). `ast_source_hash` covers
 the code a task runs and the values that code reads; `source_hash.py`
 says exactly what.
@@ -43,8 +43,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .models import TaskFn
-from .serializers import PickleSerializer, Serializer
-from .source_hash import UnstableValueError, ast_source_hash
+from .running_source import SourceChangedError, UnstableValueError
+from .serializers import PickleSerializer, Serializer, atomic_write
+from .source_hash import arguments_hash, ast_source_hash
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ def compute_cache_key(
     parent_key: Optional[CacheKey] = None,
     upstream_keys: Optional[list[CacheKey]] = None,
     ast_hash_memo: Optional[dict[int, Optional[bytes]]] = None,
+    warned: Optional[set[str]] = None,
 ) -> CacheKey:
     """Construct a stable cache key for a single cell.
 
@@ -95,21 +97,24 @@ def compute_cache_key(
     `ast_hash_memo` is an optional dict the runner passes in to avoid
     re-hashing the same TaskFn and its `depends_on` across many fanout
     cells. The per-task cost dominates total cache-key construction. None
-    in it means "cannot be hashed".
+    in it means "cannot be hashed". `warned` holds what was already said in
+    this build, so that a changed module is named once and not for each task.
 
-    The key is not `cacheable` when the task reads a value that cannot be
-    hashed, when its version_probe raises, or when an upstream key is not.
+    The key is not `cacheable` when the task reads or is given a value that
+    cannot be hashed, when a file it runs code of changed since it was
+    imported, when its version_probe raises, or when an upstream key is not.
     """
     h = hashlib.sha256()
     h.update(task.qualname.encode())
 
+    warned = warned if warned is not None else set()
     memo = ast_hash_memo if ast_hash_memo is not None else {}
     cacheable = True
     if id(task) not in memo:
         try:
-            memo[id(task)] = b"".join(ast_source_hash(fn, owner=task) for fn in (task, *task.depends_on))
+            memo[id(task)] = task_source_hash(task)
         except UnstableValueError as exc:
-            logger.warning(f"{task.qualname}: {exc}; its cells are rebuilt every time")
+            _warn_unstable(task, exc, warned)
             memo[id(task)] = None
     source_hash = memo[id(task)]
     if source_hash is None:
@@ -117,7 +122,11 @@ def compute_cache_key(
     else:
         h.update(source_hash)
 
-    h.update(_canonical_kwargs(kwargs))
+    try:
+        h.update(arguments_hash(kwargs, task))
+    except UnstableValueError as exc:
+        _warn_unstable(task, exc, warned)
+        cacheable = False
 
     if task.version_probe is not None:
         try:
@@ -141,18 +150,24 @@ def compute_cache_key(
     return CacheKey(qualname=task.qualname, digest=h.digest(), cacheable=cacheable)
 
 
-def _canonical_kwargs(kwargs: dict[str, Any]) -> bytes:
-    """Stable byte encoding of fanout kwargs.
+def task_source_hash(task: TaskFn) -> bytes:
+    """Hash of the code a task depends on. Raises UnstableValueError when it has none."""
+    return b"".join(ast_source_hash(fn, owner=task) for fn in (task, *task.depends_on))
 
-    JSON with sort_keys=True for the common case of primitives + lists.
-    Non-JSON values (callables, custom objects) fall back to repr() with
-    a sorted-tuple wrapper. Not collision-resistant, but stable across
-    runs of the same Python interpreter.
-    """
-    try:
-        return json.dumps(kwargs, sort_keys=True, default=str).encode()
-    except TypeError:
-        return repr(sorted(kwargs.items())).encode()
+
+def _warn_unstable(task: TaskFn, exc: UnstableValueError, warned: set[str]) -> None:
+    if isinstance(exc, SourceChangedError):
+        about = exc.module
+        message = (
+            f"{exc.file} changed since module {exc.module} was imported from it, and this process still runs "
+            f"the old code: start it again to use the new code. Until then the cells that use the module "
+            f"(first seen in {task.qualname}) are rebuilt every time and not cached"
+        )
+    else:
+        about = message = f"{task.qualname}: {exc}; its cells are rebuilt every time"
+    if about not in warned:
+        warned.add(about)
+        logger.warning(message)
 
 
 @dataclass
@@ -208,7 +223,10 @@ class TaskCache:
         version_probe: Optional[str] = None,
         serializer: Optional[Serializer] = None,
     ) -> None:
-        """Write a result + sidecar metadata. Serializer handles atomicity."""
+        """Write a result + sidecar metadata. Serializer handles atomicity.
+
+        Raises OSError when the files cannot be written or replaced (on Windows
+        also while another process reads them)."""
         s = serializer or self.default_serializer
         task_dir = self.cache_dir / key.qualname
         task_dir.mkdir(parents=True, exist_ok=True)
@@ -225,11 +243,8 @@ class TaskCache:
             "extension": s.extension,
             "timestamp": time.time(),
         }
-        meta = self._meta_path(key)
-        tmp_meta = meta.with_suffix(".meta.tmp")
-        with tmp_meta.open("w") as fh:
-            json.dump(meta_doc, fh, indent=2, default=str)
-        tmp_meta.replace(meta)
+        with atomic_write(self._meta_path(key)) as fh:
+            fh.write(json.dumps(meta_doc, indent=2, default=str).encode())
 
     def clear(self) -> None:
         """Wipe the entire cache directory. Mostly for tests."""
@@ -250,6 +265,6 @@ def _meta_safe(d: dict[str, Any]) -> dict[str, Any]:
         try:
             json.dumps(v)
             out[k] = v
-        except TypeError:
+        except (TypeError, ValueError):  # ValueError: it contains itself
             out[k] = repr(v)
     return out
