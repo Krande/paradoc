@@ -253,7 +253,8 @@ class _Hasher:
             self.value(cls.__bases__)  # Enum("Name", ...) / namedtuple(...): all in the attributes below
         else:
             raise UnstableValueError(f"no source for class {cls.__qualname__}")
-        for name, attr in vars(cls).items():
+        # A copy: hashing an instance of the class may add to it (`copyreg` keeps `__slotnames__` there).
+        for name, attr in list(vars(cls).items()):
             # Methods and descriptors are in the source.
             if name.startswith("__") or name == "_abc_impl" or callable(attr) or hasattr(type(attr), "__get__"):
                 continue
@@ -445,7 +446,9 @@ def _attribute_chain(node: ast.Attribute) -> Optional[tuple[str, ...]]:
 def _resolve_library_name(fn: Any, chain: tuple[str, ...]) -> Any:
     """Walk a name chain through closure / fn.__globals__ -> attributes. None when it leads nowhere."""
     closure = _closure(fn)
-    obj = closure[chain[0]] if chain[0] in closure else getattr(fn, "__globals__", {}).get(chain[0])
+    # A class may have a slot of that name (`types.FunctionType` has), and then a descriptor is found.
+    scope = getattr(fn, "__globals__", None)
+    obj = closure[chain[0]] if chain[0] in closure else scope.get(chain[0]) if isinstance(scope, dict) else None
     for part in chain[1:]:
         if obj is None or obj is _MISSING:
             return None
