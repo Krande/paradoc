@@ -32,12 +32,17 @@ def _doc(tmp_path, text: str, values: dict) -> OneDoc:
 
 
 def _read_html(path) -> list[str]:
+    root = html.fromstring(path.read_bytes().decode("utf-8"))
+    for source in root.xpath("//math//annotation"):
+        source.drop_tree()  # the formula's TeX, which newer pandoc versions add and a browser does not show
     out = []
-    for block in html.fromstring(path.read_bytes().decode("utf-8")).iter("p", "h1", "h2", "td", "th", "pre", "caption"):
-        for maths in block.xpath(".//span[contains(@class, 'math')]"):
+    for block in root.iter("p", "h1", "h2", "td", "th", "pre", "caption"):
+        # Plain HTML or MathML: that is up to pandoc's version, as neither is asked for.
+        for maths in block.xpath(".//span[contains(@class, 'math')] | .//math"):
             formula = re.sub(r"\s", "", maths.text_content())
             tail = maths.tail
             maths.clear()
+            maths.tag = "span"  # read, also for a block within this one
             maths.text, maths.tail = f"<{formula}>", tail
         out.append(block.text_content())
     return out
@@ -53,6 +58,8 @@ def _read_docx(path) -> list[str]:
                 parts.append(node.text or "")
             else:
                 parts.append("<" + re.sub(r"[\s\u200b]", "", "".join(t.text for t in node.iter(f"{M}t"))) + ">")
+        if len(parts) > 1 and parts[-1] == "\u200b" and parts[-2].endswith(">"):
+            parts.pop()  # newer pandoc versions put it behind a formula that ends its paragraph
         out.append("".join(parts))
     return out
 
