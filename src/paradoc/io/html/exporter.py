@@ -92,7 +92,7 @@ class HTMLExporter:
         copied to ``dest_dir`` (default: the dist directory), which their paths are relative to."""
         one = self.one_doc
 
-        combined_str = join_files(one)
+        combined_str, text_format = join_files(one)
 
         extra_args = [
             "-M2GB",
@@ -111,7 +111,7 @@ class HTMLExporter:
             html_str = pypandoc.convert_text(
                 combined_str,
                 one.FORMATS.HTML,
-                format="markdown",
+                format=text_format,
                 extra_args=extra_args,
                 filters=filters,
             )
