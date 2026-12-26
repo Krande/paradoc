@@ -151,22 +151,7 @@ def test_equation_references_from_the_appendix_to_the_main_part(exported, export
     assert_same(_sentences_with_equation_references(exported(export_format), table=True), expected)
 
 
-@pytest.mark.parametrize(
-    "export_format",
-    [
-        "odt",
-        "html",
-        pytest.param(
-            "docx",
-            marks=pytest.mark.xfail(
-                strict=False,  # remove this mark when the numbering is fixed
-                raises=AssertionError,
-                reason="the composer restarts the numbering at the first 'Appendix X.1' paragraph and sets it to "
-                "list level 0, so the headings are numbered 'Appendix A' and 'A.1'",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("export_format", ["odt", "html", "docx"])
 def test_appendix_subheading_numbers(exported, export_format):
     headings = [b[2:] for b in of_kind(exported(export_format), "heading") if b[1] == 2]
     assert_same(headings, [("A.1", "Equation 1"), ("A.2", "Equation 2")])

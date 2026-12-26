@@ -81,7 +81,7 @@ class WordExporter:
         self._extract_and_format_captions(composer_main.doc, composer_app.doc)
 
         # Step 4: Format appendix headings
-        format_paragraphs_and_headings(composer_app.doc, one.appendix_heading_map)
+        format_paragraphs_and_headings(composer_app.doc, one.appendix_heading_map, style_doc=composer_main.doc)
 
         # Step 5: Merge documents
         composer_main.doc.add_page_break()
