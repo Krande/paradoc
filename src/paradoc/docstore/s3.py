@@ -10,29 +10,48 @@ Layout in S3 mirrors the local scope-aware layout::
 Where ``<scope_kind>/<scope_id?>`` comes from :meth:`Scope.prefix`:
 ``shared`` / ``users/<user_id>`` / ``projects/<project_id>``.
 
-The sqlite database is downloaded to a local cache on first access for
-each (scope, doc) pair; we never run sqlite over HTTP. Glb bytes stream
-directly from S3 via obstore range reads.
+The sqlite database is downloaded to a local cache; we never run sqlite
+over HTTP. Every read asks the storage for the object's ETag first, and
+uses a local copy only when it was downloaded with that same ETag. Glb
+bytes stream directly from S3 via obstore range reads.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional, TypeVar
 from urllib.parse import urlparse
 
 from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
+from ._databases import OpenDatabases, read_attempts
 from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
 from .manifest import BundleManifest
 
 if TYPE_CHECKING:
     from .scope import Scope
+
+_T = TypeVar("_T")
+
+# An unfinished download this old was left behind by a process that ended.
+_ABANDONED_AFTER_S = 3600
+
+
+def _remove_file(path: Path) -> None:
+    """Remove a file nobody needs; one that is still open on Windows is left for a later time."""
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _env_first(*names: str) -> Optional[str]:
@@ -48,7 +67,7 @@ class S3DocStore(DocStore):
     """Read-only DocStore over an S3 (or S3-compatible) prefix.
 
     Requires `obstore` to be installed. The sqlite db is downloaded to
-    a local cache directory once per process per doc.
+    a local cache directory once per version of the stored object.
     """
 
     def __init__(
@@ -75,7 +94,9 @@ class S3DocStore(DocStore):
         self.cache_dir = Path(cache_dir or Path(tempfile.gettempdir()) / "paradoc-s3-cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._store = self._build_store()
-        self._db_managers: dict[str, DbManager] = {}
+        self._databases = OpenDatabases(on_replaced=_remove_file)
+        # One download of a database at a time; docs share the locks, so their number stays fixed.
+        self._download_locks = tuple(threading.Lock() for _ in range(64))
 
     @classmethod
     def from_url(cls, url: str, *, db_filename: str = "paradoc.sqlite") -> "S3DocStore":
@@ -194,35 +215,105 @@ class S3DocStore(DocStore):
             return sorted(seen)
         return sorted(seen)
 
-    def _db(self, doc_id: str, scope: "Scope") -> DbManager:
-        # Cache keyed by (scope, doc) so the same doc_id under different
-        # scopes (e.g. ``shared/foo`` vs ``projects/x/foo``) doesn't
-        # collide in the local cache.
-        cache_key = f"{scope.prefix()}/{doc_id}"
-        cached = self._db_managers.get(cache_key)
-        if cached is not None:
-            return cached
-        local_db_path = self.cache_dir / scope.prefix() / doc_id / self.db_filename
-        local_db_path.parent.mkdir(parents=True, exist_ok=True)
-        if not local_db_path.exists():
+    def _read_db(self, doc_id: str, scope: "Scope", read: Callable[[DbManager], Optional[_T]]) -> Optional[_T]:
+        """What ``read`` finds in the doc's database as it is stored now; None without a database.
+
+        Costs one HEAD request while the stored object stays the same. An error of the storage is
+        raised: without an answer nothing says that the local copy is current.
+        """
+        object_key = self._key(doc_id, scope, self.db_filename)
+        # Keyed by (scope, doc) so the same doc_id under different scopes doesn't collide.
+        folder = self.cache_dir / scope.prefix() / doc_id
+        try:
+            etag = self._store.head(object_key).get("e_tag")
+        except FileNotFoundError:
+            self._forget_copies(folder)
+            return None
+        copy = self._copy_path(folder, object_key, etag) if etag else None
+        keep = True
+        for _ in read_attempts():
+            if copy is not None:
+                try:
+                    with self._databases.use(str(folder), copy.name, copy, keep=keep) as db:
+                        return read(db)
+                except FileNotFoundError:
+                    pass  # not downloaded yet, or removed by another process that shares the folder
+            fetched = self._fetch_copy(object_key, folder, copy if keep else None)
+            if fetched is None:
+                self._forget_copies(folder)
+                return None
+            copy, keep = fetched
+        raise RuntimeError(f"the local copy of {object_key!r} was removed before every attempt to read it")
+
+    def _copy_path(self, folder: Path, object_key: str, etag: str) -> Path:
+        """Where the copy of this version belongs. The cache folder may serve several storages."""
+        identity = json.dumps([self.endpoint, self.bucket, object_key, etag])
+        name = Path(self.db_filename)
+        return folder / f"{name.stem}-{hashlib.sha256(identity.encode()).hexdigest()[:32]}{name.suffix}"
+
+    def _fetch_copy(self, object_key: str, folder: Path, wanted: Optional[Path]) -> Optional[tuple[Path, bool]]:
+        """Download the database, unless another thread just did and ``wanted`` is there.
+
+        Returns the path of the copy and whether it may be kept, or None when there is no such object.
+        """
+        with self._download_locks[hash(object_key) % len(self._download_locks)]:
+            if wanted is not None and wanted.exists():
+                return wanted, True
             try:
-                payload = self._store.get(self._key(doc_id, scope, self.db_filename)).bytes()
+                got = self._store.get(object_key)
             except FileNotFoundError:
-                # A document without tables, plots and 3D figures has no database: every key is
-                # unknown. Not cached, so a database uploaded later is found.
-                return DbManager(local_db_path)
-            local_db_path.write_bytes(bytes(payload))
-        manager = DbManager(local_db_path)
-        self._db_managers[cache_key] = manager
-        return manager
+                return None
+            # The ETag that came with these bytes: the object can have changed since the HEAD request.
+            etag = got.meta.get("e_tag")
+            data = got.bytes()
+            name = Path(self.db_filename)
+            part = folder / f"{name.stem}-{uuid.uuid4().hex}.part"
+            copy = self._copy_path(folder, object_key, etag) if etag else part
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                with part.open("wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if etag:
+                    os.replace(part, copy)
+            except FileNotFoundError:
+                pass  # the folder was removed meanwhile (`delete_doc`); the caller tries again
+            except OSError:
+                _remove_file(part)
+                # Windows: another process has the same version in place, and open.
+                if not (etag and copy.exists()):
+                    raise
+            if not etag:
+                # Nothing would tell this version from the next, so the copy serves one request.
+                return part, False
+            self._remove_copies(folder, keep=copy)
+            return copy, True
+
+    def _forget_copies(self, folder: Path) -> None:
+        self._databases.forget(str(folder))
+        self._remove_copies(folder, keep=None)
+
+    def _remove_copies(self, folder: Path, keep: Optional[Path]) -> None:
+        """Remove the copies of other versions, also those of earlier processes."""
+        name = Path(self.db_filename)
+        try:
+            for path in list(folder.iterdir()):
+                if path == keep or not (path.name == name.name or path.name.startswith(f"{name.stem}-")):
+                    continue
+                if path.suffix == ".part" and time.time() - path.stat().st_mtime < _ABANDONED_AFTER_S:
+                    continue
+                _remove_file(path)
+        except OSError:
+            pass  # no such folder, or another process removes the same files
 
     def get_table(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[TableData]:
         s = scope if scope is not None else _default_shared_scope()
-        return self._db(doc_id, s).get_table(key)
+        return self._read_db(doc_id, s, lambda db: db.get_table(key))
 
     def get_plot(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[PlotData]:
         s = scope if scope is not None else _default_shared_scope()
-        return self._db(doc_id, s).get_plot(key)
+        return self._read_db(doc_id, s, lambda db: db.get_plot(key))
 
     def list_bundle_files(self, doc_id: str, *, scope: Optional["Scope"] = None) -> list:
         import mimetypes
@@ -258,7 +349,7 @@ class S3DocStore(DocStore):
 
     def get_three_d_meta(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[ThreeDData]:
         s = scope if scope is not None else _default_shared_scope()
-        return self._db(doc_id, s).get_three_d(key)
+        return self._read_db(doc_id, s, lambda db: db.get_three_d(key))
 
     def get_three_d_fea_artefact(
         self,
@@ -339,11 +430,10 @@ class S3DocStore(DocStore):
         keys = [obj["path"] for batch in _obstore.list(self._store, prefix=prefix) for obj in batch]
         if keys:
             _obstore.delete(self._store, keys)
-        # Forget the cached sqlite copy so a doc re-published under the same id is fetched fresh.
-        manager = self._db_managers.pop(f"{s.prefix()}/{doc_id}", None)
-        if manager is not None:
-            manager.close()
-        shutil.rmtree(self.cache_dir / s.prefix() / doc_id, ignore_errors=True)
+        # The local copy of the database is of no use any more.
+        folder = self.cache_dir / s.prefix() / doc_id
+        self._databases.forget(str(folder))
+        shutil.rmtree(folder, ignore_errors=True)
         return len(keys)
 
     def put_bundle_file(
@@ -362,13 +452,6 @@ class S3DocStore(DocStore):
             raise PermissionError(f"invalid rel_path: {rel_path!r}")
         key = self._key(doc_id, s, *clean.split("/"))
         _obstore.put(self._store, key, data)
-        if clean == self.db_filename:
-            # A re-published doc replaces its sqlite: drop the cached local copy and its connection, or reads
-            # (3D/plot/table metadata such as blob sizes) keep serving the previous publish until a restart.
-            manager = self._db_managers.pop(f"{s.prefix()}/{doc_id}", None)
-            if manager is not None:
-                manager.close()
-            (self.cache_dir / s.prefix() / doc_id / self.db_filename).unlink(missing_ok=True)
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[BundleManifest]:
         s = scope if scope is not None else _default_shared_scope()
