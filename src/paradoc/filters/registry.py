@@ -50,6 +50,10 @@ class FilterRegistry:
         self._filters.clear()
         self._cache.clear()
 
+    def clear_cache(self) -> None:
+        """Forget the computed values, not the filters. A build starts with it: what a filter reads may have changed."""
+        self._cache.clear()
+
     # ---------------- lookup ----------------
 
     def get(self, name: str) -> Optional[Filter]:

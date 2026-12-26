@@ -2,12 +2,13 @@
 
 import asyncio
 import hashlib
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from paradoc.db import DbManager, ThreeDData, dataframe_to_table_data
-from paradoc.docstore import LocalDocStore, write_manifest
+from paradoc.docstore import LocalDocStore, local, write_manifest
 from paradoc.docstore.scope import Scope
 
 
@@ -192,3 +193,67 @@ def test_other_manifest_in_a_multi_doc_root_is_not_a_bundle(tmp_path, text):
     write_manifest(tmp_path / "shared" / "plain", doc_id="plain")
     (tmp_path / "manifest.json").write_text(text, encoding="utf-8")
     assert LocalDocStore(tmp_path).list_doc_ids() == ["plain"]
+
+
+# ---------------- resolved paths ----------------
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        (r"\\?\D:\x", r"D:\x"),
+        (r"\\?\UNC\server\share\x", r"\\server\share\x"),
+        (r"\\?\Volume{0a}\x", r"\\?\Volume{0a}\x"),
+        (r"D:\x", r"D:\x"),
+        ("/x", "/x"),
+    ],
+)
+def test_the_prefix_of_a_windows_path_is_removed(path, expected):
+    assert local._without_prefix(path) == expected
+
+
+@pytest.mark.parametrize("given, expected", [(r"D:\x", r"D:\x"), (r"\\?\D:\x", r"\\?\D:\x")])
+def test_only_a_prefix_that_was_not_given_is_removed(given, expected):
+    """Otherwise an absolute doc_id with the prefix, refused until now, would be let through."""
+
+    class Given:
+        def __str__(self):
+            return given
+
+        def resolve(self):
+            return Path(r"\\?\D:\x")
+
+    assert str(local._resolve(Given())) == expected
+
+
+def test_a_bundle_folder_is_resolved_without_the_prefix(tmp_path, monkeypatch):
+    store = LocalDocStore(tmp_path)
+    resolved = []
+    resolve = local._resolve
+    monkeypatch.setattr(local, "_resolve", lambda path: resolved.append(path) or resolve(path))
+    assert store.get_table("gone", "t1") is None
+    assert resolved == [tmp_path.resolve() / "shared", tmp_path.resolve() / "shared" / "gone"]
+
+
+@pytest.mark.parametrize("outside", ["..", "../other", "a/../../other", "absolute"])
+def test_paths_outside_are_refused(tmp_path, outside):
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "f.txt").write_bytes(b"x")
+    root = tmp_path / "root"
+    (root / "shared" / "doc" / "files").mkdir(parents=True)
+    store = LocalDocStore(root)
+    path = str(tmp_path / "other") if outside == "absolute" else outside
+
+    with pytest.raises(PermissionError):
+        store.get_table(path, "t1")
+    for doc_id, rel_path in ((path, "f.txt"), ("doc", f"{path}/f.txt")):
+        with pytest.raises(PermissionError):
+            store.put_bundle_file(doc_id, rel_path, b"y")
+    with pytest.raises(PermissionError):
+        store.delete_doc(path)
+    with pytest.raises(PermissionError):
+        store.get_static_images_bytes(path)
+    assert store.get_file_bytes(path, "f.txt") is None
+    assert store.get_file_bytes("doc", str(tmp_path / "other" / "f.txt")) is None
+    assert store.get_file_bytes("doc", "../../../../other/f.txt") is None
+    assert (tmp_path / "other" / "f.txt").read_bytes() == b"x"
