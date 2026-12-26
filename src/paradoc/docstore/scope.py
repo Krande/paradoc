@@ -2,8 +2,10 @@
 
 Three tiers, each mapped to a stable URL/storage prefix:
 
-* ``shared``                — any authenticated user can read; admin
-  writes (admin role checked at the route level via :func:`require_admin`).
+* ``shared``                — any authenticated user can read and add new
+  documents, and repeat or change their own upload for an hour after it
+  began; otherwise only admins overwrite or delete an existing one
+  (checked in the upload and delete routes).
 * ``projects/<project_id>`` — visible to members of the project.
 * ``users/<user_id>``       — owner-only.
 

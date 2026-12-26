@@ -15,7 +15,11 @@ multi-doc S3-backed deployments.
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
+import time
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
 
@@ -100,6 +104,44 @@ class ThreadedChunks:
             await asyncio.to_thread(close)
 
 
+# Created with the first file of a new document: says who is uploading it and since when. That user may add and
+# replace its files until the time is over; a repeated upload does not change it.
+UPLOAD_CLAIM_FILE = ".upload-claim.json"
+UPLOAD_CLAIM_TTL_S = 3600.0
+# What a claim is replaced with when an admin writes to the document: nobody's.
+_ENDED_CLAIM = b'{"owner": null}'
+# Held while a file of a shared document is stored and while a document is deleted, chosen by document id. Some
+# S3-compatible servers ignore the condition of an exclusive write; the lock still gives one winner there, but only
+# among the requests of this process.
+# Order: such a change takes this lock first and then waits for the reads of the document's database. So nothing that
+# reads from a database may take it.
+_upload_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _upload_lock(doc_id: str) -> threading.RLock:
+    return _upload_locks[hash(doc_id.casefold()) % len(_upload_locks)]
+
+
+def is_claim_path(rel_path: str) -> bool:
+    """Whether a bundle-relative path is the claim file, or below it, on any file system.
+
+    Some ignore case, trailing dots and spaces, or take a part after a colon as a stream of the file.
+    """
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
+    return bool(parts) and parts[0].casefold().split(":")[0].rstrip(". ") == UPLOAD_CLAIM_FILE
+
+
+class DocExistsError(Exception):
+    """An upload that may only add a new document, or repeat its own, would change another one."""
+
+
+class DamagedClaimError(DocExistsError):
+    """The doc's claim can't be read, as after a crash while it was written: only an admin can go on.
+
+    An admin's upload replaces it with an ended one, an admin's delete removes it.
+    """
+
+
 class DocStore(ABC):
     """Read-only access to a built doc bundle, independent of storage.
 
@@ -126,9 +168,10 @@ class DocStore(ABC):
     def delete_doc(self, doc_id: str, *, scope: Optional["Scope"] = None) -> int:
         """Remove every file of the doc's bundle within ``scope``.
 
-        Returns the number of files removed; 0 means there was no such doc. Implementations must
-        refuse a ``doc_id`` that is not a single path segment. Read-only stores raise
-        ``NotImplementedError``.
+        Returns the number of files removed; 0 means there was no such doc. The upload claim counts
+        only when nothing else was stored. Implementations must refuse a ``doc_id`` that is not a single
+        path segment, and hold the doc's upload lock: an upload must not store its claim before the delete
+        and its file after it. Read-only stores raise ``NotImplementedError``.
         """
         raise NotImplementedError
 
@@ -144,10 +187,98 @@ class DocStore(ABC):
 
         Used by the upload route the ``paradoc publish`` CLI hits.
         Implementations must reject path-traversal and overwrite-safe
-        the destination atomically when possible. Read-only stores
-        raise ``NotImplementedError``.
+        the destination atomically when possible. The upload claim is not
+        a bundle file: writing it raises ``PermissionError``. Read-only
+        stores raise ``NotImplementedError``.
         """
         raise NotImplementedError
+
+    def _upload_target(self, doc_id: str, rel_path: str, scope: "Scope"):
+        """Where an upload goes; raises ``PermissionError`` for an id or path that no file can be stored under.
+
+        Every upload goes through this before it reads or writes a claim.
+        """
+        return None
+
+    def _has_files(self, doc_id: str, scope: "Scope") -> bool:
+        """Whether any file is stored under this id.
+
+        Asks the storage itself, never a cached listing, and lets its errors through.
+        """
+        raise NotImplementedError
+
+    def _read_upload_claim(self, doc_id: str, scope: "Scope") -> Optional[bytes]:
+        """The content of the doc's ``UPLOAD_CLAIM_FILE``, or None when there is none."""
+        return None
+
+    def _write_upload_claim(self, doc_id: str, data: bytes, scope: "Scope", *, create: bool) -> None:
+        """Write the claim; with ``create`` raise :class:`DocExistsError` when there is one already."""
+        raise NotImplementedError
+
+    def _undo_first_upload(self, doc_id: str, rel_path: str, scope: "Scope") -> None:
+        """Remove the new claim and what a failed upload left of its file, unless the doc has other files."""
+        raise NotImplementedError
+
+    def check_upload(self, doc_id: str, rel_path: str, owner: str, *, scope: "Scope") -> Optional[bytes]:
+        """The claim that lets ``owner`` add or replace this file now; None when the id is free.
+
+        Raises :class:`DocExistsError` when the doc exists otherwise, complete or not: it has files but no
+        claim, or a claim that is somebody else's, over or (:class:`DamagedClaimError`) unreadable.
+        """
+        check_doc_id(doc_id)
+        self._upload_target(doc_id, rel_path, scope)
+        raw = self._read_upload_claim(doc_id, scope)
+        if raw is None:
+            if not self._has_files(doc_id, scope):
+                return None
+            # A claim is stored before the first file: a parallel request may have stored both since the look above.
+            raw = self._read_upload_claim(doc_id, scope)
+            if raw is None:
+                raise DocExistsError(doc_id)
+        try:
+            claim = json.loads(raw)
+            valid = claim["owner"] == owner and time.time() - claim["started_at"] < UPLOAD_CLAIM_TTL_S
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DamagedClaimError(doc_id) from exc
+        if not valid:
+            raise DocExistsError(doc_id)
+        return raw
+
+    def put_own_file(
+        self, doc_id: str, rel_path: str, data: bytes, owner: str, *, scope: "Scope", claim: Optional[bytes]
+    ) -> None:
+        """Store a file of the doc ``owner`` is uploading; ``claim`` is what :meth:`check_upload` returned.
+
+        A free id is claimed exclusively, so of several users uploading the same new id one goes on and the
+        others get :class:`DocExistsError`, as does an upload whose claim has ended since the check. When the
+        first file can't be stored, the id is free again.
+        """
+        with _upload_lock(doc_id):
+            new = None
+            if claim is None:
+                # Look again: another request may have claimed the id since.
+                if self.check_upload(doc_id, rel_path, owner, scope=scope) is None:
+                    new = json.dumps({"owner": owner, "started_at": time.time()}).encode("utf-8")
+                    self._write_upload_claim(doc_id, new, scope, create=True)
+            elif self._read_upload_claim(doc_id, scope) != claim:
+                raise DocExistsError(doc_id)
+            try:
+                self.put_bundle_file(doc_id, rel_path, data, scope=scope)
+            except Exception:
+                if new is not None:
+                    # The error to report is why the file was not stored, not that the storage fails here too.
+                    with suppress(Exception):
+                        if self._read_upload_claim(doc_id, scope) == new:
+                            self._undo_first_upload(doc_id, rel_path, scope)
+                raise
+
+    def put_file_ending_claim(self, doc_id: str, rel_path: str, data: bytes, *, scope: "Scope") -> None:
+        """Store a file as :meth:`put_bundle_file` does, after ending the claim of the doc's uploader, if any."""
+        self._upload_target(doc_id, rel_path, scope)
+        with _upload_lock(doc_id):
+            if self._read_upload_claim(doc_id, scope) not in (None, _ENDED_CLAIM):
+                self._write_upload_claim(doc_id, _ENDED_CLAIM, scope, create=False)
+            self.put_bundle_file(doc_id, rel_path, data, scope=scope)
 
     def get_file_bytes(
         self,
