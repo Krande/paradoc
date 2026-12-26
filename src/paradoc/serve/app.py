@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from paradoc.docstore import DocStore
+from paradoc.docstore.base import DamagedClaimError, DocExistsError
 from paradoc.docstore.static_plots import (
     PLOT_INDEX_FILE,
     index_from_bulk,
@@ -794,7 +795,10 @@ def create_app(
     # One PUT per bundle file. The CLI walks the compiled bundle and
     # pushes each file under its bundle-relative path. The scope dep
     # gates access: shared = anyone with a valid bearer, user:me = the
-    # token owner, project:<id> = a project member.
+    # token owner, project:<id> = a project member. Overwriting a shared
+    # doc can't be undone, so there a non-admin can only add a new one,
+    # and repeat or change that upload for an hour after it began, unless
+    # an admin has written to the doc since.
 
     @app.put("/api/scopes/{scope}/docs/{doc_id}/bundle/{rel_path:path}")
     async def s_put_doc_bundle_file(
@@ -802,11 +806,46 @@ def create_app(
         rel_path: str,
         request: Request,
         scope_obj: Scope = Depends(_scope_dep),
+        user: User = Depends(auth_module.current_user),
     ):
         # 8 MB cap on a single file — large GLBs already chunk via the
         # bundle structure, the 3D viewer streams from the glb route.
         # Anything bigger is almost certainly a wrong-source-tree upload.
         MAX_SIZE = 8 * 1024 * 1024
+        shared = scope_obj.kind == "shared"
+        own_only = shared and not user.is_admin
+
+        def refusal(exc: DocExistsError) -> HTTPException:
+            if isinstance(exc, DamagedClaimError):
+                detail = (
+                    f"the record of who is uploading shared document {doc_id!r} is damaged, probably by an "
+                    "interrupted upload. An admin can repair this by deleting the document or uploading it. "
+                    "Ask an admin, or use another document id."
+                )
+            else:
+                detail = (
+                    f"shared document {doc_id!r} already exists. Only its uploader can change it, within an "
+                    "hour of starting the upload and until an admin changes it; after that only admins can. "
+                    "Use another document id, or ask an admin."
+                )
+            return HTTPException(status_code=403, detail=detail)
+
+        try:
+            if own_only:
+                claim = await run_in_threadpool(doc_store.check_upload, doc_id, rel_path, user.id, scope=scope_obj)
+        except DocExistsError as exc:
+            # Read and drop the body: a connection closed on a client that is still sending
+            # loses the answer.
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > MAX_SIZE:
+                    break
+            raise refusal(exc)
+        except PermissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except NotImplementedError:
+            raise HTTPException(status_code=501, detail="this docstore does not support uploads")
         body = await request.body()
         if len(body) > MAX_SIZE:
             raise HTTPException(status_code=413, detail="payload too large")
@@ -814,7 +853,16 @@ def create_app(
             # Sync S3 PUT — offload so a publish (many sequential file PUTs)
             # doesn't block the event loop. This handler must stay async for
             # the request.body() await above.
-            await run_in_threadpool(doc_store.put_bundle_file, doc_id, rel_path, body, scope=scope_obj)
+            if own_only:
+                await run_in_threadpool(
+                    doc_store.put_own_file, doc_id, rel_path, body, user.id, scope=scope_obj, claim=claim
+                )
+            elif shared:
+                await run_in_threadpool(doc_store.put_file_ending_claim, doc_id, rel_path, body, scope=scope_obj)
+            else:
+                await run_in_threadpool(doc_store.put_bundle_file, doc_id, rel_path, body, scope=scope_obj)
+        except DocExistsError as exc:
+            raise refusal(exc)
         except PermissionError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except NotImplementedError:
@@ -831,8 +879,8 @@ def create_app(
         user: User = Depends(auth_module.current_user),
     ) -> dict[str, Any]:
         # Scope access is the same as for uploads (owner for user:me, members for a project).
-        # Shared docs are writable by any signed-in user, but deleting one is irreversible and
-        # bundles don't record who published them, so that is reserved for admins.
+        # Any signed-in user can add a shared doc, but deleting one is irreversible, so that is
+        # reserved for admins, its uploader's hour or not.
         if scope_obj.kind == "shared" and not user.is_admin:
             raise HTTPException(status_code=403, detail="only admins can delete shared documents")
         try:

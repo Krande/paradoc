@@ -192,7 +192,8 @@ def test_document_handlers_that_read_the_store_run_in_the_threadpool(documents):
 
 
 def test_upload_goes_to_the_scope_in_the_address(tmp_path):
-    client = _client(_store(tmp_path))
+    # An admin: nobody else may change a shared document that is there already.
+    client = _client(_store(tmp_path), user=_user(is_admin=True))
     for scope, folder, other in (
         ("user:me", tmp_path / "users" / ME, tmp_path / "shared"),
         ("shared", tmp_path / "shared", tmp_path / "users" / ME),
