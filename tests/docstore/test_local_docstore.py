@@ -170,6 +170,15 @@ def test_root_database_without_manifest_is_a_single_doc(tmp_path):
     assert store.get_table("bundle", "t1") is not None
 
 
+def test_root_database_with_an_unreadable_manifest_is_listed_by_its_folder(tmp_path, caplog):
+    bundle, _, _ = _build_single_doc_bundle(tmp_path)
+    (bundle / "manifest.json").write_bytes(b"")
+    store = LocalDocStore(bundle)
+    assert [store.list_doc_ids() for _ in range(3)] == [["bundle"]] * 3
+    assert len(caplog.records) == 1
+    assert store.get_table("bundle", "t1") is not None
+
+
 def test_root_bundle_written_after_the_store_was_created(tmp_path):
     src, doc_id, _ = _build_single_doc_bundle(tmp_path)
     root = tmp_path / "root"
