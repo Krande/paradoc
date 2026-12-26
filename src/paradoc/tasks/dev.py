@@ -36,6 +36,7 @@ Dependencies:
 from __future__ import annotations
 
 import asyncio
+import functools
 import http.server
 import logging
 import logging.handlers
@@ -248,15 +249,37 @@ def _build_child(connection, log_level: int, doc_root: Path, build_kwargs: dict)
 def _user_files(more: set) -> set[Path]:
     """The modules this process has loaded, and `more`, without the installed ones and paradoc."""
     folders = [sysconfig.get_path(name) for name in ("stdlib", "platstdlib", "purelib", "platlib")]
-    installed = {Path(folder) for folder in (*folders, Path(__file__).parents[1])}
-    installed |= {folder.resolve() for folder in installed}  # an environment may be reached through a link
+    installed = {Path(folder).resolve() for folder in (*folders, Path(__file__).parents[1])}
+    real = functools.lru_cache(maxsize=None)(Path.resolve)
+
+    def is_installed(path: Path) -> bool:
+        """Found in one of these folders, whatever links lead to it. Where the file or a folder inside
+        links to does not matter: a package may be linked into an environment, and a helper out of one."""
+        return "site-packages" in path.parts or any(real(parent) in installed for parent in path.parents)
+
     files = set()
     for file in {getattr(module, "__file__", None) for module in list(sys.modules.values())} | more:
         if isinstance(file, str) and file.endswith(".py"):
-            path = Path(file).absolute()
-            if installed.isdisjoint(path.parents) and "site-packages" not in path.parts:
+            path = _without_dots(Path(file).absolute())
+            if not is_installed(path):
                 files.add(path)
     return files
+
+
+def _without_dots(path: Path) -> Path:
+    """`..` leads to the parent of the folder a link points to, not of the link."""
+    if ".." not in path.parts:
+        return path
+    clean = Path(path.anchor)
+    for part in path.parts[1:]:
+        clean = clean.resolve().parent if part == ".." else clean / part
+    return clean
+
+
+def _places(path: Path) -> set[Path]:
+    """Where a change of a file is seen: watchers follow no links and may tell the real path. For a file
+    that is a link, its target, and the link itself, which can be replaced."""
+    return {path.parent.resolve() / path.name, path.resolve()}
 
 
 async def _build(doc_root: Path, **build_kwargs) -> tuple[Optional[Path], set[Path]]:
@@ -413,9 +436,10 @@ async def serve_and_watch(
 
             `since` is when the build that read them began: no event told of an edit after that."""
             nonlocal last_event_at
-            new_files = files - imported_files
-            imported_files.update(files)
-            for folder in {file.parent for file in files} - import_folders:
+            places = set().union(*map(_places, files))
+            new_files = places - imported_files
+            imported_files.update(places)
+            for folder in {file.parent for file in places} - import_folders:
                 try:
                     observer.schedule(import_handler, str(folder), recursive=False)
                 except OSError as exc:

@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ import pytest
 import paradoc
 from paradoc.tasks import Runner, TaskCache, TaskRegistry, reset_default_registry
 from paradoc.tasks.discovery import discover_tasks
+from paradoc.tasks.source_hash import _resolve_library_name
 
 
 @pytest.fixture(autouse=True)
@@ -357,3 +359,105 @@ def test_class_with_a_property_named_module(tmp_path, caplog):
         for _ in range(2):
             assert _counts(_build(tmp_path / "doc", source.format(x=1))) == (0, 1)
     assert "no source for class A" in caplog.text
+
+
+# -- Classes that are hard to walk ---------------------------------------------------------------------------------------------
+
+SINGLETON = """
+class Settings:
+    _instances = {}
+    limit = 1
+
+    def __new__(cls):
+        return cls._instances.setdefault(cls, super().__new__(cls))
+
+Settings()
+
+@task
+def read():
+    return Settings.limit
+"""
+
+
+def test_class_that_holds_an_instance_of_itself(tmp_path):
+    """Hashing the instance pickles it, for which `copyreg` puts `__slotnames__` into the class being walked."""
+    assert _counts(_build(tmp_path, SINGLETON)) == (0, 1)
+    assert _counts(_build(tmp_path, SINGLETON)) == (1, 0)
+    assert _counts(_build(tmp_path, SINGLETON.replace("limit = 1", "limit = 2"))) == (0, 1)
+
+
+OWN_DEFAULT = """
+class Node:
+    def value(self, other=None):
+        return {x}
+
+Node.value.__defaults__ = (Node(),)
+
+@task
+def read():
+    return Node().value()
+"""
+
+
+def test_method_with_an_instance_of_its_own_class_as_default(tmp_path):
+    """The methods are walked before the attributes, and their defaults are pickled as well."""
+    assert _counts(_build(tmp_path, OWN_DEFAULT.format(x=1))) == (0, 1)
+    assert _counts(_build(tmp_path, OWN_DEFAULT.format(x=1))) == (1, 0)
+    assert _counts(_build(tmp_path, OWN_DEFAULT.format(x=2))) == (0, 1)
+
+
+def test_library_class_with_a_slot_named_globals():
+    """The slot's descriptor is found where a function has its module's names."""
+
+    class Frame:
+        __slots__ = ("__globals__",)
+
+    for cls in (Frame, types.FunctionType):
+        assert _resolve_library_name(cls, ("helper", "attribute")) is None
+
+
+SETS = """
+import functools, json, textwrap
+
+def shared(self):
+    return textwrap.dedent("a") + json.dumps(1)
+
+class A:
+    f = shared
+
+class B:
+    f = shared
+
+def one():
+    return textwrap.dedent("a"), json.dumps(1)
+
+def two():
+    return textwrap.dedent("b"), json.dumps(1)
+
+# The hash of a text depends on the seed, that of a class or function only on its address.
+GROUPS = {("a", A), ("b", B)}, {("one", one), ("two", two)}, {("x", functools.partial(one)), ("y", two), ("z", A.f)}
+
+@task
+def read():
+    return [len(group) for group in GROUPS], A().f(), one(), two()
+"""
+
+
+def test_set_whose_items_share_code_has_one_key_for_every_hash_seed(tmp_path):
+    """The items are walked in another order in each process."""
+    code = (
+        "import sys; from pathlib import Path\n"
+        "from paradoc.tasks import TaskRegistry, compute_cache_key\n"
+        "from paradoc.tasks.discovery import discover_tasks\n"
+        "[read] = discover_tasks(doc_root=Path(sys.argv[1]), registry=TaskRegistry()).all_tasks()\n"
+        "print(compute_cache_key(read, {}).hex, compute_cache_key(read, {}).cacheable)\n"
+    )
+    (tmp_path / "tasks.py").write_text("from paradoc.tasks import task\n" + SETS)
+    keys = set()
+    for seed in range(8):
+        env = {**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONPATH": str(Path(paradoc.__file__).parents[1])}
+        done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, env=env)
+        assert done.returncode == 0, done.stderr
+        keys.add(done.stdout)
+    [key] = keys
+    assert key.endswith("True\n")

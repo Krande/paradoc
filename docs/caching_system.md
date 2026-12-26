@@ -196,7 +196,8 @@ shutil.rmtree(cache_dir, ignore_errors=True)
 Results of `@task` functions have a cache of their own, in `<doc_root>/.paradoc-cache`. A cell is reused
 only when all of this is unchanged:
 
-- the source of the task and of the functions and classes it uses (comments and whitespace are free);
+- the source of the task and of the functions and classes it uses (comments and whitespace are free), with
+  their defaults, annotations and decorators, and everything a class holds;
 - the values of the module-level and closure variables that code reads, also as `module.NAME`;
 - its fanout values, by type and value (`1`, `"1"`, `1.0` and `True` differ; the order of a dict
   counts), its `version_probe`, its `depends_on`, and the cells upstream of it.
@@ -205,7 +206,8 @@ Of installed packages, the source of the functions used and `module@version` cou
 
 A value without a stable hash (an open file, a generator, a connection) or a `version_probe` that raises
 means the cell and those downstream of it are rebuilt every time. A warning names the task and the variable:
-make the object inside the function instead, or pass in the plain values it is made from.
+make the object inside the function instead, or pass in the plain values it is made from. This is so for what
+a class or a decorator holds as well, such as a descriptor with a `WeakKeyDictionary`.
 
 A module stays loaded in the process that imported it. When its file was edited since, a build in that process
 still runs the old code; the cells that use the module are then neither taken from the cache nor stored, and a
@@ -213,7 +215,8 @@ warning names the module and its file. Start the process again to use the new co
 process each time).
 
 Several processes may build one document at the same time. When a result cannot be written (a full disk; on
-Windows a file that another process reads), a warning says so and the build goes on with it. A stored result that cannot be read counts as missing: the cell runs again and replaces it.
+Windows a file that another process reads), a warning says so and the build goes on with it. A stored result
+that cannot be read counts as missing: the cell runs again and replaces it.
 
 Not seen: `getattr(obj, name)()`, names imported inside a function, environment variables, and the content of
 files. Return what identifies them from `version_probe`, or list the functions in `depends_on`.

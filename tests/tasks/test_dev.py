@@ -258,6 +258,124 @@ def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp
         asyncio.run(scenario())
 
 
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):  # Windows needs a right for it
+        pytest.skip("this system cannot make links")
+
+
+def _edit_file(path: Path, text: str) -> None:
+    """In place, so that a link stays one."""
+    path.write_text(text)
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """As many editors do: write another file and put it in the place of the old one."""
+    other = path.with_name(path.name + ".new")
+    other.write_text(text)
+    os.replace(other, path)
+
+
+@pytest.mark.parametrize("edit", [_edit_file, _replace_file])
+@pytest.mark.parametrize("way", ["folder", "nested_folder", "file", "dots", "dots_after_a_link"])
+def test_edit_behind_a_link_is_seen(tmp_path: Path, monkeypatch, caplog, way, edit):
+    """Real links and real file events; the build only says which files it read."""
+    pytest.importorskip("websockets")
+    pytest.importorskip("watchdog")
+    doc, real, lib = tmp_path / "doc", tmp_path / "real" / "deep", tmp_path / "lib"
+    for folder in (doc / "report", real, tmp_path / "links"):
+        folder.mkdir(parents=True)
+    (doc / "tasks.py").write_text("")
+    target = real / "helper.py"
+    target.write_text("1")
+    imported = set()
+    if way == "folder":
+        _link(lib, real)
+        imported = {lib / "helper.py"}
+    elif way == "nested_folder":
+        _link(tmp_path / "links" / "first", tmp_path / "real")
+        _link(lib, tmp_path / "links" / "first")
+        imported = {lib / "deep" / "helper.py"}
+    elif way == "file":
+        lib.mkdir()
+        _link(lib / "helper.py", target)
+        imported = {lib / "helper.py"}
+    elif way == "dots":
+        imported = {doc / ".." / "real" / "deep" / "helper.py"}
+    else:
+        _link(lib, real)
+        target = tmp_path / "real" / "beside.py"
+        target.write_text("1")
+        imported = {lib / ".." / "beside.py"}
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            os.utime(path, (1, 1))  # long before the build
+    builds = []
+
+    async def build(doc_root, **kwargs):
+        builds.append(1)
+        return tmp_path / "work", set(imported)
+
+    monkeypatch.setattr(dev, "_build", build)
+
+    async def scenario():
+        loop = asyncio.create_task(dev.serve_and_watch(doc, port=dev._free_port(), debounce_ms=50))
+        while "serving http" not in caplog.text:
+            assert not loop.done()
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.3)
+        assert len(builds) == 1
+        for count in (2, 3):  # also after the file was replaced once
+            edit(target, "2" * count)
+            end = time.monotonic() + 20
+            while len(builds) < count:
+                assert time.monotonic() < end, "the edit was not seen"
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.4)
+            assert len(builds) == count
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+
+
+def test_which_loaded_modules_are_of_the_user(tmp_path: Path, monkeypatch):
+    environment, project = tmp_path / "env", tmp_path / "project"
+    stdlib = environment / "lib" / "python3"
+    packages = stdlib / "site-packages"
+    for folder in (packages / "linked_out", project / "src", project / "package"):
+        folder.mkdir(parents=True)
+    _link(tmp_path / "env_link", environment)
+    _link(packages / "package", project / "package")
+    _link(project / "vendored", packages / "linked_out")
+    _link(project / "helper.py", stdlib / "helper.py")
+    monkeypatch.setattr(dev.sysconfig, "get_path", lambda name: str(stdlib if "stdlib" in name else packages))
+    through_link = tmp_path / "env_link" / "lib" / "python3"
+    installed = [
+        stdlib / "json.py",
+        through_link / "json.py",
+        packages / "a.py",
+        through_link / "site-packages" / "a.py",
+        packages / "package" / "a.py",
+        project / ".." / "env" / "lib" / "python3" / "json.py",
+        Path(dev.__file__),
+    ]
+    of_the_user = [
+        project / "src" / "a.py",
+        project / "package" / "a.py",
+        project / "vendored" / "a.py",
+        project / "helper.py",
+    ]
+    monkeypatch.setattr(dev.sys, "modules", {})
+    assert dev._user_files(set(map(str, installed))) == set()
+    assert dev._user_files(set(map(str, of_the_user))) == set(of_the_user)
+    dots = stdlib / ".." / ".." / ".." / "project" / "src" / "a.py"
+    assert {p.resolve() for p in dev._user_files({str(dots)})} == {(project / "src" / "a.py").resolve()}
+
+
 def test_failing_first_build_ends_the_loop_with_its_error_logged(doc: Path, tmp_path: Path, caplog):
     pytest.importorskip("websockets")
     pytest.importorskip("watchdog")

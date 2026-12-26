@@ -8,7 +8,7 @@ resolution of the clock, or get its old time back.
 Bytecode does not show everything: a decorator, an annotation or the body of a class can change without
 it. So the text of a function or class is also compared with the one it had when this process first
 asked for it. What changed between the import and that first time is left to the caller, who hashes the
-living values (defaults, closures, attributes) next to the text.
+living values (defaults, closures, annotations, all that a class holds) next to the text.
 """
 
 from __future__ import annotations
