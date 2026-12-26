@@ -92,7 +92,8 @@ The source hash covers only the AST of that specific method, so editing
 unrelated methods on the same class does not invalidate the cache.
 
 Persistent caching across builds is a follow-up — today's cache lives
-for the duration of one compile.
+for the duration of one compile: a value is computed once in a build, and
+again in the next build of the same `OneDoc`.
 
 ## Tasks (forward-compat)
 
