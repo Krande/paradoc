@@ -13,9 +13,8 @@ import re
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-import pypandoc
-
 from paradoc.io.ast.exporter import ASTExporter
+from paradoc.io.file_names import join_with_own_names, read_markdown
 from paradoc.numbering import label_chapters, number_headings
 
 if TYPE_CHECKING:
@@ -31,8 +30,25 @@ _URL_RE = re.compile(r"[a-z][a-z0-9+.-]+:", re.IGNORECASE)
 
 def join_files(one: OneDoc) -> str:
     """The built markdown of all files as one text, a comment before each file but the first (a title
-    block must stay first) and ``\\appendix`` before the appendices."""
-    texts = [md.read_built_file() for md in [*one.md_files_main, *one.md_files_app]]
+    block must stay first) and ``\\appendix`` before the appendices.
+
+    This is the plain text only. It does not tell apart the footnotes, link definitions and numbered examples that
+    several files give one name: pandoc then takes one file's definition for all of them. For a document to print
+    use :func:`join_files_with_own_names`."""
+    return _join(one, _built_texts(one))
+
+
+def join_files_with_own_names(one: OneDoc) -> tuple[str, str]:
+    """The files joined as by :func:`join_files`, but each with its own definitions of the names that several define;
+    and the format pandoc reads it as (see :func:`~paradoc.io.file_names.join_with_own_names`)."""
+    return join_with_own_names(_built_texts(one), lambda texts: _join(one, texts))
+
+
+def _built_texts(one: OneDoc) -> list[str]:
+    return [md.read_built_file() for md in [*one.md_files_main, *one.md_files_app]]
+
+
+def _join(one: OneDoc, texts: list[str]) -> str:
     texts = [f"<!-- paradoc-file:{i} -->\n\n{text}" if i else text for i, text in enumerate(texts)]
     n_main = len(one.md_files_main)
     return "\n\n".join(texts[:n_main]) + "\n\n\\appendix\n\n" + "\n\n".join(texts[n_main:])
@@ -64,12 +80,8 @@ def read_document(
     :func:`~paradoc.numbering.crossref_filters`, so only pandoc-crossref has to follow, without a process for the
     other.
     """
-    ast = json.loads(
-        # Without verify_format, which starts pandoc once more only to list its formats.
-        pypandoc.convert_text(
-            join_files(one), "json", format="markdown", extra_args=["+RTS", "-K64m", "-RTS"], verify_format=False
-        )
-    )
+    text, text_format = join_files_with_own_names(one)
+    ast = json.loads(text if text_format == "json" else read_markdown(text))
     finder = ImageFinder(one)
     current = 0
 
