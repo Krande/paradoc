@@ -45,11 +45,5 @@ def test_lists_keep_their_levels_and_numbers(exported_file, export_format):
     assert_same(READERS[export_format](exported_file(export_format)), CONTENT)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="paragraphs get the style's name ('Bulleted list', 'Normal Indent') where DOCX wants its id "
-    "('Bulletedlist', 'NormalIndent'), so Word shows them in the default style",
-)
 def test_docx_paragraph_styles_exist(exported_file):
     assert undefined_docx_styles(exported_file("docx")) == set()

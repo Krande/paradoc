@@ -92,7 +92,7 @@ def test_a_repeat_leaves_the_label_of_another_stored_key(tmp_path, monkeypatch, 
     monkeypatch.setattr(one, "_perform_variable_substitution", spy)
     one.compile("doc", export_format=fmt, update_docx_with_com=False)
 
-    assert len(prepared) > 1 and set(prepared) == {prepared[0]}  # a build prepares the document more than once
+    assert len(prepared) == 1  # a build prepares the document once
     assert re.findall(r"\{#(?:tbl|fig):(\w+)\}", prepared[0]) == labels
     for key, label in zip(keys, labels):
         if kind == "tbl":
