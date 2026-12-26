@@ -6,6 +6,8 @@ import os
 import pathlib
 import shutil
 import tempfile
+import unicodedata
+import urllib.parse
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, Optional
 
@@ -43,7 +45,7 @@ from .substitution.legacy import (
     find_labels,
     find_legacy_references,
 )
-from .utils import ImageNames, get_list_of_files
+from .utils import get_list_of_files
 from .work_dir import WorkDir
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
@@ -65,6 +67,12 @@ def _md_image_path(path) -> str:
     ``C:docsbeam.png``, finds nothing, and the DOCX / PDF shows the caption with no image.
     """
     return str(path).replace("\\", "/")
+
+
+def _same_file(text: str) -> str:
+    """``text`` with one spelling for the file names that can mean one file: Windows and macOS ignore case, macOS
+    also how an accent is composed, and a reader of the document decodes ``%20``."""
+    return unicodedata.normalize("NFC", urllib.parse.unquote(text)).casefold()
 
 
 def _kwargs_to_table_anno_str(kwargs: dict) -> str:
@@ -266,6 +274,11 @@ class OneDoc:
         # The labels a repeated table or plot can't have, and the references in comments. See _collect_labels.
         self._printed_labels: set[str] = set()
         self._commented_references: set[tuple[pathlib.Path, int]] = set()
+
+        # The plot each picture name in the build belongs to, and the text that may show images of the source
+        # folder. See _picture_name.
+        self._picture_owners: Dict[str, str] = {}
+        self._shown_text = ""
 
         # The pictures the current build has rendered or found valid, by _plot_id. See _plot_png.
         self._build_plots: Dict[str, pathlib.Path] = {}
@@ -799,13 +812,18 @@ class OneDoc:
         These are the labels in the desugared text (written by hand, or from a value, a figure block or a
         filter), those a `{{name}}` brings, and the first use of each stored table and plot. pandoc-crossref
         stops at a label that is there twice. It numbers nothing without a caption, or in code or a comment.
+
+        Finds what _picture_name has to know in advance as well.
         """
         self._printed_labels.clear()
+        self._picture_owners.clear()
+        shown = []
         self._commented_references.clear()
         stored_tables, stored_plots = set(self.db_manager.list_tables()), set(self.db_manager.list_plots())
         used = set()
         for mdf in self.md_files_main + self.md_files_app:
             md_str = self._desugared_md_cache[mdf.path]
+            shown.append(md_str)
             printed = blank_unprinted(md_str)
             self._printed_labels |= find_labels(printed)
             for ref in self._find_references(md_str, mdf):
@@ -821,6 +839,8 @@ class OneDoc:
                     if label in used:
                         continue
                     used.add(label)
+                    if kind == "fig":
+                        self._picture_owners.setdefault(_same_file(f"{name}.png"), name)
                     try:
                         annotation = parse(ref.full)[1]
                     except (ValueError, AttributeError):
@@ -832,9 +852,28 @@ class OneDoc:
                 elif commented:
                     continue
                 elif name in self.tables:
-                    self._printed_labels |= find_labels(self.tables[name].to_markdown(flags=ref.flags))
+                    shown.append(self.tables[name].to_markdown(flags=ref.flags))
+                    self._printed_labels |= find_labels(shown[-1])
                 elif name not in self.equations and name in self.variables:
-                    self._printed_labels |= find_labels(blank_unprinted(str(self.variables[name])))
+                    shown.append(str(self.variables[name]))
+                    self._printed_labels |= find_labels(blank_unprinted(shown[-1]))
+        self._shown_text = _same_file("\n".join(shown))
+
+    def _picture_name(self, key: str, unique_key: str, png: pathlib.Path, source_dir: pathlib.Path) -> str:
+        """The file name in the build for the picture ``png`` of this use of the plot ``key``.
+
+        ``<unique_key>.png``, unless that is the picture of another plot (the first use of each plot comes before
+        the repeats of others) or of an image in ``source_dir`` that the document shows too.
+        """
+        name = f"{unique_key}.png"
+        same = _same_file(name)
+        taken = self._picture_owners.setdefault(same, key) != key
+        if not taken and _same_file(f"images/{name}") in self._shown_text:
+            own = [f for f in source_dir.glob("images/*") if _same_file(f.name) == same and f.is_file()]
+            taken = any(f.read_bytes() != png.read_bytes() for f in own)
+        if not taken:
+            return name
+        return f"{hashlib.sha256(json.dumps([key, unique_key]).encode('utf-8')).hexdigest()[:8]}-{name}"
 
     @property
     def _plot_cache_dir(self) -> pathlib.Path:
@@ -958,7 +997,7 @@ class OneDoc:
             return self._record_block_error("plot", key_clean, e)
 
         # Now copy cached PNG to output locations
-        plot_filename = f"{unique_key}.png"
+        plot_filename = self._picture_name(key_clean, unique_key, cache_png, mdf.path.parent)
 
         # Get the relative path from markdown file to images subdirectory
         md_rel_path = mdf.build_file.relative_to(self.build_dir)
@@ -967,14 +1006,6 @@ class OneDoc:
         # Create images directory next to the markdown file
         images_dir_build = md_parent_dir / "images"
         images_dir_build.mkdir(parents=True, exist_ok=True)
-        # An image of the source folder with this name, which the document shows too, keeps it.
-        own = mdf.path.parent / "images" / plot_filename
-        if own.is_file() and any(
-            f"images/{plot_filename}" in md.read_original_file() for md in [*self.md_files_main, *self.md_files_app]
-        ):
-            names = ImageNames()
-            names.name(plot_filename, own)
-            plot_filename = pathlib.PurePosixPath(names.name(plot_filename, cache_png)).name
         plot_path = images_dir_build / plot_filename
 
         # Also save to dist dir for final output
@@ -992,7 +1023,12 @@ class OneDoc:
         fig_id = f"fig:{unique_key}"
 
         if caption and not (annotation and annotation.no_caption):
-            img_markdown = f"![{caption}](images/{plot_filename}){{#{fig_id}}}"
+            own_key = ""
+            if unique_key != key_clean and self.db_manager.get_plot(unique_key) is not None:
+                # The reader finds the plot by the label, which is another plot's key here.
+                quoted = key_clean.replace("\\", "\\\\").replace('"', '\\"')
+                own_key = f' data-plot-key="{quoted}"'
+            img_markdown = f"![{caption}](images/{plot_filename}){{#{fig_id}{own_key}}}"
         else:
             img_markdown = f"![](images/{plot_filename}){{#{fig_id}}}"
 
