@@ -68,30 +68,30 @@ export function renderDiv(b: any, renderBlock: (b: any, k?: React.Key, hn?: Head
 }
 
 // Walk a Figure's content looking for an Image whose Pandoc attrs carry
-// `data-3d-key=...`. The bracket-attr syntax in `![cap](png){...}` puts
-// the attr on the Image, not the surrounding Figure block, so we have
+// `name`, e.g. `data-3d-key=...`. The bracket-attr syntax in `![cap](png){...}`
+// puts the attr on the Image, not the surrounding Figure block, so we have
 // to descend into Plain/Para wrappers to find it.
-function findThreeDKeyInBlocks(blocks: PandocBlock[] | unknown): string | undefined {
+function findImageAttrInBlocks(blocks: PandocBlock[] | unknown, name: string): string | undefined {
   if (!Array.isArray(blocks)) return undefined
   for (const block of blocks) {
-    const found = findThreeDKeyInNode(block)
+    const found = findImageAttrInNode(block, name)
     if (found) return found
   }
   return undefined
 }
 
-function findThreeDKeyInNode(node: any): string | undefined {
+function findImageAttrInNode(node: any, name: string): string | undefined {
   if (!node || typeof node !== 'object') return undefined
   if (node.t === 'Image') {
     // Image: c = [Attr, [inlines], [src, title]]
     const a = Array.isArray(node.c) ? node.c[0] : undefined
-    return attrs(a)['data-3d-key']
+    return attrs(a)[name]
   }
   // Recurse into common inline/block containers.
   const c = (node as any).c
   if (Array.isArray(c)) {
     for (const child of c) {
-      const found = findThreeDKeyInNode(child)
+      const found = findImageAttrInNode(child, name)
       if (found) return found
     }
   }
@@ -134,9 +134,9 @@ export function renderFigure(b: any, renderBlock: (b: any, k?: React.Key, hn?: H
     // For now, assume the figKey directly matches a plot key
     // If the plot has been used multiple times, it might have a suffix like plot_key_1
     // We'll check if it exists in the plot data by trying the full key first,
-    // then trying without numeric suffix
-    plotKey = figKey
-
+    // then trying without numeric suffix. Where that finds another plot (a repeat of `case`
+    // labelled `case_1`, beside a plot `case_1`), the image names its own.
+    plotKey = findImageAttrInBlocks(content, 'data-plot-key') || figKey
   }
 
   // 3D figures get routed to the lazy-loading Interactive3DFigure first.
@@ -145,7 +145,7 @@ export function renderFigure(b: any, renderBlock: (b: any, k?: React.Key, hn?: H
   // parsed), not to the outer Figure block. Probe both: figure attr first
   // for forward-compat, then walk the content for the first Image whose
   // attrs carry the key.
-  const threeDKey = figAttrs['data-3d-key'] || findThreeDKeyInBlocks(content)
+  const threeDKey = figAttrs['data-3d-key'] || findImageAttrInBlocks(content, 'data-3d-key')
   if (threeDKey && docId) {
     const caption = captionInlines && captionInlines.length > 0 ? renderInlines(captionInlines as any) : undefined
     return (
