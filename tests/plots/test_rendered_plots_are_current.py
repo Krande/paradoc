@@ -118,7 +118,7 @@ def test_a_custom_function_is_rendered_once_in_every_build(tmp_path, rendered):
     one = _document(tmp_path, "${ plot }\n\n${ plot }")
     _store_custom(one, "red")
     for n in (1, 2):
-        one.compile("out", export_format="html")  # prepares the document twice
+        one.compile("out", export_format="html")
         assert rendered == ["red"] * n
         assert _pixel(one) == _pixel(one, "plot_1") == RED
 
