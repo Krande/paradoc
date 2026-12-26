@@ -142,15 +142,15 @@ class OneDoc:
     :param create_dirs: If not exists create default main and app dirs.
     :param variable_map:
     :param table_format: Optional override table format
-    :param paragraph_style_map: Optional override paragraph format
-    :param appendix_heading_map: Optional override appendix formats
+    :param paragraph_style_map: Optional override of the DOCX paragraph styles, ``{style name: new style name}``
+    :param appendix_heading_map: The same for the appendix, which gets ``paragraph_style_map`` after it
     """
 
     default_paragraph_map = {
         "Normal": "Normal Indent",
         "First Paragraph": "Normal Indent",
-        "Body Text": "Normal Indent",
-        "Compact": "Normal Indent",
+        "Body Text": "Normal",
+        "Compact": "Normal",  # the items of a list
     }
 
     default_app_map = {
