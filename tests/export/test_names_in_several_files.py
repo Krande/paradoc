@@ -9,7 +9,7 @@ import pypandoc
 import pytest
 
 from paradoc import OneDoc
-from paradoc.io.images import read_document
+from paradoc.io.images import join_files, read_document
 
 ADDRESS = "https://example.org/"
 
@@ -276,6 +276,94 @@ def test_an_image_in_a_note_is_of_the_file_of_the_note(tmp_path):
     assert [open(image, "rb").read()[-1] for image in images] == [0, 1]
 
 
+def _links(ast):
+    """Where every link and image leads, in document order."""
+    return [node["c"][2][0] for node in _elements(ast["blocks"], "Link", "Image")]
+
+
+API = f"[API]: {ADDRESS}{{n}}"
+TITLES = {
+    "atx": "## Using [API]",
+    "closed": "## Using [API] ##",
+    "underlined": "Using [API]\n-----------",
+    "attributes": "## Using [API] {.kind}",
+    "quote": "> ## Using [API]",
+    "underlined-quote": "> Using [API]\n> -----------",
+}
+
+
+@pytest.mark.parametrize("title", TITLES.values(), ids=TITLES)
+@pytest.mark.parametrize("where", ["A", "B", "AB"])
+def test_a_title_with_a_link_leads_to_its_heading_from_every_file(tmp_path, where, title):
+    use = "See [Using [API]], [there][using  [api]] and [Using\n[API]][]."
+    texts = [f"{title if n in where else 'Text.'}\n\n{use}\n\n{API}\n".replace("{n}", n) for n in "AB"]
+    ast = json.loads(read_document(_prepare(_doc(tmp_path, *texts, use))))
+    assert _headings(ast) == ["using-api", "using-api-1"][: len(where)]
+    expected = {n: ([ADDRESS + n] if n in where else []) + ["#using-api"] * 3 for n in "AB"}
+    assert _links(ast) == expected["A"] + expected["B"] + ["#using-api"] * 3
+
+
+@pytest.mark.parametrize("where", ["A", "B", "AB"])
+def test_a_title_with_a_footnote_leads_to_its_heading_from_every_file(tmp_path, shown, where):
+    texts = [f"{'## T[^1]' if n in where else 'Text.'}\n\n[T[^1]]\n\n[^1]: Note {n}\n" for n in "AB"]
+    ast = shown(_doc(tmp_path, *texts, "[there][T[^1]]"))
+    links = [target for target in _links(ast) if target.startswith("#t1")]
+    assert links == ["#t1"] * 3
+
+
+def test_a_link_to_an_id_leads_where_it_is_written_to(tmp_path):
+    """The example's name in the first title gives it another id while pandoc reads it."""
+    b = "(@g) b\n\n## Item @g"
+    c = "## Item g\n\n[x](#item-g) [y](#item-g-1) [Item g]"
+    ast = json.loads(read_document(_prepare(_doc(tmp_path, "(@g) a", b, c))))
+    assert _headings(ast) == ["item-g", "item-g-1"]
+    # The title without a name in it is the first with its spelling, and the second with its id.
+    assert _links(ast) == ["#item-g", "#item-g-1", "#item-g-1"]
+
+
+def test_a_heading_in_a_footnote_moves_no_other_id(tmp_path):
+    a = "(@g) a[^1]\n\n[^1]:\n    Note\n\n    # Inside"
+    ast = json.loads(read_document(_prepare(_doc(tmp_path, a, "(@g) b[^1]\n\n[^1]: Note\n\n# Item @g", "# Last"))))
+    assert _headings(ast)[-2:] == ["item-g", "last"]
+
+
+@pytest.mark.parametrize("definer", "ABC")
+def test_a_defined_name_that_holds_a_name_of_several_files(tmp_path, definer):
+    use = "See [Using [API]] and ![there][Using [API]]."
+    long = f'[Using [API]]: {ADDRESS}long.png "A \\"title\\"" {{.kind width=3cm}}'
+    texts = {"A": f"{use}\n\n{API}", "B": f"{API}\n\n{use}", "C": use}
+    texts = [f"{text}\n\n{long if n == definer else ''}\n".replace("{n}", n) for n, text in texts.items()]
+    ast = json.loads(read_document(_prepare(_doc(tmp_path, *texts))))
+    nodes = list(_elements(ast["blocks"], "Link", "Image"))
+    assert [node["c"][2] for node in nodes] == [[f"{ADDRESS}long.png", 'A "title"']] * 6
+    assert [node["c"][0] for node in nodes] == [["", ["kind"], [["width", "3cm"]]]] * 6
+
+
+@pytest.mark.parametrize("name", ["Using [API]", "T[^1]"])
+def test_a_name_that_holds_another_has_several_definitions_too(tmp_path, name):
+    ends = "\n\n[API]: https://example.org/api{n}\n\n[^1]: Note\n"
+    texts = [f"[{name}]\n\n[{name}]: {ADDRESS}{n}{ends}" for n in "AB"]
+    ast = json.loads(read_document(_prepare(_doc(tmp_path, *texts, f"[{name}]", f"[{name}]{ends}"))))
+    assert _links(ast) == [ADDRESS + n for n in "ABBB"]
+
+
+def test_a_title_in_code_that_looks_like_a_definition(tmp_path):
+    code = f"## Using [API]\n\n[Using [API]]\n\n```\n[Using [API]]: code\n```\n\n{API}\n"
+    ast = json.loads(read_document(_prepare(_doc(tmp_path, *_each(code, "AB")))))
+    assert _links(ast) == [f"{ADDRESS}A", "#using-api", f"{ADDRESS}B", "#using-api"]
+
+
+def test_titles_in_the_exported_html_and_docx(tmp_path):
+    text = f"## Using [API]{{n}}\n\n[Using [API]{{n}}] and [API]\n\n{API}\n"
+    html = _export(_doc(tmp_path / "html", *_each(text, "AB"), "[Using [API]A]"), "html")
+    links = [link for link in _links(html) if "using" in link or ADDRESS in link]
+    expected = [link for n in "AB" for link in (f"{ADDRESS}{n}", f"#using-api{n.lower()}", f"{ADDRESS}{n}")]
+    assert links == [*expected, "#using-apia"]
+    docx = _export(_doc(tmp_path / "docx", *_each(text, "AB")), "docx")
+    assert [link for link in _links(docx) if ADDRESS in link] == [f"{ADDRESS}{n}" for n in "AABB"]
+    assert "[Using" not in _text(html) + _text(docx)
+
+
 @pytest.fixture
 def pandoc_inputs(monkeypatch):
     """What pandoc is given, one entry for each time it starts."""
@@ -308,8 +396,32 @@ def test_without_a_repeated_name_pandoc_gets_the_files_as_they_are(tmp_path, pan
     assert pandoc_inputs == [joined]
 
 
+def test_join_files_gives_the_plain_text(tmp_path, pandoc_inputs):
+    """Also of files that define the same names, and without pandoc."""
+    a, b, c = _each(NOTES + "\n" + LINKS + "\n" + EXAMPLES)
+    one = _prepare(_doc(tmp_path, a, b, app=[c]))
+    pandoc_inputs.clear()
+    joined = f"{a}\n\n<!-- paradoc-file:1 -->\n\n{b}\n\n\\appendix\n\n<!-- paradoc-file:2 -->\n\n{c}"
+    assert join_files(one) == joined
+    assert pandoc_inputs == []
+
+
 def test_pandoc_does_not_start_for_each_file(tmp_path, pandoc_inputs):
     one = _prepare(_doc(tmp_path, *_each(NOTES + "\n" + LINKS + "\n" + EXAMPLES, "ABCDEFGH")))
     pandoc_inputs.clear()
     read_document(one)
     assert len(pandoc_inputs) == 1
+
+
+def test_pandoc_reads_the_plain_text_only_for_a_title_that_holds_a_repeated_name(tmp_path, pandoc_inputs):
+    """Not for brackets that lead nowhere, nor for a title that only has the letters of a name."""
+    text = f"# About API\n\n[About API] [see [API] there]\n\n{API}\n"
+    one = _prepare(_doc(tmp_path / "a", *_each(text, "AB")))
+    pandoc_inputs.clear()
+    read_document(one)
+    assert len(pandoc_inputs) == 1
+
+    one = _prepare(_doc(tmp_path / "b", *_each(f"# On [API]\n\n[On [API]]\n\n{API}\n", "ABCDEFGH")))
+    pandoc_inputs.clear()
+    read_document(one)
+    assert len(pandoc_inputs) == 2
