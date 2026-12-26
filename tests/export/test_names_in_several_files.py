@@ -66,7 +66,8 @@ def _elements(node, *kinds):
 
 def _text(ast):
     """The text as printed, the notes at the end."""
-    text = pypandoc.convert_text(json.dumps(ast), "plain", format="json", extra_args=["--wrap=none"])
+    options = ["--wrap=none", "--eol=lf"]  # by default pandoc ends lines as the system does
+    text = pypandoc.convert_text(json.dumps(ast), "plain", format="json", extra_args=options)
     return text.replace("\u00a0", " ")
 
 
