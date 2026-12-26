@@ -58,13 +58,6 @@ ignores_chap_delim = pytest.mark.xfail(
     raises=AssertionError,
     reason="only pandoc-crossref reads chapDelim; the numbers made by Word fields and LaTeX always have a '.'",
 )
-# Not strict: remove this mark when the numbering is fixed.
-appendix_subheading_restarts = pytest.mark.xfail(
-    strict=False,
-    raises=AssertionError,
-    reason="the composer restarts the numbering at the first 'Appendix X.1' paragraph and sets it to list level 0, "
-    "so it is numbered 'Appendix A' instead of 'A.1'",
-)
 
 
 @pytest.fixture(scope="module")
@@ -133,7 +126,7 @@ def test_heading_numbers(exported, doc_name, export_format):
     assert_same(_numbers(exported(doc_name, export_format), False), _numbers(CONTENT[doc_name], False))
 
 
-@pytest.mark.parametrize("export_format", ["html", "odt", pytest.param("docx", marks=appendix_subheading_restarts)])
+@pytest.mark.parametrize("export_format", ["html", "odt", "docx"])
 def test_appendix_subheading_number(exported, export_format):
     assert_same(_numbers(exported("doc2", export_format), True), [("A.1", "Appendix Subheading")])
 
