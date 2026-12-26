@@ -267,9 +267,12 @@ def _user_files(more: set) -> set[Path]:
 
 
 def _without_dots(path: Path) -> Path:
-    """`..` leads to the parent of the folder a link points to, not of the link."""
+    """The path without `..`, for the file the system opens. After a link, `..` leads to the parent of the
+    folder the link points to; on Windows to the parent of the link, as `..` is removed there as text first."""
     if ".." not in path.parts:
         return path
+    if sys.platform == "win32":
+        return Path(os.path.normpath(path))
     clean = Path(path.anchor)
     for part in path.parts[1:]:
         clean = clean.resolve().parent if part == ".." else clean / part

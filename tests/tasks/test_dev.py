@@ -277,6 +277,16 @@ def _replace_file(path: Path, text: str) -> None:
     os.replace(other, path)
 
 
+def _beside_the_link_or_its_target(tmp_path: Path, lib: Path) -> Path:
+    """Make both files that `lib/../beside.py` may mean, with `lib` a link to `real/deep`. Returns the one
+    this system opens: on Windows the one beside the link, elsewhere the one beside the link's target."""
+    both = [tmp_path / "beside.py", tmp_path / "real" / "beside.py"]
+    for file in both:
+        file.write_text("1")
+    (opened,) = [file for file in both if os.path.samefile(file, lib / ".." / "beside.py")]
+    return opened
+
+
 @pytest.mark.parametrize("edit", [_edit_file, _replace_file])
 @pytest.mark.parametrize("way", ["folder", "nested_folder", "file", "dots", "dots_after_a_link"])
 def test_edit_behind_a_link_is_seen(tmp_path: Path, monkeypatch, caplog, way, edit):
@@ -305,8 +315,7 @@ def test_edit_behind_a_link_is_seen(tmp_path: Path, monkeypatch, caplog, way, ed
         imported = {doc / ".." / "real" / "deep" / "helper.py"}
     else:
         _link(lib, real)
-        target = tmp_path / "real" / "beside.py"
-        target.write_text("1")
+        target = _beside_the_link_or_its_target(tmp_path, lib)
         imported = {lib / ".." / "beside.py"}
     for path in tmp_path.rglob("*"):
         if path.is_file():
@@ -374,6 +383,16 @@ def test_which_loaded_modules_are_of_the_user(tmp_path: Path, monkeypatch):
     assert dev._user_files(set(map(str, of_the_user))) == set(of_the_user)
     dots = stdlib / ".." / ".." / ".." / "project" / "src" / "a.py"
     assert {p.resolve() for p in dev._user_files({str(dots)})} == {(project / "src" / "a.py").resolve()}
+
+
+def test_dots_after_a_link_lead_to_the_file_the_system_opens(tmp_path: Path, monkeypatch):
+    lib = tmp_path / "lib"
+    (tmp_path / "real" / "deep").mkdir(parents=True)
+    _link(lib, tmp_path / "real" / "deep")
+    opened = _beside_the_link_or_its_target(tmp_path, lib)
+    monkeypatch.setattr(dev.sys, "modules", {})
+    (found,) = dev._user_files({str(lib / ".." / "beside.py")})
+    assert os.path.samefile(found, opened)
 
 
 def test_failing_first_build_ends_the_loop_with_its_error_logged(doc: Path, tmp_path: Path, caplog):
