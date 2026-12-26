@@ -2,6 +2,7 @@
 
 import os
 
+import pandas as pd
 import pytest
 from docx import Document
 
@@ -67,6 +68,9 @@ def test_doc_table_db_docx_export(files_dir, tmp_path):
 
     # Create OneDoc instance and compile to DOCX
     one = OneDoc(source, work_dir=work_dir)
+    # The appendix shows three tables that data.db does not hold.
+    for n in (2, 4, 5):
+        one.add_table(f"my_table_{n}", pd.DataFrame({"a": [0, 1], "b": [0, 2]}), f"Appendix table {n}")
     one.compile(source.name, auto_open=auto_open, export_format="docx")
 
     # DOCX files are created in _dist subdirectory

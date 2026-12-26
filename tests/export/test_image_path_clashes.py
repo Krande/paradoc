@@ -15,6 +15,7 @@ import pytest
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_plot_data
 from paradoc.docstore import LocalDocStore
+from paradoc.exceptions import BuildFailed
 from paradoc.io.ast.exporter import ASTExporter
 from paradoc.io.pdf.chromium import ChromiumPdfExporter
 from paradoc.io.pdf.config import PdfExportConfig
@@ -291,6 +292,8 @@ def test_every_markdown_form_shows_its_own_file(tmp_path, monkeypatch, route):
 @pytest.mark.parametrize("route", ["odt", "latex"])
 def test_an_image_in_code_stays_as_written(tmp_path, monkeypatch, route):
     one = _doc(tmp_path, {"a": RED, "b": BLUE}, MARKDOWN_FORMS)
+    for n, color in {"a": RED, "b": BLUE}.items():
+        _png(one.main_dir / n / "images" / "my p.png", color)
     ROUTES[route](one, monkeypatch)
     if route == "odt":
         with zipfile.ZipFile(one.dist_dir / "out.odt") as z:
@@ -401,7 +404,8 @@ def test_the_served_bundle_does_not_show_a_file_of_its_files_folder_instead(tmp_
 def test_a_missing_image_is_reported(tmp_path, route, monkeypatch):
     messages = []
     monkeypatch.setattr("paradoc.config.logger.warning", lambda msg, *a, **k: messages.append(str(msg)))
-    ROUTES[route](_doc(tmp_path, {"a": RED, "b": None}), monkeypatch)
+    with pytest.raises(BuildFailed, match="images/p.png.*00-main/b/"):
+        ROUTES[route](_doc(tmp_path, {"a": RED, "b": None}), monkeypatch)
     assert any("images/p.png" in m and str(pathlib.Path("00-main", "b")) in m for m in messages)
 
 

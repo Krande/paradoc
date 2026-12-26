@@ -7,11 +7,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator
 
 from .migrator import _find_matching_brace
-from .parser import _CODE_FENCE_RE, _CODE_SPAN_RE
-
-# A name and its flags hold any character but braces and line breaks. So LaTeX such as `{{x}^{2}}` is no
-# reference, and two references on a line are two matches.
-LEGACY_REFERENCE_RE = re.compile(r"{{([^{}\n]+)}}")
+from .parser import _CODE_FENCE_RE, _CODE_SPAN_RE, LEGACY_REFERENCE_RE
 
 
 @dataclass(frozen=True)
@@ -36,8 +32,8 @@ class LegacyReference:
 def find_legacy_references(text: str, inserted: Iterable[tuple[int, int]] = ()) -> Iterator[LegacyReference]:
     """Yield the references in `text` in order, without those in code spans and fenced code blocks.
 
-    `inserted` are the spans of values already put into `text`: what they hold is neither a reference nor
-    code markup. A value can still be a part of a reference, such as the pattern of a table filter.
+    `inserted` are the spans of values already put into `text`, and of maths that looks like a reference
+    (`Scan.maths_names`): what they hold is neither a reference nor code markup. A value can still be a part of a reference, such as the pattern of a table filter.
     """
     parts, last = [], 0
     for start, end in inserted:
@@ -64,7 +60,8 @@ _NOT_PRINTED_RE = re.compile(
     rf"(?:{_CODE_FENCE_RE.pattern})|<!--.*?-->|^\[//\]: \#[^\n]*|{_CODE_SPAN_RE.pattern}", re.MULTILINE | re.DOTALL
 )
 # An image without a caption gets no number, so pandoc-crossref does not take its label: matched to be passed over.
-_LABEL_RE = re.compile(r"!\[\]\([^()\n]*\)\{[^{}]*\}|(?<!\\)\{[^{}]*?#((?:tbl|fig):[^\s{}]+)")
+_LABEL_PATTERN = r"!\[\]\([^()\n]*\)\{[^{}]*\}|(?<!\\)\{[^{}]*?#(%s)(?=[\s{}]|$)"
+_LABEL_RE = re.compile(_LABEL_PATTERN % r"(?:tbl|fig):[^\s{}]+")
 
 
 def blank_unprinted(text: str) -> str:
@@ -75,3 +72,9 @@ def blank_unprinted(text: str) -> str:
 def find_labels(text: str) -> set[str]:
     """The labels `tbl:...` and `fig:...` that `text`, without its code and comments, gives to something."""
     return {m.group(1) for m in _LABEL_RE.finditer(text) if m.group(1)}
+
+
+def find_label(label: str, text: str) -> list[int]:
+    """Where `text` gives something the label `label`, of any kind, outside its code and comments."""
+    pattern = re.compile(_LABEL_PATTERN % re.escape(label))
+    return [m.start(1) for m in pattern.finditer(blank_unprinted(text)) if m.group(1)]

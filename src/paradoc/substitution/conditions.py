@@ -28,6 +28,7 @@ import re
 from typing import Any, Callable
 
 from .errors import SubstitutionError
+from .origins import Origins
 
 _IF_RE = re.compile(r"^\s*<!--\s*if\s+(?P<not>not\s+)?(?P<ref>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\s*-->\s*$")
 _ELSE_RE = re.compile(r"^\s*<!--\s*else\s*-->\s*$")
@@ -44,16 +45,20 @@ def has_conditions(text: str) -> bool:
     return "<!--" in text and bool(re.search(r"<!--\s*(if|else|endif)\b", text))
 
 
-def apply_conditions(text: str, evaluate: Callable[[str], Any], where: str = "") -> str:
+def apply_conditions(text: str, evaluate: Callable[[str], Any], where: str = "", origins: Origins | None = None) -> str:
     """``text`` with each condition replaced by the branch it keeps. ``evaluate(ref)`` gives the value of a
-    reference (``name`` or ``name.attr``); its truth decides. ``where`` names the text in error messages."""
+    reference (``name`` or ``name.attr``); its truth decides. ``where`` names the text in error messages; ``origins`` gets where each kept line was.
+    """
     out: list[str] = []
     # Per open condition: (its truth, whether the enclosing text is kept, an else seen).
     stack: list[tuple[bool, bool, bool]] = []
     keep = True
     fence: str | None = None
+    origins = Origins() if origins is None else origins
+    source = result = 0
     for n, line in enumerate(text.splitlines(keepends=True), 1):
         at = f"{where}:{n}" if where else f"line {n}"
+        start, source = source, source + len(line)
         m = _FENCE_RE.match(line)
         if m:
             mark = m.group(1)
@@ -90,6 +95,8 @@ def apply_conditions(text: str, evaluate: Callable[[str], Any], where: str = "")
                 _, keep, _ = stack.pop()
                 continue
         if keep:
+            origins.add(result, start)
+            result += len(line)
             out.append(line)
     if stack:
         raise ConditionError(f"{where or 'the text'}: {len(stack)} <!-- if --> without its <!-- endif -->")
