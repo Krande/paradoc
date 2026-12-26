@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ import pytest
 import paradoc
 from paradoc.tasks import Runner, TaskCache, TaskRegistry, reset_default_registry
 from paradoc.tasks.discovery import discover_tasks
+from paradoc.tasks.source_hash import _resolve_library_name
 
 
 @pytest.fixture(autouse=True)
@@ -318,3 +320,38 @@ def test_key_is_stable_between_processes(tmp_path):
     assert _run_process(tmp_path / "doc", MANY_VALUES, seed=3) == [1, 210]
     changed = MANY_VALUES.replace("E = 210", "E = 999")
     assert _run_process(tmp_path / "doc", changed, seed=1) == [0, 999]
+
+
+# -- Classes that are hard to walk ---------------------------------------------------------------------------------------------
+
+SINGLETON = """
+class Settings:
+    _instances = {}
+    limit = 1
+
+    def __new__(cls):
+        return cls._instances.setdefault(cls, super().__new__(cls))
+
+Settings()
+
+@task
+def read():
+    return Settings.limit
+"""
+
+
+def test_class_that_holds_an_instance_of_itself(tmp_path):
+    """Hashing the instance pickles it, for which `copyreg` puts `__slotnames__` into the class being walked."""
+    assert _counts(_build(tmp_path, SINGLETON)) == (0, 1)
+    assert _counts(_build(tmp_path, SINGLETON)) == (1, 0)
+    assert _counts(_build(tmp_path, SINGLETON.replace("limit = 1", "limit = 2"))) == (0, 1)
+
+
+def test_library_class_with_a_slot_named_globals():
+    """The slot's descriptor is found where a function has its module's names."""
+
+    class Frame:
+        __slots__ = ("__globals__",)
+
+    for cls in (Frame, types.FunctionType):
+        assert _resolve_library_name(cls, ("helper", "attribute")) is None
