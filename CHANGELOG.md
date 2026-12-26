@@ -1,6 +1,28 @@
 # CHANGELOG
 
 
+## v0.14.4 (2026-12-26)
+
+### Bug Fixes
+
+- A build no longer prints data of another source directory or of an earlier build
+  ([#68](https://github.com/Krande/paradoc/pull/68),
+  [`e21d8cc`](https://github.com/Krande/paradoc/commit/e21d8ccee4c6fd38da03d32909fc133d7f72259d))
+
+- **serve**: Draw only safe HTML from documents, and limit admin rights of API tokens
+  ([#83](https://github.com/Krande/paradoc/pull/83),
+  [`977b5e9`](https://github.com/Krande/paradoc/commit/977b5e9e91fca46b4bcd84ec3e54e4b56839ef5e))
+
+- **tasks**: No crash when a cache key covers certain classes
+  ([#89](https://github.com/Krande/paradoc/pull/89),
+  [`a77ea82`](https://github.com/Krande/paradoc/commit/a77ea821da572ef5a3d8de36420840ff4096a383))
+
+### Chores
+
+- Remove the benchmarks folder ([#88](https://github.com/Krande/paradoc/pull/88),
+  [`a9a16a1`](https://github.com/Krande/paradoc/commit/a9a16a1d0935c959957b8f7c21cab2d17602d4bc))
+
+
 ## v0.14.3 (2026-12-25)
 
 ### Bug Fixes
