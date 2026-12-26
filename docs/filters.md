@@ -39,6 +39,9 @@ register `Filter` *classes* — only instances. This forces the named-
 instance pattern so multiple analyses (e.g. `eig_main` and `eig_alt`)
 have unambiguous markdown references.
 
+A `filters.py` that raises when it is loaded fails the build, after its outputs are written: every reference to
+its filters is in them as written.
+
 ## Filters made by the build script
 
 A script that builds the document can make filter instances itself (one per analysed object, its values

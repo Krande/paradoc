@@ -131,6 +131,7 @@ def write_doc(tmp_path):
         main = tmp_path / "doc" / "00-main"
         (main / "images").mkdir(parents=True)
         Image.new("RGB", (40, 30), (255, 0, 0)).save(main / "images" / "a.png")
+        (main / "none.png").write_text("no picture")  # a missing file would fail the build
         (main / "text.md").write_text(text, encoding="utf-8")
         return OneDoc(tmp_path / "doc", work_dir=tmp_path / "work")
 

@@ -10,6 +10,7 @@ from docx.table import Table as DocxTable
 from paradoc.common import MY_DOCX_TMPL, MY_DOCX_TMPL_BLANK, ExportFormats, TableFormat
 from paradoc.config import logger
 from paradoc.document import OneDoc
+from paradoc.io.images import pandoc_log, report_images_not_fetched
 from paradoc.io.word.com_api.com_utils import close_word_docs_by_name, docx_update
 
 from .formatting import fix_headers_after_compose, format_paragraphs_and_headings
@@ -89,6 +90,8 @@ class WordExporter:
         # Step 6: Update display numbers and convert cross-references
         self._update_and_convert_references(composer_main.doc)
 
+        report_images_not_fetched(one)
+
         # Step 7: Format all paragraphs
         format_paragraphs_and_headings(composer_main.doc, one.paragraph_style_map)
 
@@ -120,6 +123,7 @@ class WordExporter:
                     "+RTS",
                     "-K64m",
                     "-RTS",
+                    f"--log={pandoc_log(mdf)}",
                     resource_paths,
                     f"--metadata-file={one_doc.metadata_file}",
                 ],

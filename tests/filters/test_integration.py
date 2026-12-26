@@ -5,9 +5,11 @@ from __future__ import annotations
 import textwrap
 
 import pandas as pd
+import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+from paradoc.exceptions import BuildFailed
 
 
 def _make_doc(tmp_path, body, filters_code=None):
@@ -66,9 +68,7 @@ def test_filter_returning_table_view(tmp_path):
     assert "A" in text and "B" in text
 
 
-def test_unknown_attr_logs_error(tmp_path, caplog):
-    import logging
-
+def test_unknown_attr_fails_the_build(tmp_path):
     one = _make_doc(
         tmp_path,
         "${ src.missing }\n",
@@ -83,14 +83,11 @@ def test_unknown_attr_logs_error(tmp_path, caplog):
         src = Source(name="src")
         """,
     )
-    with caplog.at_level(logging.ERROR):
+    with pytest.raises(BuildFailed, match="missing"):
         one.compile("Out", export_format="html")
-    assert any("missing" in r.message for r in caplog.records)
 
 
-def test_unexpected_kwarg_logs_error(tmp_path, caplog):
-    import logging
-
+def test_unexpected_kwarg_fails_the_build(tmp_path):
     one = _make_doc(
         tmp_path,
         "${ src.value(unknown_kwarg=1) }\n",
@@ -105,6 +102,5 @@ def test_unexpected_kwarg_logs_error(tmp_path, caplog):
         src = Source(name="src")
         """,
     )
-    with caplog.at_level(logging.ERROR):
+    with pytest.raises(BuildFailed, match="unexpected keyword"):
         one.compile("Out", export_format="html")
-    assert any("unexpected keyword" in r.message for r in caplog.records)

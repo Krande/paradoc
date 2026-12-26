@@ -115,8 +115,8 @@ def build_document(
         paradoc.toml.
 
     fail_on_block_errors : bool
-        A block that fails (a figure source, a plot, a filter call) never stops the build: the output
-        shows a visible placeholder for it. With True (the default) `BuildFailed` is raised once every
+        A figure source or plot that fails, a reference that resolves to nothing, a missing image or an
+        incomplete web bundle does not stop the build. With True (the default) `BuildFailed` is raised once every
         output is written; pass False to get the result back anyway (the errors are on `OneDoc.build_errors`).
 
     Returns
@@ -236,17 +236,16 @@ def build_document(
 
         failed_blocks: list = []
         for fmt in formats:
-            if isinstance(fmt, str) and fmt == "static":
-                _dispatch_static(one, doc_root, config.static)
-                failed_blocks.extend(e for e in one.build_errors if e not in failed_blocks)
-                continue
             compile_kwargs: dict[str, Any] = {"auto_open": auto_open}
             if fmt is not None:
                 compile_kwargs["export_format"] = fmt
             if str(getattr(fmt, "value", fmt)) == "pdf" and config.pdf is not None:
                 compile_kwargs["pdf_config"] = config.pdf
             try:
-                one.compile(name, **compile_kwargs)
+                if fmt == "static":
+                    _dispatch_static(one, doc_root, config.static)
+                else:
+                    one.compile(name, **compile_kwargs)
             except BuildFailed as exc:
                 # Every output is still written (with visible placeholders); report the failure at the end.
                 for err in exc.errors:

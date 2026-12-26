@@ -3,21 +3,21 @@ class LatexNotInstalled(Exception):
 
 
 class BuildFailed(Exception):
-    """Raised at the end of a build in which one or more blocks failed.
+    """Raised at the end of a build that lost part of the document's content.
 
-    The build keeps going when a block fails (so every problem is reported in one run and the output
-    still shows where each block was meant to be), but it must not look successful: ``errors`` holds
-    one :class:`BlockError` per failed block.
+    The build keeps going when a block fails, a reference resolves to nothing or an image is missing (so
+    every problem is reported in one run and the output still shows where each was meant to be), but it must
+    not look successful: ``errors`` holds one :class:`BlockError` per problem.
     """
 
     def __init__(self, errors: "list[BlockError]"):
         self.errors = list(errors)
         lines = "\n".join(f"  - {e.describe()}" for e in self.errors)
-        super().__init__(f"{len(self.errors)} block(s) failed to build:\n{lines}")
+        super().__init__(f"{len(self.errors)} part(s) of the document failed to build:\n{lines}")
 
 
 class BlockError:
-    """One block (figure source, plot, filter call, ...) that failed to build."""
+    """One part of a document (figure source, plot, reference, image, ...) that failed to build."""
 
     __slots__ = ("kind", "name", "message")
 

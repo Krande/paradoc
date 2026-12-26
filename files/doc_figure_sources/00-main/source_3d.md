@@ -106,7 +106,7 @@ saves the result alongside `cad.stp` — so a Word / PDF export, or any
 viewer without WebGL, still sees an image of the geometry rather than
 a broken 3D placeholder.
 
-![Offscreen-rendered CAD model](files/cad.png){#fig:cad-rasterized width=80%}
+![Offscreen-rendered CAD model](../files/cad.png){#fig:cad-rasterized width=80%}
 
 Re-running `populate_sources.py` regenerates the PNG from scratch; the
 markdown reference picks up whatever the script last wrote.
@@ -180,10 +180,10 @@ a drift here is a drift the doc would render anywhere.
 
 | view      | pygfx                                                                   | chromium                                                                |
 | --------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| front     | ![beam front, pygfx](files/beam_front_pygfx.png){width=100%}            | ![beam front, chromium](files/beam_front_chromium.png){width=100%}      |
-| top       | ![beam top, pygfx](files/beam_top_pygfx.png){width=100%}                | ![beam top, chromium](files/beam_top_chromium.png){width=100%}          |
-| left      | ![beam left, pygfx](files/beam_left_pygfx.png){width=100%}              | ![beam left, chromium](files/beam_left_chromium.png){width=100%}        |
-| iso\_1    | ![beam iso\_1, pygfx](files/beam_iso_1_pygfx.png){width=100%}           | ![beam iso\_1, chromium](files/beam_iso_1_chromium.png){width=100%}     |
+| front     | ![beam front, pygfx](../files/beam_front_pygfx.png){width=100%}            | ![beam front, chromium](../files/beam_front_chromium.png){width=100%}      |
+| top       | ![beam top, pygfx](../files/beam_top_pygfx.png){width=100%}                | ![beam top, chromium](../files/beam_top_chromium.png){width=100%}          |
+| left      | ![beam left, pygfx](../files/beam_left_pygfx.png){width=100%}              | ![beam left, chromium](../files/beam_left_chromium.png){width=100%}        |
+| iso\_1    | ![beam iso\_1, pygfx](../files/beam_iso_1_pygfx.png){width=100%}           | ![beam iso\_1, chromium](../files/beam_iso_1_chromium.png){width=100%}     |
 
 Both backends consume the same `CameraPreset` shape (azimuth, elevation,
 fov, distance, margin). Chromium drives the production embed via

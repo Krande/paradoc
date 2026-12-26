@@ -5,6 +5,8 @@ import json
 import mimetypes
 import os
 import pathlib
+import re
+import shutil
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Tuple
 
@@ -151,6 +153,45 @@ def _walk_images(node: Any, source: Dict[str, Any] | None = None) -> Iterator[Tu
             yield node, source or {}
         else:
             yield from _walk_images(node.get("c"), source)
+
+
+def _three_d_keys(node: Any) -> List[str]:
+    """The keys of the 3D models that the reader shows for the blocks in ``node``, in their order.
+
+    As in its `renderFigure`: only a figure shows a model, by its own `data-3d-key` or that of an image in it.
+    """
+    keys: Dict[str, None] = {}
+
+    def attribute(attr: Any) -> str | None:
+        return dict(attr[2]).get("data-3d-key")
+
+    def of_images(node: Any) -> str | None:
+        if isinstance(node, dict):
+            return attribute(node["c"][0]) if node.get("t") == "Image" else of_images(node.get("c"))
+        if isinstance(node, list):
+            return next(filter(None, map(of_images, node)), None)
+        return None
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("t") == "Figure" and (key := attribute(node["c"][0]) or of_images(node["c"][2])):
+                keys[key] = None
+            else:
+                walk(list(node.values()))
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(node)
+    return list(keys)
+
+
+def _describe_error(exc: Exception) -> str:
+    """``exc`` in short, without the folders that an `OSError` names."""
+    reason = getattr(exc, "strerror", None) or str(exc)
+    if isinstance(exc, shutil.Error) and exc.args and isinstance(exc.args[0], list):  # of `copytree`
+        reason = ", ".join(pathlib.Path(src).name for src, *_ in exc.args[0][:3])
+    return f"{type(exc).__name__}: {reason}"
 
 
 def _replace_definition_lists(node: Any) -> None:
@@ -570,13 +611,14 @@ class ASTExporter:
     def _extract_images_with_source(self, blocks: List[Any]) -> List[Dict[str, Any]]:
         """
         Extract the local image paths from Pandoc blocks along with their source file context.
-        Returns list of dicts with 'path', 'source_dir' and 'build_dir' keys, and 'target': the Image's own
+        Returns list of dicts with 'path', 'source_file', 'source_dir' and 'build_dir' keys, and 'target': the Image's own
         ``[src, title]`` list, to rewrite the path in place.
         """
         return [
             {
                 "path": image["c"][2][0],
                 "target": image["c"][2],
+                "source_file": source.get("source_file"),
                 "source_dir": source.get("source_dir"),
                 "build_dir": source.get("build_dir"),
             }
@@ -1008,7 +1050,7 @@ class ASTExporter:
             include_frontend: If True, copy the frontend HTML/JS files to output_dir
 
         Returns:
-            True if successful, False otherwise
+            True if successful, False otherwise; what failed is entered in the document's ``build_errors``
 
         Output structure:
             output_dir/
@@ -1138,7 +1180,7 @@ class ASTExporter:
             # Same logic for camera presets — ``assets/presets.json``
             # already lives at bundle root, no need for a second copy.
             if include_frontend:
-                self._export_three_d_assets_for_static(output_dir)
+                self._export_three_d_assets_for_static(output_dir, _three_d_keys(sections))
                 self._export_presets_for_static(output_dir)
 
             # Copy frontend files if requested
@@ -1167,6 +1209,7 @@ class ASTExporter:
 
         except Exception as e:
             logger.error(f"Failed to export static files: {e}", exc_info=True)
+            self.one_doc._add_web_error(pathlib.Path(output_dir).name, e)
             return False
 
     def _export_bundle_files_manifest(self, output_dir: pathlib.Path) -> None:
@@ -1217,6 +1260,7 @@ class ASTExporter:
 
         if not frontend_zip.exists():
             logger.warning(f"Frontend zip not found at {frontend_zip}, skipping frontend copy")
+            self.one_doc._add_web_error("frontend", f"{frontend_zip} not found")
             return
 
         try:
@@ -1226,6 +1270,7 @@ class ASTExporter:
             logger.info(f"Extracted frontend to {output_dir}")
         except Exception as e:
             logger.warning(f"Failed to extract frontend: {e}")
+            self.one_doc._add_web_error("frontend", e)
 
     def _export_presets_for_static(self, output_dir: pathlib.Path) -> None:
         """Write `assets/presets.json` next to the 3D assets.
@@ -1244,6 +1289,7 @@ class ASTExporter:
             logger.info(f"Wrote {len(presets)} camera preset(s) to {output_dir / 'assets' / 'presets.json'}")
         except Exception as exc:
             logger.warning(f"Failed to export presets.json: {exc}")
+            self.one_doc._add_web_error("assets/presets.json", exc)
 
     def _export_images_for_static(
         self,
@@ -1271,9 +1317,13 @@ class ASTExporter:
         for bundle in sections:
             for img_info in self._extract_images_with_source(bundle.get("doc", {}).get("blocks", [])):
                 src = img_info["path"].removeprefix("./")
+                bare = re.split("[?#]", src)[0]  # a file's name can hold these too
+                if bare != src and _resolve_beside_markdown(img_info, (_image_path(src),)) is None:
+                    src = bare
                 file_path = _image_path(src)
                 resolved = self._resolve_image(img_info, (file_path, src))
                 if resolved is None:
+                    self.one_doc._add_missing_image(file_path, img_info["source_file"])
                     skipped += 1
                     continue
 
@@ -1302,11 +1352,12 @@ class ASTExporter:
                     copied += 1
                 except Exception as exc:
                     logger.warning(f"image copy {resolved} → {dest} failed: {exc}")
+                    self.one_doc._add_web_error(name, exc)
                     skipped += 1
 
         logger.info(f"Copied {copied} images into static bundle ({skipped} skipped)")
 
-    def _export_three_d_assets_for_static(self, output_dir: pathlib.Path) -> None:
+    def _export_three_d_assets_for_static(self, output_dir: pathlib.Path, shown: List[str]) -> None:
         """Copy ThreeDData GLBs into the static bundle + write three_d.json.
 
         The DbManager carries `glb_path` strings that are usually bundle-
@@ -1314,14 +1365,26 @@ class ASTExporter:
         but legacy / external producers may register paths relative to
         the source dir or as absolute paths. Try several base dirs to
         locate the GLB on disk; skip with a warning if none resolve.
+
+        A model that the document shows, by its key in ``shown``, is a part of the web bundle: what
+        is missing of it is a build error too.
         """
-        import shutil
+
+        def lost(key: str, part: str, problem: str) -> None:
+            if key in shown:
+                self.one_doc._add_web_error(part, f"the 3D model {key!r} is shown in the document, but {problem}")
 
         try:
             keys = self.one_doc.db_manager.list_three_d()
         except Exception as exc:
             logger.warning(f"list_three_d() failed: {exc}; skipping 3D asset export")
+            for key in shown:
+                lost(key, f"assets/3d/{key}.glb", f"the stored models can't be read: {_describe_error(exc)}")
             return
+        for key in shown:
+            if key not in keys:
+                logger.warning(f"3d key {key!r} is shown, but no model is stored under it")
+                lost(key, f"assets/3d/{key}.glb", "no model is stored under this key; store it or correct the key")
         if not keys:
             return
 
@@ -1349,10 +1412,16 @@ class ASTExporter:
                 meta = self.one_doc.db_manager.get_three_d(key)
             except Exception as exc:
                 logger.warning(f"get_three_d({key!r}) failed: {exc}; skipping")
+                lost(
+                    key,
+                    f"assets/3d/{key}.glb",
+                    f"its stored data can't be read: {_describe_error(exc)}; store it again",
+                )
                 skipped += 1
                 continue
             if meta is None:
                 logger.warning(f"3d key {key!r} listed but get_three_d returned None")
+                lost(key, f"assets/3d/{key}.glb", "its stored data is empty; store it again")
                 skipped += 1
                 continue
 
@@ -1373,6 +1442,12 @@ class ASTExporter:
                     f"3d asset {key!r}: glb_path {meta.glb_path!r} not found "
                     f"(searched: {[str(b) for b in search_bases]})"
                 )
+                lost(
+                    key,
+                    f"assets/3d/{key}.glb",
+                    f"its file {meta.glb_path!r} was not found; write the file there, relative to the build or the "
+                    "document folder, or correct the stored path",
+                )
                 skipped += 1
                 continue
 
@@ -1381,6 +1456,11 @@ class ASTExporter:
                 shutil.copyfile(resolved, dest)
             except Exception as exc:
                 logger.warning(f"copy {resolved} → {dest} failed: {exc}; skipping")
+                lost(
+                    key,
+                    f"assets/3d/{key}.glb",
+                    f"its file {meta.glb_path!r} can't be copied: {_describe_error(exc)}; make it a readable file",
+                )
                 skipped += 1
                 continue
 
@@ -1417,6 +1497,12 @@ class ASTExporter:
                     poster_url = f"assets/3d/{key}.png?v={_content_hash(poster_dest)}"
                 except Exception as exc:
                     logger.warning(f"poster copy {poster_src} → {poster_dest} failed: {exc}")
+                    poster = meta_image or pathlib.Path(meta.glb_path).with_suffix(".png").as_posix()
+                    lost(
+                        key,
+                        f"assets/3d/{key}.png",
+                        f"its picture {poster!r} can't be copied: {_describe_error(exc)}; make it a readable file",
+                    )
 
             manifest[key] = {
                 "key": key,
@@ -1451,6 +1537,12 @@ class ASTExporter:
                     manifest[key]["fea_manifest_path"] = f"{bundle_url}/fea.manifest.json"
                 except Exception as exc:
                     logger.warning(f"FEA artefact bundle copy {bundle_src} → {bundle_dest} failed: {exc}")
+                    lost(
+                        key,
+                        f"assets/3d/{key}",
+                        f"its results folder {pathlib.Path(meta.glb_path).parent.as_posix()!r} can't be copied: "
+                        f"{_describe_error(exc)}; make every file in it readable",
+                    )
 
             # Mode-view row: share the canonical bundle's files (no
             # extra copy — that's the whole point of the artefact
@@ -1478,6 +1570,16 @@ class ASTExporter:
             if isinstance(fea_md.get("fea_beam_solids"), bool):
                 manifest[key]["fea_beam_solids"] = fea_md["fea_beam_solids"]
             copied += 1
+
+        for key in shown:
+            results = manifest.get(key, {}).get("fea_bundle_key")
+            if results and results not in shown and not (assets_dir / results).is_dir():
+                logger.warning(f"3d asset {key!r}: the results folder of {results!r} is not in the bundle")
+                lost(
+                    key,
+                    f"assets/3d/{results}",
+                    f"the results of {results!r}, which it needs, are not there; store them",
+                )
 
         if manifest:
             three_d_path = output_dir / "three_d.json"

@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 
 import pandas as pd
+import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+from paradoc.exceptions import BuildFailed
 
 
 def _make_doc(tmp_path, body_text):
@@ -63,7 +65,7 @@ def test_kwargs_translate_to_table_annotation(tmp_path):
 
 def test_unresolved_substitution_left_as_is(tmp_path, caplog):
     one = _make_doc(tmp_path, "# X\n\n${ unknown_thing }\n")
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING), pytest.raises(BuildFailed, match="unknown_thing"):
         one.compile("Out", export_format="html")
     text = (tmp_path / "work" / "_build" / "00-main" / "test.md").read_text()
     assert "${ unknown_thing }" in text

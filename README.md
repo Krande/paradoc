@@ -74,8 +74,16 @@ default is named after the source folder alone), paradoc first deletes what it w
 `_dist`, `.paradoc_cache` and `data.db` (one you put there yourself is kept as `data.db.old`). Copy finished
 outputs out of `_dist`, or give each document its own `--work-dir`, to keep them.
 
-If a figure, plot or filter call fails, the build still writes every output, with a visible
-`[paradoc build error]` placeholder where the block would be, and then exits with status 1.
+A build that lost content still writes every output, then lists what is missing and exits with status 1
+(`OneDoc.compile()` and `OneDoc.export_static()` raise `BuildFailed`). What fails a build:
+
+- a figure block or plot that fails: a visible `[paradoc build error]` placeholder stands where it would be;
+- a `${ name }` or `{{name}}` that resolves to nothing: it stays in the output as written. In formulas, code,
+  comments and raw LaTeX these are plain text and do not fail; elsewhere, put it in backticks or write `\${name}`;
+- a `filters.py` that raises when it is loaded;
+- a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked;
+- a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document
+  shows and that is not found.
 
 Other commands: `paradoc dev <doc_dir>` (build, serve and live-reload), `paradoc publish <doc_dir>`
 (compile and upload to a running `paradoc-serve`).

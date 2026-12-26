@@ -99,7 +99,13 @@ def publish(
     resolved_doc_id = doc_id or source_dir.name
     typer.echo(f"compiling {source_dir} -> doc_id={resolved_doc_id}")
     one = OneDoc(str(source_dir), work_dir=str(work_dir))
-    one.compile(resolved_doc_id, auto_open=False)
+    from paradoc.exceptions import BuildFailed
+
+    try:
+        one.compile(resolved_doc_id, auto_open=False)
+    except BuildFailed as exc:
+        typer.secho(f"not published: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
 
     # OneDoc writes the bundle to build_dir; we pick that up and walk
     # every file. The export_static layout already mirrors what

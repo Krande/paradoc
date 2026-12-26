@@ -52,9 +52,9 @@ def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
       rendered into `build_dir/<md_rel>/images/<key>.png`.
 
     Probe source first (cheap and the historical default), then fall
-    back to the matching build-dir path. Skipping when neither exists
-    instead of raising so a single missing image doesn't kill the rest
-    of the export — the html will just have a broken `<img>` ref.
+    back to the matching build-dir path. One that neither has is skipped:
+    the exporter may find it elsewhere, or the document may not show it (a
+    dropped condition). It reports what its output lacks.
     """
     source_dir = pathlib.Path(one.source_dir)
     build_dir = pathlib.Path(one.build_dir)
