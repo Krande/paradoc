@@ -31,15 +31,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
-from .cache import CacheKey, TaskCache, compute_cache_key
+from .cache import CacheKey, TaskCache, compute_cache_key, task_source_hash
 from .cells import Cell, expand_fanout
 from .config import merge_fanout
 from .context import BuildContext, ctx_param_name
-from .executors import Executor, InProcessExecutor
+from .executors import Executor, HybridExecutor, InProcessExecutor
 from .models import TaskFn
 from .registry import TaskRegistry
+from .running_source import UnstableValueError
 
 logger = logging.getLogger(__name__)
+
+
+def _name(cell: Cell) -> str:
+    """A cell in a message, however long its arguments are."""
+    try:
+        return f"{cell!r:.200}"
+    except Exception:  # noqa: BLE001 - arguments that contain themselves, or fail to print
+        return cell.task_qualname
 
 
 class Runner:
@@ -84,6 +93,8 @@ class Runner:
         self._cache_keys: dict[int, CacheKey] = {}
         # id(TaskFn) -> source hash, None if it has none (memo, reused across all cells of a task)
         self._ast_hash_memo: dict[int, Optional[bytes]] = {}
+        # What the cache already warned about in this build
+        self._warned: set[str] = set()
         # qualname -> Optional[str] (memoized ctx-parameter discovery)
         self._ctx_param_memo: dict[str, Optional[str]] = {}
         self._expanded = False
@@ -303,6 +314,7 @@ class Runner:
             parent_key=parent_key,
             upstream_keys=upstream_keys,
             ast_hash_memo=self._ast_hash_memo,
+            warned=self._warned,
         )
         self._cache_keys[id(cell)] = key
         serializer = cell.task.serializer  # None => cache default
@@ -318,7 +330,13 @@ class Runner:
             self.cache_misses += 1
             logger.debug(f"cache miss (outputs missing) {key!r}: " f"{[str(p) for p in missing]}")
             return False
-        self._results[id(cell)] = self.cache.get(key, serializer=serializer)
+        try:
+            result = self.cache.get(key, serializer=serializer)
+        except Exception as exc:  # noqa: BLE001 - a cut file, a class that is gone: whatever the format raises
+            self.cache_misses += 1
+            logger.warning(f"{_name(cell)}: its stored result cannot be read ({exc!r}); the cell runs again")
+            return False
+        self._results[id(cell)] = result
         self.cache_hits += 1
         logger.debug(f"cache hit  {key!r}")
         return True
@@ -326,6 +344,9 @@ class Runner:
     def _cache_put(self, cell: Cell, result: Any) -> None:
         if not self._cache_keys[id(cell)].cacheable:
             return  # nothing would ever find it again
+        if not self._ran_the_hashed_code(cell.task):
+            logger.warning(f"{_name(cell)}: its source changed while it ran; the result is not cached")
+            return
         parent_key = self._cache_keys.get(id(cell.parent)) if cell.parent is not None else None
         version_probe_val: Optional[str] = None
         if cell.task.version_probe is not None:
@@ -333,14 +354,34 @@ class Runner:
                 version_probe_val = str(cell.task.version_probe(cell.kwargs))
             except Exception:  # noqa: BLE001
                 version_probe_val = None
-        self.cache.put(
-            self._cache_keys[id(cell)],
-            result,
-            kwargs=cell.kwargs,
-            parent_key=parent_key,
-            version_probe=version_probe_val,
-            serializer=cell.task.serializer,
+        try:
+            self.cache.put(
+                self._cache_keys[id(cell)],
+                result,
+                kwargs=cell.kwargs,
+                parent_key=parent_key,
+                version_probe=version_probe_val,
+                serializer=cell.task.serializer,
+            )
+        except OSError as exc:
+            logger.warning(
+                f"{_name(cell)}: the result cannot be stored ({exc}); this build uses it, the next runs again"
+            )
+
+    def _ran_the_hashed_code(self, task: TaskFn) -> bool:
+        """False when a cell may have run other code than its key is of.
+
+        In this process the code is loaded before the key is computed. Another process imports the
+        files when it runs the cell, which can be long after."""
+        in_process = isinstance(self.executor, InProcessExecutor) or (
+            isinstance(self.executor, HybridExecutor) and task.env is None
         )
+        if in_process:
+            return True
+        try:
+            return task_source_hash(task) == self._ast_hash_memo[id(task)]
+        except UnstableValueError:
+            return False
 
     def _run_cell(self, cell: Cell, parent_result: Any) -> Any:
         extra_kwargs = self._extra_kwargs_for(cell)
