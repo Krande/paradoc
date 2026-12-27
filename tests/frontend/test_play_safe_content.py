@@ -146,7 +146,7 @@ def start(tmp_path):
         assert one.export_static(tmp_path / "site")
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path / "site"))
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         stop.append(httpd.shutdown)
         return f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
 
