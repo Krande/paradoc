@@ -34,8 +34,14 @@ from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from ._databases import OpenDatabases, read_attempts
-from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
-from .manifest import BundleManifest
+from .base import (
+    DocStore,
+    ThreadedChunks,
+    _default_shared_scope,
+    check_doc_id,
+    few_at_a_time,
+)
+from .manifest import BundleManifest, UnreadableManifests
 
 if TYPE_CHECKING:
     from .scope import Scope
@@ -95,6 +101,7 @@ class S3DocStore(DocStore):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._store = self._build_store()
         self._databases = OpenDatabases(on_replaced=_remove_file)
+        self._unreadable = UnreadableManifests()
         # One download of a database at a time; docs share the locks, so their number stays fixed.
         self._download_locks = tuple(threading.Lock() for _ in range(64))
 
@@ -153,7 +160,33 @@ class S3DocStore(DocStore):
     # ---------------- DocStore interface ----------------
 
     def list_doc_ids(self, scope: Optional["Scope"] = None) -> list[str]:
+        return [doc_id for doc_id, _ in self.list_manifests(scope)]
+
+    def list_manifests(self, scope: Optional["Scope"] = None) -> list[tuple[str, Optional[BundleManifest]]]:
+        """Costs one GET request a document: a listing doesn't tell whether a manifest can be read.
+
+        A document without a manifest, or whose manifest the storage doesn't return now, is listed.
+        """
         s = scope if scope is not None else _default_shared_scope()
+        errors: dict[str, Exception] = {}
+
+        def read(doc_id: str) -> Optional[BundleManifest]:
+            try:
+                raw = self._fetch_object(self._key(doc_id, s, "manifest.json"))
+                return None if raw is None else BundleManifest(**json.loads(raw))
+            except PermissionError:
+                return None  # a name that is not allowed as a doc_id
+            except Exception as exc:
+                errors[doc_id] = exc
+                return None
+
+        doc_ids = self._list_stored_ids(s)
+        manifests = few_at_a_time(read, doc_ids)
+        self._unreadable.report(self._scope_prefix(s), errors)
+        return [(d, manifest) for d, manifest in zip(doc_ids, manifests) if d not in errors]
+
+    def _list_stored_ids(self, s: "Scope") -> list[str]:
+        """The names directly below the scope's prefix, whatever is stored there."""
         # Prefer `list_with_delimiter` so we get the per-doc subdirectories
         # back as `common_prefixes` directly, instead of paginating every
         # object in the bucket and reducing to first-segments. Trailing

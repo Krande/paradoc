@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from paradoc.docstore import DocStore
+from paradoc.docstore.base import few_at_a_time
+from paradoc.docstore.manifest import BundleManifest
 from paradoc.docstore.static_plots import (
     PLOT_INDEX_FILE,
     index_from_bulk,
@@ -855,7 +857,7 @@ def create_app(
     # one. `recent` stays empty until we surface per-doc updated_at;
     # the frontend hides the section when it's empty.
 
-    def _doc_entry(doc_id: str, scope: Scope, scope_label: str, scope_ref: str) -> dict[str, Any]:
+    def _doc_entry(doc_id: str, bm: Optional[BundleManifest], scope_label: str, scope_ref: str) -> dict[str, Any]:
         """Build a landing-card entry — id + scope + provenance.
 
         ``scope_label`` is the coarse card chip (shared/personal/project);
@@ -864,15 +866,11 @@ def create_app(
         (``/api/scopes/{scope_ref}/docs/{id}/...``) — non-shared docs are
         unreachable via the unscoped ``/api/docs/{id}/...`` routes.
 
-        Reads each doc's bundle manifest so the SPA can show
+        ``bm`` is the doc's bundle manifest, so the SPA can show
         published_at + git info on the card. Missing manifest (pre-v2
         bundle, S3 fetch failed, etc.) gracefully degrades to id-only.
         """
         entry: dict[str, Any] = {"id": doc_id, "scope": scope_label, "scope_ref": scope_ref}
-        try:
-            bm = doc_store.get_bundle_manifest(doc_id, scope=scope)
-        except Exception:
-            bm = None
         if bm is not None:
             entry["published_at"] = bm.published_at or bm.created_at
             entry["paradoc_version"] = bm.paradoc_version
@@ -886,13 +884,12 @@ def create_app(
         return entry
 
     def _build_scope_docs(scope: Scope, label: str, scope_ref: str, with_sizes: bool = False) -> list[dict[str, Any]]:
-        # list_doc_ids + a get_bundle_manifest per doc (+ a bundle listing per doc with sizes) --
+        # A listing + a manifest per doc (+ a bundle listing per doc with sizes) --
         # all synchronous S3. Called via run_in_threadpool from the async handlers so this fan-out
         # of blocking calls never sits on the event loop; the per-doc reads run a few at a time.
-        from concurrent.futures import ThreadPoolExecutor
-
-        def entry(doc_id: str) -> dict[str, Any]:
-            e = _doc_entry(doc_id, scope, label, scope_ref)
+        def entry(doc: tuple[str, Optional[BundleManifest]]) -> dict[str, Any]:
+            doc_id, manifest = doc
+            e = _doc_entry(doc_id, manifest, label, scope_ref)
             if with_sizes:
                 try:
                     files = doc_store.list_bundle_files(doc_id, scope=scope)
@@ -903,11 +900,8 @@ def create_app(
                     e["file_count"] = len(files)
             return e
 
-        ids = doc_store.list_doc_ids(scope)
-        if len(ids) <= 1:
-            return [entry(d) for d in ids]
-        with ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
-            return list(pool.map(entry, ids))
+        docs = doc_store.list_manifests(scope)
+        return few_at_a_time(entry, docs) if with_sizes else [entry(d) for d in docs]
 
     def _has_personal_scope(user: User) -> bool:
         # Synthetic local-dev users keep the zero UUID; their bundles
