@@ -38,7 +38,8 @@ class WSClient:
         try:
             import websocket
 
-            self._ws = websocket.create_connection(self.ws_url, timeout=timeout)
+            # Only pages have an origin: the server refuses those that aren't of its own computer.
+            self._ws = websocket.create_connection(self.ws_url, timeout=timeout, suppress_origin=True)
             logger.debug(f"Connected to WebSocket server at {self.ws_url}")
             return True
         except Exception as e:

@@ -238,7 +238,7 @@ def get_md5_hash_for_file(file_path: pathlib.Path):
     :param file_path: Path to the file
     :return: MD5 hash object
     """
-    md5_hash = hashlib.md5()
+    md5_hash = hashlib.md5(usedforsecurity=False)
     with open(file_path, "rb") as f:
         # Read file in chunks to handle large files efficiently
         for chunk in iter(lambda: f.read(4096), b""):

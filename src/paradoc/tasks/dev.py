@@ -6,7 +6,8 @@ The local-development loop:
    populate the static bundle under `<work_dir>/_build/static` (or
    wherever OneDoc lands it).
 2. Spin up a plain `http.server` over the bundle directory so the
-   browser can fetch index.html + JSON + GLBs.
+   browser can fetch index.html + JSON + GLBs. It listens on this
+   computer only, unless another host is asked for.
 3. Spin up a `websockets` server on a sibling port that the injected
    reload script connects to.
 4. Inject a tiny `<script>` into `index.html` that opens the WS and
@@ -37,7 +38,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import http.server
 import logging
 import logging.handlers
 import multiprocessing
@@ -51,6 +51,8 @@ import time
 import traceback
 from pathlib import Path
 from typing import Optional
+
+from paradoc.frontend.local_access import LocalRequestHandler, host_allowed
 
 from .orchestrator import build_document
 
@@ -103,49 +105,88 @@ def _inject_reload_script(index_html: Path, ws_port: int) -> None:
     index_html.write_text(html)
 
 
-def _free_port(preferred: Optional[int] = None) -> int:
-    """Return an OS-assigned free port, or `preferred` if available."""
-    if preferred is not None:
+def _addresses(host: str) -> list[str]:
+    """The addresses to listen on for `host`.
+
+    "localhost" is both 127.0.0.1 and ::1 where the computer has it: a browser may try either first, and
+    one that nobody listens on can cost seconds, or lead to another program's server."""
+    if host == "localhost":
+        found = ["127.0.0.1", "::1"]
+    else:
+        infos = socket.getaddrinfo(host or None, None, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        found = list(dict.fromkeys(info[4][0] for info in infos))
+    return [address for address in found if ":" not in address or _has_ipv6()]
+
+
+def _has_ipv6() -> bool:
+    try:
+        _listen("::1", 0).close()
+        return True
+    except OSError:
+        return False
+
+
+def _listen(address: str, port: int) -> socket.socket:
+    """A socket bound to the address."""
+    sock = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sock.family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((address, port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def _free_port(preferred: Optional[int] = None, host: str = "localhost") -> int:
+    """Return `preferred` if it is free on every address of `host`, or else an OS-assigned port that is."""
+    addresses = _addresses(host)
+    for attempt in [preferred or 0] + [0] * 20:
+        port = attempt
+        socks = []
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(("", preferred))
-                return preferred
-        except OSError:
-            pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
+            for address in addresses:
+                socks.append(_listen(address, port))
+                port = socks[0].getsockname()[1]
+            return port
+        except OSError as exc:
+            error = exc
+        finally:
+            for sock in socks:
+                sock.close()
+    raise error
 
 
 class _BundleServer(threading.Thread):
-    """`http.server` running in a background thread over a directory."""
+    """`http.server` running in a background thread over a directory, on one address."""
 
-    def __init__(self, root: Path, port: int) -> None:
-        super().__init__(daemon=True, name="paradoc-dev-http")
-        self.root = root
-        self.port = port
-        self._httpd: Optional[socketserver.TCPServer] = None
-
-    def run(self) -> None:
-        # Use a SimpleHTTPRequestHandler bound to the bundle root.
-        handler_cls = http.server.SimpleHTTPRequestHandler
+    def __init__(self, root: Path, port: int, address: str = "127.0.0.1") -> None:
+        super().__init__(daemon=True, name=f"paradoc-dev-http-{address}")
         # `directory` kwarg landed in 3.7; supported via closure here.
-        root_str = str(self.root)
+        root_str = str(root)
 
-        class _Handler(handler_cls):
+        class _Handler(LocalRequestHandler):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, directory=root_str, **kwargs)
 
             def log_message(self, fmt, *args):
                 logger.debug("http: " + fmt % args)
 
-        self._httpd = socketserver.TCPServer(("", self.port), _Handler)
+        # Bound here, not in the thread, so that a port taken meanwhile ends the command with the reason.
+        self._httpd = socketserver.ThreadingTCPServer((address, port), _Handler, bind_and_activate=False)
+        self._httpd.daemon_threads = True
+        self._httpd.socket.close()
+        self._httpd.socket = _listen(address, port)
+        self._httpd.server_address = self._httpd.socket.getsockname()
+        self._httpd.server_activate()
+
+    def run(self) -> None:
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:
-        if self._httpd is not None:
-            self._httpd.shutdown()
-            self._httpd.server_close()
+        self._httpd.shutdown()
+        self._httpd.server_close()
 
 
 class _ReloadBus:
@@ -173,6 +214,15 @@ class _ReloadBus:
                     stale.append(ws)
             for ws in stale:
                 self._clients.discard(ws)
+
+
+def _refuse_foreign_names(listens_on: str):
+    def check(ws, request):
+        if any(not host_allowed(host, listens_on) for host in request.headers.get_all("Host")):
+            return ws.respond(403, "Not a name of this computer\n")
+        return None
+
+    return check
 
 
 async def _ws_handler(ws, bus: _ReloadBus) -> None:
@@ -343,6 +393,7 @@ async def serve_and_watch(
     *,
     port: int = 8765,
     ws_port: Optional[int] = None,
+    host: str = "localhost",
     profile: str = "default",
     no_cache: bool = False,
     work_dir: Optional[Path] = None,
@@ -357,6 +408,10 @@ async def serve_and_watch(
     ws_port : int | None
         WebSocket port for reload messages. Default: an OS-assigned
         free port.
+    host : str
+        Name or address to listen on. Default: this computer only. Any
+        other one ("0.0.0.0" for all) lets everyone who can reach it read
+        the built document and its folder.
     profile : str
         Build profile from paradoc.toml.
     no_cache : bool
@@ -383,8 +438,9 @@ async def serve_and_watch(
     if not doc_root.is_dir():
         raise FileNotFoundError(doc_root)
 
-    http_port = _free_port(port)
-    ws_port_resolved = _free_port(ws_port if ws_port is not None else port + 1)
+    addresses = _addresses(host)
+    http_port = _free_port(port, host)
+    ws_port_resolved = _free_port(ws_port if ws_port is not None else port + 1, host)
 
     # Initial build.
     logger.info(f"initial build of {doc_root.name}...")
@@ -396,14 +452,17 @@ async def serve_and_watch(
 
     _inject_reload_script(bundle_dir / "index.html", ws_port_resolved)
 
-    # HTTP server thread.
-    http_server = _BundleServer(bundle_dir, http_port)
-    http_server.start()
-    logger.info(f"serving http://localhost:{http_port}/  (ws :{ws_port_resolved})")
+    # HTTP server threads.
+    http_servers = [_BundleServer(bundle_dir, http_port, address) for address in addresses]
+    for http_server in http_servers:
+        http_server.start()
+    shown = f"[{host}]" if ":" in host else host or "0.0.0.0"
+    logger.info(f"serving http://{shown}:{http_port}/  (ws :{ws_port_resolved})")
 
     # Reload bus + WS server.
     bus = _ReloadBus()
-    async with websockets.serve(lambda ws: _ws_handler(ws, bus), "", ws_port_resolved):
+    check = _refuse_foreign_names(addresses[0])
+    async with websockets.serve(lambda ws: _ws_handler(ws, bus), addresses, ws_port_resolved, process_request=check):
         # Watchdog observer in a background thread; bridge into the
         # asyncio loop via run_coroutine_threadsafe.
         loop = asyncio.get_running_loop()
@@ -470,7 +529,8 @@ async def serve_and_watch(
         finally:
             observer.stop()
             observer.join(timeout=2.0)
-            http_server.shutdown()
+            for http_server in http_servers:
+                http_server.shutdown()
 
 
 async def _rebuild_loop(

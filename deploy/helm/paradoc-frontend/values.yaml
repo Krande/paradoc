@@ -63,6 +63,22 @@ s3:
   region: ""
   endpoint: ""              # leave blank for AWS S3 proper
 
+# The image's own user (see its Dockerfile). `fsGroup` makes a mounted volume
+# writable for it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
 resources:
   limits:
     cpu: 500m

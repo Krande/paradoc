@@ -2,8 +2,7 @@
 
 These exercise the parts that don't require a real JWKS endpoint:
 config parsing, bearer extraction, and the synthetic local-dev user.
-Full token-verification flow is left for an integration test that
-mocks JWKS (TODO: add when needed).
+The verification of a token is in test_token_verification.py.
 """
 
 from __future__ import annotations
