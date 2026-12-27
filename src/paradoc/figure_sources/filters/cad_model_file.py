@@ -43,6 +43,35 @@ def _preset_dict(preset) -> dict | None:
     return None if preset is None else preset.model_dump(exclude={"name"})
 
 
+def _shows_nothing(image) -> bool:
+    """Whether ``image`` is one single colour inside its outer 15 %, where the viewer has its buttons."""
+    w, h = image.size
+    inner = image.convert("RGB").crop((w * 15 // 100, h * 15 // 100, w * 85 // 100, h * 85 // 100))
+    return all(low == high for low, high in inner.getextrema())
+
+
+def _chromium_image(glb: Path, preset):
+    """``glb`` drawn by the viewer embed in headless Chromium, as a PIL image.
+
+    adapy starts Chromium and reports the viewer as ready once the model is loaded, whether or not the
+    WebGPU canvas reaches the screenshot. Without Vulkan compositing it doesn't: the picture then has
+    the viewer's buttons on an empty page. That is an error here, not a poster.
+    """
+    from ada.visit.rendering.chromium_offscreen_utils import glb_to_image_via_browser
+
+    # paradoc's vendored embed is preferred: adapy's own is built by `npm run build:embed` and is not
+    # in its released packages.
+    image = glb_to_image_via_browser(glb, embed_bundle=_find_vendored_embed(), preset=_preset_dict(preset))
+    if _shows_nothing(image):
+        raise RuntimeError(
+            f"the chromium renderer returned a picture without the model for {glb.name}: headless Chromium "
+            "did not show the viewer's WebGPU canvas. It does so only when it composites with Vulkan "
+            "(--enable-features=Vulkan --use-vulkan=swiftshader), and the installed ada-py chooses its flags. "
+            "Use `renderer: pygfx` for this figure."
+        )
+    return image
+
+
 @register_filter
 class CADModelFileFilter(FigureSourceFilter):
     figure_source = "cad_model_file"
@@ -72,10 +101,9 @@ class CADModelFileFilter(FigureSourceFilter):
         # Fast path: a pre-rendered `<source>.glb` (and optional .png)
         # next to the input bypasses the adapy tessellation entirely.
         # Useful when the build env doesn't have ada-py installed, when
-        # adapy doesn't tessellate the specific STEP file cleanly (e.g.
-        # the round-trip-from-Beam case that hits the TopoDS_Solid
-        # geometry bug in 0.7.11), or when the asset is genuinely
-        # static and re-rendering on every build is wasted work.
+        # adapy doesn't tessellate the specific STEP file cleanly, or
+        # when the asset is genuinely static and re-rendering on every
+        # build is wasted work.
         prebuilt_glb = source_path.with_suffix(".glb")
         prebuilt_png = source_path.with_suffix(".png")
         if prebuilt_glb.is_file():
@@ -140,23 +168,7 @@ class CADModelFileFilter(FigureSourceFilter):
         """
         if renderer == "chromium":
             try:
-                from ada.visit.rendering.chromium_offscreen_utils import (
-                    glb_to_image_via_browser,
-                )
-
-                # adapy's dist-embed is built by `npm run build:embed`
-                # in src/frontend/ — present locally, *absent* in CI
-                # where we only do a shallow git clone of adapy. paradoc
-                # vendors the same artifact under src/frontend/vendor/
-                # ada-viewer/index.js (the SPA bundle inlines it) so we
-                # prefer that when available — same bytes, always
-                # present alongside the paradoc workspace.
-                embed_bundle = _find_vendored_embed()
-                glb_to_image_via_browser(
-                    glb_in,
-                    embed_bundle=embed_bundle,
-                    preset=_preset_dict(preset),
-                ).save(png_out)
+                _chromium_image(glb_in, preset).save(png_out)
                 return
             except Exception as exc:  # pragma: no cover - exercised manually
                 # Surface the actual failure (playwright not installed,
@@ -243,13 +255,8 @@ class CADModelFileFilter(FigureSourceFilter):
 
     def _render_png_with_preset(self, glb: Path, png_out: Path, preset, *, renderer: str) -> None:
         """Render ``glb`` framed by ``preset`` with adapy's offscreen renderer and save it as a PNG."""
-        preset_dict = _preset_dict(preset)
         if renderer == "chromium":
-            from ada.visit.rendering.chromium_offscreen_utils import (
-                glb_to_image_via_browser,
-            )
-
-            image = glb_to_image_via_browser(glb, embed_bundle=_find_vendored_embed(), preset=preset_dict)
+            image = _chromium_image(glb, preset)
         else:
             try:
                 from ada.visit.rendering.offscreen import glb_to_image
@@ -258,5 +265,5 @@ class CADModelFileFilter(FigureSourceFilter):
                     "the installed ada-py cannot frame a poster with a camera preset; "
                     "install a newer ada-py (it needs ada.visit.rendering.offscreen.glb_to_image)."
                 ) from exc
-            image = glb_to_image(glb, backend="auto", preset=preset_dict)
+            image = glb_to_image(glb, backend="auto", preset=_preset_dict(preset))
         image.save(png_out)
