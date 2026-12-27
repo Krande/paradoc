@@ -322,6 +322,45 @@ def test_key_is_stable_between_processes(tmp_path):
     assert _run_process(tmp_path / "doc", changed, seed=1) == [0, 999]
 
 
+def test_function_taken_into_a_class_is_followed(tmp_path):
+    source = (
+        "K = {k}\ndef compute(self):\n    return K\nclass A:\n    f = compute\n"
+        "@task\ndef read():\n    return A().f()\n"
+    )
+    _build(tmp_path / "doc", source.format(k=1))
+    assert _counts(_build(tmp_path / "doc", source.format(k=1))) == (1, 0)
+    assert _counts(_build(tmp_path / "doc", source.format(k=2))) == (0, 1)
+
+
+def test_library_class_with_a_slot_named_like_a_function_attribute(tmp_path, monkeypatch):
+    """The class then has a descriptor, not a dict, under `__globals__`."""
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "slotted_package.py").write_text(
+        "LIMIT = 3\n"
+        "class Reference:\n"
+        "    __slots__ = ('__globals__', '__closure__', '__code__', '__func__', '__self__', '__wrapped__')\n"
+        "    def limit(self):\n        return LIMIT\n"
+        "def make():\n    return Reference().limit()\n"
+    )
+    monkeypatch.syspath_prepend(str(site))
+    source = "import slotted_package\n@task\ndef read():\n    return slotted_package.make()\n"
+    _build(tmp_path / "doc", source)
+    assert _counts(_build(tmp_path / "doc", source)) == (1, 0)
+
+
+def test_class_with_a_property_named_module(tmp_path, caplog):
+    source = (
+        "class A:\n    @property\n    def __module__(self):\n        return 'a'\n    def f(self):\n        return {x}\n"
+        "@task\ndef read():\n    return A().f()\n"
+    )
+    # Its real module cannot be told, so neither can its source.
+    with caplog.at_level(logging.WARNING, logger="paradoc"):
+        for _ in range(2):
+            assert _counts(_build(tmp_path / "doc", source.format(x=1))) == (0, 1)
+    assert "no source for class A" in caplog.text
+
+
 # -- Classes that are hard to walk ---------------------------------------------------------------------------------------------
 
 SINGLETON = """
@@ -347,6 +386,26 @@ def test_class_that_holds_an_instance_of_itself(tmp_path):
     assert _counts(_build(tmp_path, SINGLETON.replace("limit = 1", "limit = 2"))) == (0, 1)
 
 
+OWN_DEFAULT = """
+class Node:
+    def value(self, other=None):
+        return {x}
+
+Node.value.__defaults__ = (Node(),)
+
+@task
+def read():
+    return Node().value()
+"""
+
+
+def test_method_with_an_instance_of_its_own_class_as_default(tmp_path):
+    """The methods are walked before the attributes, and their defaults are pickled as well."""
+    assert _counts(_build(tmp_path, OWN_DEFAULT.format(x=1))) == (0, 1)
+    assert _counts(_build(tmp_path, OWN_DEFAULT.format(x=1))) == (1, 0)
+    assert _counts(_build(tmp_path, OWN_DEFAULT.format(x=2))) == (0, 1)
+
+
 def test_library_class_with_a_slot_named_globals():
     """The slot's descriptor is found where a function has its module's names."""
 
@@ -355,3 +414,50 @@ def test_library_class_with_a_slot_named_globals():
 
     for cls in (Frame, types.FunctionType):
         assert _resolve_library_name(cls, ("helper", "attribute")) is None
+
+
+SETS = """
+import functools, json, textwrap
+
+def shared(self):
+    return textwrap.dedent("a") + json.dumps(1)
+
+class A:
+    f = shared
+
+class B:
+    f = shared
+
+def one():
+    return textwrap.dedent("a"), json.dumps(1)
+
+def two():
+    return textwrap.dedent("b"), json.dumps(1)
+
+# The hash of a text depends on the seed, that of a class or function only on its address.
+GROUPS = {("a", A), ("b", B)}, {("one", one), ("two", two)}, {("x", functools.partial(one)), ("y", two), ("z", A.f)}
+
+@task
+def read():
+    return [len(group) for group in GROUPS], A().f(), one(), two()
+"""
+
+
+def test_set_whose_items_share_code_has_one_key_for_every_hash_seed(tmp_path):
+    """The items are walked in another order in each process."""
+    code = (
+        "import sys; from pathlib import Path\n"
+        "from paradoc.tasks import TaskRegistry, compute_cache_key\n"
+        "from paradoc.tasks.discovery import discover_tasks\n"
+        "[read] = discover_tasks(doc_root=Path(sys.argv[1]), registry=TaskRegistry()).all_tasks()\n"
+        "print(compute_cache_key(read, {}).hex, compute_cache_key(read, {}).cacheable)\n"
+    )
+    (tmp_path / "tasks.py").write_text("from paradoc.tasks import task\n" + SETS)
+    keys = set()
+    for seed in range(8):
+        env = {**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONPATH": str(Path(paradoc.__file__).parents[1])}
+        done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, env=env)
+        assert done.returncode == 0, done.stderr
+        keys.add(done.stdout)
+    [key] = keys
+    assert key.endswith("True\n")
