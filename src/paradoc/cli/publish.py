@@ -12,8 +12,10 @@ it up in ``api_tokens`` and resolves to the issuing user.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -35,7 +37,8 @@ def _put(url: str, token: str, body: bytes) -> None:
     """One-shot PUT with the bearer token attached.
 
     Uses stdlib urllib so the CLI doesn't pull a runtime requests/httpx
-    dependency just for publishing. 4xx/5xx raises via urllib's HTTPError.
+    dependency just for publishing. On 4xx/5xx the server's message is
+    printed and the command ends with exit code 1.
     """
     req = urllib.request.Request(
         url,
@@ -47,9 +50,16 @@ def _put(url: str, token: str, body: bytes) -> None:
             "Content-Length": str(len(body)),
         },
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        if resp.status >= 400:
-            raise RuntimeError(f"upload failed: HTTP {resp.status}")
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            pass
+    except urllib.error.HTTPError as exc:
+        try:
+            message = json.loads(exc.read())["detail"]
+        except (OSError, ValueError, KeyError, TypeError):
+            message = exc.reason
+        sys.stderr.write(f"upload failed: HTTP {exc.code}: {message}\n")
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -111,7 +121,9 @@ def publish(
 
     scope_segment = urllib.parse.quote(scope, safe=":")
     uploaded = 0
-    for fp in sorted(bundle_root.rglob("*")):
+    # manifest.json first: every bundle has one, so an upload the server refuses because the
+    # document exists is refused before any other file is stored.
+    for fp in sorted(bundle_root.rglob("*"), key=lambda p: (p != bundle_root / "manifest.json", p)):
         if not fp.is_file():
             continue
         rel = fp.relative_to(bundle_root).as_posix()
