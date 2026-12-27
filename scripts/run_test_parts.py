@@ -25,11 +25,11 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-#: Folders of tests/, in parts that take about equally long without the browser. The longest one goes first.
+#: Folders of tests/, in parts that take about equally long.
 PARTS = {
     "frontend": ["frontend"],
-    "export": ["export", "sample_docs", "equations"],
-    "server": ["serve", "substitution", "tasks", "docx_cross"],
+    "export": ["export", "sample_docs", "equations", "substitution"],
+    "tasks": ["tasks", "docx_cross"],
 }
 REST = "rest"
 

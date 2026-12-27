@@ -16,6 +16,8 @@ from typing import Dict, Set
 
 import websockets
 
+from .local_access import FROM_DISK, host_allowed, origin_allowed
+
 # Optional client utility depends on websocket-client (already in dependencies)
 try:
     import websocket as ws_client  # type: ignore
@@ -92,8 +94,34 @@ async def _cleanup_stale_frontends() -> None:
             logger.warning(f"Removed stale frontend: {frontend_id}")
 
 
+def _refuse_foreign(listens_on: str):
+    """The handshake check: no page from the web may connect."""
+
+    def check(ws: ProtocolType, request: _Any):
+        # More than one of either header is no browser's doing.
+        origins, hosts = (request.headers.get_all(name) for name in ("Origin", "Host"))
+        if len(origins) > 1 or len(hosts) > 1:
+            return ws.respond(400, "Repeated Origin or Host header\n")
+        origin, host = (values[0] if values else None for values in (origins, hosts))
+        if not host_allowed(host, listens_on):
+            logger.warning(f"Refused a connection to the host name {host!r}")
+            return ws.respond(403, "Not a name of this computer\n")
+        if not origin_allowed(origin):
+            logger.warning(f"Refused a connection from a page of {origin!r}")
+            return ws.respond(403, "Pages of this origin may not connect\n")
+        return None
+
+    return check
+
+
+def _may_only_read(ws: ProtocolType) -> bool:
+    """Whether the client may be a page from the web: a sandboxed frame looks like a page from disk."""
+    return ws.request.headers.get("Origin") in FROM_DISK
+
+
 async def _handle_client(ws: ProtocolType) -> None:
     CLIENTS.add(ws)
+    read_only = _may_only_read(ws)
     client_frontend_id = None  # Track this client's frontend_id for cleanup
     client_addr = ws.remote_address if hasattr(ws, "remote_address") else "unknown"
 
@@ -154,6 +182,8 @@ async def _handle_client(ws: ProtocolType) -> None:
 
                         # Handle log file path request
                         if kind == "get_log_file_path":
+                            if read_only:  # the path has the user's name in it
+                                continue
                             log_path = str(LOG_FILE.absolute())
                             logger.debug(f"Log file path requested: {log_path}")
                             response = {"kind": "log_file_path", "path": log_path}
@@ -180,6 +210,9 @@ async def _handle_client(ws: ProtocolType) -> None:
 
                         # Handle shutdown request
                         if kind == "shutdown":
+                            if read_only:
+                                logger.warning(f"Ignored a shutdown request of a page from disk, {client_addr}")
+                                continue
                             logger.warning(f"Shutdown requested from {client_addr}")
                             global SHUTDOWN_REQUESTED
                             SHUTDOWN_REQUESTED = True
@@ -195,6 +228,9 @@ async def _handle_client(ws: ProtocolType) -> None:
                 # Not JSON or other error; just treat as broadcast content
                 logger.debug(f"Non-JSON message or parse error: {e}")
                 pass
+
+            if read_only:
+                continue  # it receives documents and sends none
 
             # Broadcast to all connected clients (including sender)
             logger.debug(f"Broadcasting message from {client_addr} to {len(CLIENTS)} clients")
@@ -248,7 +284,9 @@ async def _serve_forever(host: str, port: int) -> None:
     # Start the cleanup task
     cleanup_task = asyncio.create_task(_cleanup_stale_frontends())
 
-    async with websockets.serve(_handle_client, host, port, ping_interval=20, ping_timeout=20):
+    async with websockets.serve(
+        _handle_client, host, port, process_request=_refuse_foreign(host), ping_interval=20, ping_timeout=20
+    ):
         logger.info(f"WebSocket server is now listening on ws://{host}:{port}")
         # Keep the server running until shutdown is requested
         try:
@@ -296,7 +334,7 @@ def ping_ws_server(host: str = "localhost", port: int = 13579, timeout: float = 
 
     url = f"ws://{host}:{port}"
     try:
-        ws = ws_client.create_connection(url, timeout=timeout)
+        ws = ws_client.create_connection(url, timeout=timeout, suppress_origin=True)
     except Exception as e:
         logger.debug(f"Failed to create WebSocket connection to {url}: {e}")
         return False
@@ -389,7 +427,7 @@ def get_connected_frontends(host: str = "localhost", port: int = 13579, timeout:
 
     url = f"ws://{host}:{port}"
     try:
-        ws = ws_client.create_connection(url, timeout=timeout)
+        ws = ws_client.create_connection(url, timeout=timeout, suppress_origin=True)
     except Exception:
         return []
 

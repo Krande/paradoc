@@ -52,6 +52,15 @@ _JWKS_TTL = 600
 
 _CLAIM_GROUPS = "groups"
 
+# The signature methods accepted in a token. A fixed list of public-key methods: the token's own header must
+# not decide how it is checked, and a shared-secret method (HS*) would take the public key as the secret.
+_SIGNATURE_ALGORITHMS = (
+    *("RS256", "RS384", "RS512"),
+    *("PS256", "PS384", "PS512"),
+    *("ES256", "ES384", "ES512"),
+    "EdDSA",
+)
+
 
 @dataclass(frozen=True)
 class ProviderConfig:
@@ -201,6 +210,18 @@ class TokenError(Exception):
     """
 
 
+def _token_content_errors() -> tuple[type[Exception], ...]:
+    """What reading a token can raise because of what the token holds.
+
+    Besides PyJWT's own errors: TypeError when the signature method doesn't fit the type of the key,
+    ValueError and OverflowError for values out of range (an infinite ``exp``), RecursionError for deeply
+    nested JSON.
+    """
+    import jwt
+
+    return (jwt.PyJWTError, TypeError, ValueError, OverflowError, RecursionError)
+
+
 class _JWKSVerifier:
     """Per-provider JWKS verifier with discovery+key caching.
 
@@ -260,14 +281,16 @@ class _JWKSVerifier:
 
         try:
             unverified_header = jwt.get_unverified_header(token)
-        except jwt.InvalidTokenError as exc:
+        except _token_content_errors() as exc:
             raise TokenError(f"malformed token: {exc}") from exc
+        if unverified_header.get("alg") not in _SIGNATURE_ALGORITHMS:
+            raise TokenError("signature algorithm not accepted")
 
         signing_key = None
         for force in (False, True):
             jwks_client = await self._jwks(force_refresh=force)
             try:
-                signing_key = jwks_client.get_signing_key_from_jwt(token).key
+                signing_key = jwks_client.get_signing_key(unverified_header.get("kid")).key
             except jwt.PyJWKClientError:
                 if not force:
                     continue
@@ -285,7 +308,7 @@ class _JWKSVerifier:
             claims = jwt.decode(
                 token,
                 signing_key,
-                algorithms=[unverified_header.get("alg", "RS256")],
+                algorithms=list(_SIGNATURE_ALGORITHMS),
                 audience=self._provider.audience or self._provider.client_id,
                 issuer=accepted_iss,
                 options={"require": ["exp", "iat", "iss", "sub"]},
@@ -296,7 +319,7 @@ class _JWKSVerifier:
             raise TokenError("audience mismatch")
         except jwt.InvalidIssuerError:
             raise TokenError("issuer mismatch")
-        except jwt.InvalidTokenError as exc:
+        except _token_content_errors() as exc:
             raise TokenError(f"invalid token: {exc}") from exc
         return claims
 
@@ -328,7 +351,7 @@ class _MultiProviderVerifier:
 
         try:
             unverified = jwt.decode(token, options={"verify_signature": False})
-        except jwt.InvalidTokenError as exc:
+        except _token_content_errors() as exc:
             raise TokenError(f"malformed token: {exc}") from exc
         iss = str(unverified.get("iss", "")).rstrip("/")
         verifier = self._by_issuer.get(iss)

@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from paradoc.docstore import DocStore
+from paradoc.docstore.base import DamagedClaimError, DocExistsError, few_at_a_time
+from paradoc.docstore.manifest import BundleManifest
 from paradoc.docstore.static_plots import (
     PLOT_INDEX_FILE,
     index_from_bulk,
@@ -794,7 +796,10 @@ def create_app(
     # One PUT per bundle file. The CLI walks the compiled bundle and
     # pushes each file under its bundle-relative path. The scope dep
     # gates access: shared = anyone with a valid bearer, user:me = the
-    # token owner, project:<id> = a project member.
+    # token owner, project:<id> = a project member. Overwriting a shared
+    # doc can't be undone, so there a non-admin can only add a new one,
+    # and repeat or change that upload for an hour after it began, unless
+    # an admin has written to the doc since.
 
     @app.put("/api/scopes/{scope}/docs/{doc_id}/bundle/{rel_path:path}")
     async def s_put_doc_bundle_file(
@@ -802,11 +807,46 @@ def create_app(
         rel_path: str,
         request: Request,
         scope_obj: Scope = Depends(_scope_dep),
+        user: User = Depends(auth_module.current_user),
     ):
         # 8 MB cap on a single file — large GLBs already chunk via the
         # bundle structure, the 3D viewer streams from the glb route.
         # Anything bigger is almost certainly a wrong-source-tree upload.
         MAX_SIZE = 8 * 1024 * 1024
+        shared = scope_obj.kind == "shared"
+        own_only = shared and not user.is_admin
+
+        def refusal(exc: DocExistsError) -> HTTPException:
+            if isinstance(exc, DamagedClaimError):
+                detail = (
+                    f"the record of who is uploading shared document {doc_id!r} is damaged, probably by an "
+                    "interrupted upload. An admin can repair this by deleting the document or uploading it. "
+                    "Ask an admin, or use another document id."
+                )
+            else:
+                detail = (
+                    f"shared document {doc_id!r} already exists. Only its uploader can change it, within an "
+                    "hour of starting the upload and until an admin changes it; after that only admins can. "
+                    "Use another document id, or ask an admin."
+                )
+            return HTTPException(status_code=403, detail=detail)
+
+        try:
+            if own_only:
+                claim = await run_in_threadpool(doc_store.check_upload, doc_id, rel_path, user.id, scope=scope_obj)
+        except DocExistsError as exc:
+            # Read and drop the body: a connection closed on a client that is still sending
+            # loses the answer.
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > MAX_SIZE:
+                    break
+            raise refusal(exc)
+        except PermissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except NotImplementedError:
+            raise HTTPException(status_code=501, detail="this docstore does not support uploads")
         body = await request.body()
         if len(body) > MAX_SIZE:
             raise HTTPException(status_code=413, detail="payload too large")
@@ -814,7 +854,16 @@ def create_app(
             # Sync S3 PUT — offload so a publish (many sequential file PUTs)
             # doesn't block the event loop. This handler must stay async for
             # the request.body() await above.
-            await run_in_threadpool(doc_store.put_bundle_file, doc_id, rel_path, body, scope=scope_obj)
+            if own_only:
+                await run_in_threadpool(
+                    doc_store.put_own_file, doc_id, rel_path, body, user.id, scope=scope_obj, claim=claim
+                )
+            elif shared:
+                await run_in_threadpool(doc_store.put_file_ending_claim, doc_id, rel_path, body, scope=scope_obj)
+            else:
+                await run_in_threadpool(doc_store.put_bundle_file, doc_id, rel_path, body, scope=scope_obj)
+        except DocExistsError as exc:
+            raise refusal(exc)
         except PermissionError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except NotImplementedError:
@@ -831,8 +880,8 @@ def create_app(
         user: User = Depends(auth_module.current_user),
     ) -> dict[str, Any]:
         # Scope access is the same as for uploads (owner for user:me, members for a project).
-        # Shared docs are writable by any signed-in user, but deleting one is irreversible and
-        # bundles don't record who published them, so that is reserved for admins.
+        # Any signed-in user can add a shared doc, but deleting one is irreversible, so that is
+        # reserved for admins, its uploader's hour or not.
         if scope_obj.kind == "shared" and not user.is_admin:
             raise HTTPException(status_code=403, detail="only admins can delete shared documents")
         try:
@@ -855,7 +904,7 @@ def create_app(
     # one. `recent` stays empty until we surface per-doc updated_at;
     # the frontend hides the section when it's empty.
 
-    def _doc_entry(doc_id: str, scope: Scope, scope_label: str, scope_ref: str) -> dict[str, Any]:
+    def _doc_entry(doc_id: str, bm: Optional[BundleManifest], scope_label: str, scope_ref: str) -> dict[str, Any]:
         """Build a landing-card entry — id + scope + provenance.
 
         ``scope_label`` is the coarse card chip (shared/personal/project);
@@ -864,15 +913,11 @@ def create_app(
         (``/api/scopes/{scope_ref}/docs/{id}/...``) — non-shared docs are
         unreachable via the unscoped ``/api/docs/{id}/...`` routes.
 
-        Reads each doc's bundle manifest so the SPA can show
+        ``bm`` is the doc's bundle manifest, so the SPA can show
         published_at + git info on the card. Missing manifest (pre-v2
         bundle, S3 fetch failed, etc.) gracefully degrades to id-only.
         """
         entry: dict[str, Any] = {"id": doc_id, "scope": scope_label, "scope_ref": scope_ref}
-        try:
-            bm = doc_store.get_bundle_manifest(doc_id, scope=scope)
-        except Exception:
-            bm = None
         if bm is not None:
             entry["published_at"] = bm.published_at or bm.created_at
             entry["paradoc_version"] = bm.paradoc_version
@@ -886,13 +931,12 @@ def create_app(
         return entry
 
     def _build_scope_docs(scope: Scope, label: str, scope_ref: str, with_sizes: bool = False) -> list[dict[str, Any]]:
-        # list_doc_ids + a get_bundle_manifest per doc (+ a bundle listing per doc with sizes) --
+        # A listing + a manifest per doc (+ a bundle listing per doc with sizes) --
         # all synchronous S3. Called via run_in_threadpool from the async handlers so this fan-out
         # of blocking calls never sits on the event loop; the per-doc reads run a few at a time.
-        from concurrent.futures import ThreadPoolExecutor
-
-        def entry(doc_id: str) -> dict[str, Any]:
-            e = _doc_entry(doc_id, scope, label, scope_ref)
+        def entry(doc: tuple[str, Optional[BundleManifest]]) -> dict[str, Any]:
+            doc_id, manifest = doc
+            e = _doc_entry(doc_id, manifest, label, scope_ref)
             if with_sizes:
                 try:
                     files = doc_store.list_bundle_files(doc_id, scope=scope)
@@ -903,11 +947,8 @@ def create_app(
                     e["file_count"] = len(files)
             return e
 
-        ids = doc_store.list_doc_ids(scope)
-        if len(ids) <= 1:
-            return [entry(d) for d in ids]
-        with ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
-            return list(pool.map(entry, ids))
+        docs = doc_store.list_manifests(scope)
+        return few_at_a_time(entry, docs) if with_sizes else [entry(d) for d in docs]
 
     def _has_personal_scope(user: User) -> bool:
         # Synthetic local-dev users keep the zero UUID; their bundles

@@ -33,7 +33,7 @@ jobs:
             environment: test
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request is checked out as its merge with the base: 2 commits deep, so that the next
           # step can compare the merge with the base.
@@ -41,12 +41,13 @@ jobs:
 
       # Inside the job rather than an `on: paths:` filter, so that the job always reports a status.
       # The list names only what no Python test reads. The browser tests read the packed frontend.zip in
-      # src/paradoc, not src/frontend. README.md, LICENSE, MANIFEST.in and most of scripts/ are missing
-      # on purpose: tests read them. Everything runs on main, and whenever the comparison is not certain.
+      # src/paradoc, not src/frontend. README.md, LICENSE, MANIFEST.in, Dockerfile, deploy/ and most of
+      # scripts/ are missing on purpose: tests read them. Everything runs on main, and whenever the
+      # comparison is not certain.
       - name: Could this change affect a Python test?
         id: scope
         run: |
-          UNRELATED='^(src/frontend/|docs/|deploy/|CHANGELOG\.md$|scripts/feedstock_build\.sh$|\.github/workflows/(feedstock-package\.yml|pr-checks\.yaml|pr-review\.yaml|publish-image\.yaml|tag-on-pr-merge\.yaml)$)'
+          UNRELATED='^(src/frontend/|docs/|CHANGELOG\.md$|scripts/feedstock_build\.sh$|\.github/workflows/(feedstock-package\.yml|pr-checks\.yaml|pr-review\.yaml|publish-image\.yaml|tag-on-pr-merge\.yaml)$)'
           RUN=true
           # --no-renames: a file moved out of src/paradoc counts under its old name too.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --quiet --verify 'HEAD^2' &&
@@ -58,7 +59,7 @@ jobs:
           fi
           echo "run=$RUN" | tee -a "$GITHUB_OUTPUT"
 
-      - uses: prefix-dev/setup-pixi@v0.11.4 # https://github.com/prefix-dev/setup-pixi
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         if: steps.scope.outputs.run != 'false'
         with:
           pixi-version: v0.68.0
@@ -73,7 +74,7 @@ jobs:
       # harm: it keeps them by the digest of its bundle.
       - name: Restore tectonic's TeX files
         if: steps.scope.outputs.run != 'false'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # The folder on Linux, then on Windows; only the runner's own one exists.
           path: |
@@ -93,7 +94,7 @@ jobs:
 
       - name: Cache Playwright's browsers
         if: runner.os == 'Linux' && steps.scope.outputs.run != 'false'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
@@ -115,7 +116,7 @@ jobs:
 
       - name: Store tectonic's TeX files
         if: github.event_name == 'push'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # The same paths as above: they are part of what identifies a cache.
           path: |
@@ -127,8 +128,8 @@ jobs:
     name: Frontend unit tests and typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: prefix-dev/setup-pixi@v0.11.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: v0.68.0
           environments: frontend

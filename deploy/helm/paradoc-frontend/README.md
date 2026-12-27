@@ -27,6 +27,24 @@ paradoc-frontend:
     region: eu-north-1
 ```
 
+## User
+
+The image runs as uid and gid 10001, without privileges, and the chart makes a mounted volume writable for that
+group (`podSecurityContext`, `securityContext`). A folder mounted without the chart must be writable for it
+(`chown -R 10001:10001 <folder>`). Without root, `service.port` below 1024 may not work, depending on the cluster.
+To run as root, as before:
+
+```yaml
+paradoc-frontend:
+  podSecurityContext:
+    runAsNonRoot: false
+    runAsUser: 0
+    runAsGroup: 0
+  securityContext:
+    capabilities:
+      drop: []
+```
+
 ## Auth
 
 The default policy trusts upstream ingress headers
