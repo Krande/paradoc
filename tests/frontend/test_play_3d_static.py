@@ -120,7 +120,9 @@ def _serve_dir(directory: Path) -> tuple[str, threading.Thread, socketserver.TCP
     # Port 0 → let the OS pick a free port.
     httpd = socketserver.TCPServer(("127.0.0.1", 0), _QuietHandler)
     port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="static-bundle-http")
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True, name="static-bundle-http"
+    )
     thread.start()
     return f"http://127.0.0.1:{port}", thread, httpd
 
