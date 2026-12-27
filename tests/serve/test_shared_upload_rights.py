@@ -6,9 +6,15 @@ Any other existing document is overwritten by admins only.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import (
+    TimeoutError as StillRunning,  # its own class in Python 3.10
+)
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -484,7 +490,7 @@ def test_a_delete_during_an_upload_waits_for_the_file(app, store, monkeypatch):
         removal = pool.submit(_client(app, "admin").delete, "/api/scopes/shared/docs/doc")
         try:
             assert deleting.wait(20)
-            with pytest.raises(TimeoutError):
+            with pytest.raises(StillRunning):
                 removal.result(0.3)
         finally:
             go_on.set()
@@ -493,6 +499,127 @@ def test_a_delete_during_an_upload_waits_for_the_file(app, store, monkeypatch):
     assert _files(store, "doc") == [] and _claim(store) is None
     # The id is free: another user can take it.
     assert _put(_client(app, "two"), "doc", "manifest.json").status_code == 200
+
+
+class FileAccesses:
+    """Counts the looks at files of a document and does something before a chosen one."""
+
+    def __init__(self, monkeypatch, folder):
+        self.count, self.chosen, self.act = 0, None, None
+
+        def wrap(owner, name):
+            original = getattr(owner, name)
+
+            def counted(path, *args, **kwargs):
+                if isinstance(path, (str, pathlib.Path)) and pathlib.Path(folder) in (
+                    pathlib.Path(path),
+                    *pathlib.Path(path).parents,
+                ):
+                    number, self.count = self.count, self.count + 1
+                    if number == self.chosen:
+                        self.act()
+                return original(path, *args, **kwargs)
+
+            monkeypatch.setattr(owner, name, counted)
+
+        for name in ("stat", "lstat", "open"):
+            wrap(pathlib.Path, name)
+        wrap(os, "scandir")
+
+    def start(self, chosen=None, act=None):
+        self.count, self.chosen, self.act = 0, chosen, act
+
+
+@pytest.mark.parametrize("store", [_local_store], indirect=True, ids=["local"])
+@pytest.mark.parametrize("claimed", [True, False], ids=["claimed", "unclaimed"])
+@pytest.mark.parametrize("change", ["deleted", "refused"])
+def test_a_check_survives_a_change_before_any_look_at_a_file(store, tmp_path, monkeypatch, change, claimed):
+    """The document is deleted by another process, or Windows refuses a file for a moment."""
+    shared, owner = Scope.shared(), USERS["paradoc_one"].id
+    folder = tmp_path / "store" / "shared" / "doc"
+    source = tmp_path / "source"
+    (source / "files" / "sub").mkdir(parents=True)
+    (source / "files" / "sub" / "a.txt").write_bytes(b"a")
+    claim = json.dumps({"owner": owner, "started_at": time.time()}).encode()
+    if claimed:
+        (source / CLAIM).write_bytes(claim)
+    folder.parent.mkdir(parents=True)
+
+    def refuse():
+        raise PermissionError(13, "Access is denied")
+
+    accesses = FileAccesses(monkeypatch, folder)
+
+    def check(chosen=None):
+        accesses.start()
+        shutil.rmtree(folder, ignore_errors=True)
+        shutil.copytree(source, folder)
+        accesses.start(chosen, refuse if change == "refused" else lambda: shutil.rmtree(folder))
+        try:
+            return store.check_upload("doc", "files/sub/b.txt", owner, scope=shared)
+        except base.DocExistsError:
+            return "exists"
+
+    expected = claim if claimed else "exists"
+    assert check() == expected
+    calls = accesses.count
+    assert calls > 3
+    for number in range(calls):
+        found = check(number)
+        assert found == expected or (change == "deleted" and found is None), f"look {number} of {calls}"
+
+
+@pytest.mark.parametrize("store", [_local_store], indirect=True, ids=["local"])
+def test_a_document_deleted_by_another_process_has_no_claim_to_end(app, store, tmp_path, monkeypatch):
+    _publish(_client(app, "one"))
+    read = store._read_upload_claim
+
+    def read_then_deleted(*args):
+        raw = read(*args)
+        shutil.rmtree(tmp_path / "store" / "shared" / "doc")
+        return raw
+
+    monkeypatch.setattr(store, "_read_upload_claim", read_then_deleted)
+    assert _put(_client(app, "admin"), "doc", "files/a.txt").status_code == 200
+    assert _files(store, "doc") == ["files/a.txt"] and _claim(store) is None
+
+
+def test_an_upload_during_a_delete_waits_for_its_end(app, store, monkeypatch):
+    """A document whose claim is deleted, but not yet all its files, is not taken for a finished one."""
+    _publish(_client(app, "one"))
+    half, go_on, looked = threading.Event(), threading.Event(), threading.Event()
+    delete, has_files = store.delete_doc, store._has_files
+
+    def slow_delete(doc_id, *, scope):
+        with base._upload_lock(doc_id):
+            if isinstance(store, LocalDocStore):
+                (store.root / "shared" / doc_id / CLAIM).unlink()
+            else:
+                store._store.delete(f"shared/{doc_id}/{CLAIM}")
+            half.set()
+            assert go_on.wait(20)
+            return delete(doc_id, scope=scope)
+
+    def seen_look(*args):
+        found = has_files(*args)
+        looked.set()
+        return found
+
+    monkeypatch.setattr(store, "delete_doc", slow_delete)
+    monkeypatch.setattr(store, "_has_files", seen_look)
+    with ThreadPoolExecutor(2) as pool:
+        removal = pool.submit(_client(app, "admin").delete, "/api/scopes/shared/docs/doc")
+        try:
+            assert half.wait(20)
+            upload = pool.submit(_put, _client(app, "two"), "doc", "manifest.json")
+            assert looked.wait(20)
+            with pytest.raises(StillRunning):
+                upload.result(0.3)
+        finally:
+            go_on.set()
+        assert removal.result(20).status_code == 200
+        assert upload.result(20).status_code == 200
+    assert _files(store, "doc") == ["manifest.json"]
 
 
 @pytest.mark.parametrize(

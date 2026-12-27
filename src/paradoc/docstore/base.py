@@ -19,9 +19,10 @@ import json
 import threading
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional, Sequence, TypeVar
 
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
@@ -29,6 +30,18 @@ from .scope import Scope
 
 if TYPE_CHECKING:
     from .manifest import BundleManifest
+
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def few_at_a_time(action: Callable[[_T], _R], items: Sequence[_T]) -> list[_R]:
+    """``action`` of each item, in order; up to eight run at once, as each may wait for a remote storage."""
+    if len(items) <= 1:
+        return [action(item) for item in items]
+    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+        return list(pool.map(action, items))
 
 
 def _default_shared_scope() -> Scope:
@@ -152,7 +165,25 @@ class DocStore(ABC):
 
     @abstractmethod
     def list_doc_ids(self, scope: Optional["Scope"] = None) -> list[str]:
-        """All doc IDs the store can serve within ``scope``."""
+        """All doc IDs the store can serve within ``scope``.
+
+        A document whose manifest can't be read is left out, with a warning in the log, and does not
+        keep the others from being listed.
+        """
+
+    def list_manifests(self, scope: Optional["Scope"] = None) -> list[tuple[str, Optional["BundleManifest"]]]:
+        """The documents of :meth:`list_doc_ids`, each with its manifest, or None where there is none.
+
+        For a store that reads the manifests to list the documents, this saves reading them twice.
+        """
+
+        def read(doc_id: str):
+            try:
+                return doc_id, self.get_bundle_manifest(doc_id, scope=scope)
+            except Exception:
+                return doc_id, None
+
+        return few_at_a_time(read, self.list_doc_ids(scope))
 
     def list_bundle_files(self, doc_id: str, *, scope: Optional["Scope"] = None) -> list[BundleFileEntry]:
         """Enumerate every file inside the doc's bundle directory.
@@ -231,10 +262,14 @@ class DocStore(ABC):
         if raw is None:
             if not self._has_files(doc_id, scope):
                 return None
-            # A claim is stored before the first file: a parallel request may have stored both since the look above.
-            raw = self._read_upload_claim(doc_id, scope)
-            if raw is None:
-                raise DocExistsError(doc_id)
+            # A parallel request may have stored the claim and the first file since the look above, or be deleting
+            # the document, claim first: look again when it is done.
+            with _upload_lock(doc_id):
+                raw = self._read_upload_claim(doc_id, scope)
+                if raw is None:
+                    if not self._has_files(doc_id, scope):
+                        return None
+                    raise DocExistsError(doc_id)
         try:
             claim = json.loads(raw)
             valid = claim["owner"] == owner and time.time() - claim["started_at"] < UPLOAD_CLAIM_TTL_S
