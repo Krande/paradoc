@@ -34,8 +34,18 @@ from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from ._databases import OpenDatabases, read_attempts
-from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
-from .manifest import BundleManifest
+from .base import (
+    UPLOAD_CLAIM_FILE,
+    DocExistsError,
+    DocStore,
+    ThreadedChunks,
+    _default_shared_scope,
+    _upload_lock,
+    check_doc_id,
+    few_at_a_time,
+    is_claim_path,
+)
+from .manifest import BundleManifest, UnreadableManifests
 
 if TYPE_CHECKING:
     from .scope import Scope
@@ -44,6 +54,8 @@ _T = TypeVar("_T")
 
 # An unfinished download this old was left behind by a process that ended.
 _ABANDONED_AFTER_S = 3600
+
+_MAX_KEY_BYTES = 1024
 
 
 def _remove_file(path: Path) -> None:
@@ -95,6 +107,7 @@ class S3DocStore(DocStore):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._store = self._build_store()
         self._databases = OpenDatabases(on_replaced=_remove_file)
+        self._unreadable = UnreadableManifests()
         # One download of a database at a time; docs share the locks, so their number stays fixed.
         self._download_locks = tuple(threading.Lock() for _ in range(64))
 
@@ -153,7 +166,33 @@ class S3DocStore(DocStore):
     # ---------------- DocStore interface ----------------
 
     def list_doc_ids(self, scope: Optional["Scope"] = None) -> list[str]:
+        return [doc_id for doc_id, _ in self.list_manifests(scope)]
+
+    def list_manifests(self, scope: Optional["Scope"] = None) -> list[tuple[str, Optional[BundleManifest]]]:
+        """Costs one GET request a document: a listing doesn't tell whether a manifest can be read.
+
+        A document without a manifest, or whose manifest the storage doesn't return now, is listed.
+        """
         s = scope if scope is not None else _default_shared_scope()
+        errors: dict[str, Exception] = {}
+
+        def read(doc_id: str) -> Optional[BundleManifest]:
+            try:
+                raw = self._fetch_object(self._key(doc_id, s, "manifest.json"))
+                return None if raw is None else BundleManifest(**json.loads(raw))
+            except PermissionError:
+                return None  # a name that is not allowed as a doc_id
+            except Exception as exc:
+                errors[doc_id] = exc
+                return None
+
+        doc_ids = self._list_stored_ids(s)
+        manifests = few_at_a_time(read, doc_ids)
+        self._unreadable.report(self._scope_prefix(s), errors)
+        return [(d, manifest) for d, manifest in zip(doc_ids, manifests) if d not in errors]
+
+    def _list_stored_ids(self, s: "Scope") -> list[str]:
+        """The names directly below the scope's prefix, whatever is stored there."""
         # Prefer `list_with_delimiter` so we get the per-doc subdirectories
         # back as `common_prefixes` directly, instead of paginating every
         # object in the bucket and reducing to first-segments. Trailing
@@ -337,7 +376,7 @@ class S3DocStore(DocStore):
                     if not key.startswith(bundle_prefix):
                         continue
                     rel = key[strip:]
-                    if not rel:
+                    if not rel or rel == UPLOAD_CLAIM_FILE:
                         continue
                     size = entry.get("size", 0) if isinstance(entry, dict) else int(getattr(entry, "size", 0))
                     ctype, _ = mimetypes.guess_type(rel)
@@ -383,7 +422,7 @@ class S3DocStore(DocStore):
         # bucket. No `files/` prefix here: posters live under
         # `<bundle>/assets/3d/`.
         clean = image_path.replace("\\", "/").strip("/")
-        if not clean or ".." in clean.split("/"):
+        if not clean or ".." in clean.split("/") or is_claim_path(clean):
             return None
         return self._fetch_object(self._key(doc_id, s, *clean.split("/")))
 
@@ -427,14 +466,56 @@ class S3DocStore(DocStore):
         check_doc_id(doc_id)
         # Trailing slash: `docs/foo/` must not also match `docs/foobar/...`.
         prefix = self._doc_prefix(doc_id, s) + "/"
+        with _upload_lock(doc_id):
+            keys = [obj["path"] for batch in _obstore.list(self._store, prefix=prefix) for obj in batch]
+            if keys:
+                _obstore.delete(self._store, keys)
+            # The local copy of the database is of no use any more.
+            folder = self.cache_dir / s.prefix() / doc_id
+            self._databases.forget(str(folder))
+            shutil.rmtree(folder, ignore_errors=True)
+            return len([key for key in keys if key != prefix + UPLOAD_CLAIM_FILE] or keys)
+
+    def _upload_target(self, doc_id: str, rel_path: str, scope: "Scope") -> str:
+        check_doc_id(doc_id)
+        clean = rel_path.replace("\\", "/").strip("/")
+        if any(part in ("", ".", "..") for part in clean.split("/")):
+            raise PermissionError(f"invalid rel_path: {rel_path!r}")
+        if is_claim_path(clean):
+            raise PermissionError(f"rel_path {rel_path!r} is reserved")
+        key = self._key(doc_id, scope, *clean.split("/"))
+        # obstore takes no ASCII control character, S3 no longer key.
+        if any(ord(c) < 32 or ord(c) == 127 for c in doc_id + clean) or len(key.encode()) > _MAX_KEY_BYTES:
+            raise PermissionError(f"{doc_id!r} with rel_path {rel_path!r} is no valid object key")
+        return key
+
+    def _has_files(self, doc_id: str, scope: "Scope") -> bool:
+        import obstore as _obstore
+
+        return any(len(batch) > 0 for batch in _obstore.list(self._store, prefix=self._key(doc_id, scope) + "/"))
+
+    def _read_upload_claim(self, doc_id: str, scope: "Scope") -> Optional[bytes]:
+        try:
+            return bytes(self._store.get(self._key(doc_id, scope, UPLOAD_CLAIM_FILE)).bytes())
+        except FileNotFoundError:
+            return None
+
+    def _write_upload_claim(self, doc_id: str, data: bytes, scope: "Scope", *, create: bool) -> None:
+        import obstore as _obstore
+
+        key = self._key(doc_id, scope, UPLOAD_CLAIM_FILE)
+        try:
+            _obstore.put(self._store, key, data, mode="create" if create else "overwrite")
+        except _obstore.exceptions.AlreadyExistsError as exc:
+            raise DocExistsError(doc_id) from exc
+
+    def _undo_first_upload(self, doc_id: str, rel_path: str, scope: "Scope") -> None:
+        import obstore as _obstore
+
+        prefix = self._key(doc_id, scope) + "/"
         keys = [obj["path"] for batch in _obstore.list(self._store, prefix=prefix) for obj in batch]
-        if keys:
+        if set(keys) <= {self._upload_target(doc_id, rel_path, scope), prefix + UPLOAD_CLAIM_FILE}:
             _obstore.delete(self._store, keys)
-        # The local copy of the database is of no use any more.
-        folder = self.cache_dir / s.prefix() / doc_id
-        self._databases.forget(str(folder))
-        shutil.rmtree(folder, ignore_errors=True)
-        return len(keys)
 
     def put_bundle_file(
         self,
@@ -447,10 +528,7 @@ class S3DocStore(DocStore):
         import obstore as _obstore
 
         s = scope if scope is not None else _default_shared_scope()
-        clean = rel_path.replace("\\", "/").strip("/")
-        if not clean or ".." in clean.split("/"):
-            raise PermissionError(f"invalid rel_path: {rel_path!r}")
-        key = self._key(doc_id, s, *clean.split("/"))
+        key = self._upload_target(doc_id, rel_path, s)
         _obstore.put(self._store, key, data)
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[BundleManifest]:
@@ -532,6 +610,8 @@ class S3DocStore(DocStore):
             meta = self.get_three_d_meta(doc_id, key, scope=s)
             if meta is None:
                 raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
+            if ".." in meta.glb_path.split("/") or is_claim_path(meta.glb_path):
+                raise PermissionError(f"3D asset path is not a bundle file: {meta.glb_path!r}")
             s3_key = self._key(doc_id, s, *meta.glb_path.split("/"))
 
             def _chunks():
