@@ -6,7 +6,7 @@ import sys
 import types
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from paradoc.camera import BUILTIN_PRESETS
 from paradoc.figure_sources.filters.cad_model_file import CADModelFileFilter
@@ -41,11 +41,15 @@ def fake_ada(monkeypatch):
     return calls
 
 
-def _spec(tmp_path, camera_pos):
+def _spec(tmp_path, camera_pos, renderer="pygfx"):
     step = tmp_path / "part.step"
     step.write_text("ISO-10303-21;")
     return CADModelFile(
-        figure_source="cad_model_file", figure_title="Part", source_inp=str(step), camera_pos=camera_pos
+        figure_source="cad_model_file",
+        figure_title="Part",
+        source_inp=str(step),
+        camera_pos=camera_pos,
+        renderer=renderer,
     )
 
 
@@ -73,3 +77,42 @@ def test_unknown_preset_is_an_error_naming_the_valid_ones(tmp_path, fake_ada):
     assert "isometric" in msg
     assert all(name in msg for name in BUILTIN_PRESETS)
     assert fake_ada == []  # nothing was rendered
+
+
+def _viewer_picture(*, background, model):
+    """A screenshot of the viewer: its buttons in the top left corner, with or without a model."""
+    image = Image.new("RGBA", (640, 480), background)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((6, 6, 38, 38), fill="blue")
+    draw.rectangle((44, 6, 76, 38), fill="blue")
+    if model:  # an open frame: nothing in the very middle of the picture
+        draw.rectangle((150, 90, 490, 390), outline="grey", width=3)
+    return image
+
+
+@pytest.fixture
+def chromium_picture(monkeypatch, fake_ada):
+    """Sets the picture that the stand-in's chromium renderer returns."""
+    module = types.ModuleType("ada.visit.rendering.chromium_offscreen_utils")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def use(image):
+        module.glb_to_image_via_browser = lambda glb, *, embed_bundle=None, preset=None: image
+
+    return use
+
+
+@pytest.mark.parametrize("background", ["white", "black"])
+def test_chromium_picture_without_the_model_is_an_error(tmp_path, chromium_picture, background):
+    chromium_picture(_viewer_picture(background=background, model=False))
+    flt = CADModelFileFilter(bundle_root=tmp_path / "bundle", doc_root=tmp_path)
+    with pytest.raises(RuntimeError, match="without the model"):
+        flt.render(_spec(tmp_path, "iso_3", "chromium"), key="k")
+    assert not (tmp_path / "bundle" / "assets" / "3d" / "k.png").exists()
+
+
+def test_chromium_picture_with_a_model_is_the_poster(tmp_path, chromium_picture):
+    chromium_picture(_viewer_picture(background="white", model=True))
+    flt = CADModelFileFilter(bundle_root=tmp_path / "bundle", doc_root=tmp_path)
+    flt.render(_spec(tmp_path, "iso_3", "chromium"), key="k")
+    assert (tmp_path / "bundle" / "assets" / "3d" / "k.png").is_file()
