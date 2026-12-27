@@ -1045,8 +1045,8 @@ def test_publish_command_shows_why_an_overwrite_is_refused(app, store, server_ur
     assert "another document id" in res.output
     assert _files(store, "doc") == before
 
-    # The refusal arrives also when the refused file is a large one.
+    # The refusal arrives also when the refused file is a large one, and over the size limit.
     with pytest.raises(typer.Exit):
         publish_module._put(
-            f"{server_url}/api/scopes/shared/docs/doc/bundle/assets/big.bin", "paradoc_two", b"y" * 8_000_000
+            f"{server_url}/api/scopes/shared/docs/doc/bundle/assets/big.bin", "paradoc_two", b"y" * 30_000_000
         )

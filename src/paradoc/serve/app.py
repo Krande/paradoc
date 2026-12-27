@@ -177,6 +177,7 @@ def create_app(
     # returns the synthetic local-dev principal so dev paths stay
     # untouched.
     from . import auth as auth_module
+    from .body import MAX_FILE_SIZE, MAX_JSON_SIZE, MB, drop_body, read_body
 
     auth_module.install(app)
     app.add_middleware(DocumentFileHeaders)
@@ -222,6 +223,10 @@ def create_app(
             payload["authEnabled"] = False
         body = "window.__PARADOC_CONFIG__ = " + json.dumps(payload) + ";\n"
         return Response(content=body, media_type="application/javascript")
+
+    async def _read_json(request: Request) -> Any:
+        too_large = f"the request body is too large: at most {MAX_JSON_SIZE // 1024} kB"
+        return json.loads(await read_body(request, MAX_JSON_SIZE, too_large))
 
     # ── Authenticated endpoints ──────────────────────────────────────
 
@@ -278,7 +283,7 @@ def create_app(
                 status_code=403,
                 detail="cannot issue tokens for the local-dev user",
             )
-        body = await request.json()
+        body = await _read_json(request)
         name = str(body.get("name") or "").strip()
         if not name:
             raise HTTPException(status_code=400, detail="name required")
@@ -809,10 +814,6 @@ def create_app(
         scope_obj: Scope = Depends(_scope_dep),
         user: User = Depends(auth_module.current_user),
     ):
-        # 8 MB cap on a single file — large GLBs already chunk via the
-        # bundle structure, the 3D viewer streams from the glb route.
-        # Anything bigger is almost certainly a wrong-source-tree upload.
-        MAX_SIZE = 8 * 1024 * 1024
         shared = scope_obj.kind == "shared"
         own_only = shared and not user.is_admin
 
@@ -835,25 +836,22 @@ def create_app(
             if own_only:
                 claim = await run_in_threadpool(doc_store.check_upload, doc_id, rel_path, user.id, scope=scope_obj)
         except DocExistsError as exc:
-            # Read and drop the body: a connection closed on a client that is still sending
-            # loses the answer.
-            received = 0
-            async for chunk in request.stream():
-                received += len(chunk)
-                if received > MAX_SIZE:
-                    break
+            await drop_body(request)
             raise refusal(exc)
         except PermissionError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except NotImplementedError:
             raise HTTPException(status_code=501, detail="this docstore does not support uploads")
-        body = await request.body()
-        if len(body) > MAX_SIZE:
-            raise HTTPException(status_code=413, detail="payload too large")
+        body = await read_body(
+            request,
+            MAX_FILE_SIZE,
+            f"{rel_path!r} is too large: a file may have at most {MAX_FILE_SIZE // MB} MB. "
+            "Make the file smaller and publish again.",
+        )
         try:
             # Sync S3 PUT — offload so a publish (many sequential file PUTs)
             # doesn't block the event loop. This handler must stay async for
-            # the request.body() await above.
+            # the read_body() await above.
             if own_only:
                 await run_in_threadpool(
                     doc_store.put_own_file, doc_id, rel_path, body, user.id, scope=scope_obj, claim=claim
@@ -1096,7 +1094,7 @@ def create_app(
         user: User = Depends(auth_module.current_user),
     ) -> JSONResponse:
         pool = _require_pool(request)
-        body = await request.json()
+        body = await _read_json(request)
         slug = (body.get("slug") or "").strip()
         name = (body.get("name") or "").strip()
         if not slug or not name:
@@ -1133,7 +1131,7 @@ def create_app(
         """
         pool = _require_pool(request)
         pid = _validate_uuid(project_id, "project_id")
-        body = await request.json()
+        body = await _read_json(request)
         name = body.get("name")
         if name is not None:
             name = str(name).strip()
@@ -1193,7 +1191,7 @@ def create_app(
         """
         pool = _require_pool(request)
         pid = _validate_uuid(project_id, "project_id")
-        body = await request.json()
+        body = await _read_json(request)
         user_id = (body.get("user_id") or "").strip()
         role = (body.get("role") or "member").strip() or "member"
         if not user_id:
