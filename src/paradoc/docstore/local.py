@@ -25,6 +25,7 @@ implicitly serves ``Scope.shared()``; non-shared scopes return
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import time
@@ -37,13 +38,15 @@ from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from ._databases import FileVersion, OpenDatabases, read_attempts
 from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
-from .manifest import read_manifest
+from .manifest import UnreadableManifests, read_manifest
 
 if TYPE_CHECKING:
     from .manifest import BundleManifest
     from .scope import Scope
 
 _T = TypeVar("_T")
+
+_logger = logging.getLogger(__name__)
 
 # Windows refuses to replace or remove a file that is open. An idle connection would keep every other
 # process from doing so, for as long as this one runs.
@@ -57,7 +60,11 @@ def _without_prefix(path: str) -> str:
     return path[4:] if re.match(r"\\\\\?\\[A-Za-z]:\\", path) else path
 
 
-def _resolve(path: Path) -> Path:
+# How often a path is looked up until two results in a row agree.
+_LOOKS = 5
+
+
+def _look_up(path: Path) -> Path:
     r"""``path.resolve()``, without a ``\\?\`` prefix that ``path`` did not have.
 
     On Windows the result keeps that prefix when the file disappears meanwhile, and is then no longer
@@ -65,6 +72,31 @@ def _resolve(path: Path) -> Path:
     """
     resolved = path.resolve()
     return resolved if str(path).startswith("\\\\?\\") else Path(_without_prefix(str(resolved)))
+
+
+def _resolve(path: Path) -> Path:
+    r"""Where ``path`` leads, links followed, also while it is being deleted or replaced.
+
+    Windows opens the file or folder and asks for the name of what it opened. When that is deleted or
+    replaced in between, NTFS has already moved it to a name of its own, and the result is for instance
+    ``C:\$Extend\$Deleted\000500000000B318``. The next look finds the path itself again, or nothing
+    there. So a result that differs from ``path`` counts once a second look confirms it, as it does for
+    a link. A path without links takes one look.
+    """
+    asked = os.path.normcase(os.path.abspath(str(path)))
+    resolved = _look_up(path)
+    for _ in range(_LOOKS - 1):
+        if os.path.normcase(str(resolved)) == asked:
+            break
+        previous, resolved = resolved, _look_up(path)
+        if resolved == previous:
+            break
+    return resolved
+
+
+def _log_refused(path: Path, root: Path) -> None:
+    """Say where a refused path leads: the error, which a client may see, only says what was asked for."""
+    _logger.warning("refused a path that leads to %r, which is not inside %r", str(path), str(root))
 
 
 def _when_allowed(action: Callable[[], _T]) -> _T:
@@ -80,6 +112,14 @@ def _when_allowed(action: Callable[[], _T]) -> _T:
     return action()
 
 
+def _read_file(path: Path) -> Optional[bytes]:
+    """The content of the file, or None when there is none, also when it is deleted just before the read."""
+    try:
+        return _when_allowed(path.read_bytes) if _when_allowed(path.is_file) else None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 class LocalDocStore(DocStore):
     """Filesystem-backed doc store. Scope-aware in multi-doc mode."""
 
@@ -87,6 +127,7 @@ class LocalDocStore(DocStore):
         self.root = _resolve(Path(root))
         self.db_filename = db_filename
         self._databases = OpenDatabases()
+        self._unreadable = UnreadableManifests()
 
     # ---------------- doc layout helpers ----------------
 
@@ -110,6 +151,7 @@ class LocalDocStore(DocStore):
         prefix_parts = scope.prefix().split("/")
         out = _resolve(self.root.joinpath(*prefix_parts))
         if not out.is_relative_to(self.root):
+            _log_refused(out, self.root)
             raise PermissionError(f"scope {scope!r} escapes the doc root")
         return out
 
@@ -126,6 +168,7 @@ class LocalDocStore(DocStore):
         scope_root = self._scope_root(scope)
         candidate = _resolve(scope_root / doc_id)
         if not candidate.is_relative_to(scope_root):
+            _log_refused(candidate, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes the scope root")
         if not _when_allowed(candidate.exists):
             raise FileNotFoundError(f"unknown doc_id: {doc_id!r}")
@@ -182,19 +225,26 @@ class LocalDocStore(DocStore):
             if s.kind != "shared":
                 return []
             try:
-                return [read_manifest(self.root).doc_id]
+                doc_ids, errors = [_when_allowed(lambda: read_manifest(self.root)).doc_id], {}
             except FileNotFoundError:
-                return [self.root.name]
+                doc_ids, errors = [self.root.name], {}
+            except Exception as exc:
+                doc_ids, errors = [self.root.name], {self.root.name: exc}
+            self._unreadable.report(str(self.root), errors, "it is listed under the name of its folder")
+            return doc_ids
         scope_root = self._scope_root(s)
         if not scope_root.is_dir():
             return []
         out: list[str] = []
+        errors: dict[str, Exception] = {}
         for entry in sorted(scope_root.iterdir()):
-            if entry.is_dir() and (entry / "manifest.json").exists():
-                try:
-                    out.append(read_manifest(entry).doc_id)
-                except FileNotFoundError:
-                    continue
+            try:
+                out.append(_when_allowed(lambda: read_manifest(entry)).doc_id)
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # no document, or deleted meanwhile
+            except Exception as exc:  # broken, or only half written yet
+                errors[entry.name] = exc
+        self._unreadable.report(str(scope_root), errors)
         return out
 
     def get_file_bytes(
@@ -217,9 +267,11 @@ class LocalDocStore(DocStore):
             root = _resolve(bundle / subdir)
             candidate = _resolve(root / rel_path)
             if not candidate.is_relative_to(root):
+                _log_refused(candidate, root)
                 continue
-            if candidate.is_file():
-                return candidate.read_bytes()
+            data = _read_file(candidate)
+            if data is not None:
+                return data
         return None
 
     def put_bundle_file(
@@ -238,9 +290,11 @@ class LocalDocStore(DocStore):
         scope_root = self._scope_root(s)
         bundle_root = _resolve(scope_root / doc_id)
         if not bundle_root.is_relative_to(scope_root):
+            _log_refused(bundle_root, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
         target = _resolve(bundle_root / rel_path)
         if not target.is_relative_to(bundle_root):
+            _log_refused(target, bundle_root)
             raise PermissionError(f"rel_path {rel_path!r} escapes bundle root")
         target.parent.mkdir(parents=True, exist_ok=True)
         if target == _resolve(bundle_root / self.db_filename):
@@ -264,6 +318,7 @@ class LocalDocStore(DocStore):
         scope_root = self._scope_root(s)
         bundle_root = _resolve(scope_root / doc_id)
         if bundle_root == scope_root or not bundle_root.is_relative_to(scope_root):
+            _log_refused(bundle_root, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
         if not bundle_root.is_dir():
             return 0
@@ -321,14 +376,15 @@ class LocalDocStore(DocStore):
         except (FileNotFoundError, PermissionError):
             return []
         out: list[BundleFileEntry] = []
-        for path in sorted(bundle.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(bundle).as_posix()
+        # `os.walk` passes over a folder that is deleted meanwhile; `rglob` of Python 3.10 raises an error.
+        for path in sorted(Path(folder, name) for folder, _, names in os.walk(bundle) for name in names):
             try:
+                if not path.is_file():
+                    continue
                 size = path.stat().st_size
             except OSError:
                 continue
+            rel = path.relative_to(bundle).as_posix()
             ctype, _ = mimetypes.guess_type(rel)
             out.append(BundleFileEntry(rel_path=rel, size=size, content_type=ctype or ""))
         return out
@@ -354,10 +410,9 @@ class LocalDocStore(DocStore):
         artefact_root = _resolve(bundle / "assets" / "3d" / key)
         candidate = _resolve(artefact_root / clean)
         if not candidate.is_relative_to(artefact_root):
+            _log_refused(candidate, artefact_root)
             return None
-        if not candidate.is_file():
-            return None
-        return candidate.read_bytes()
+        return _read_file(candidate)
 
     def get_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
         s = scope if scope is not None else _default_shared_scope()
@@ -377,10 +432,9 @@ class LocalDocStore(DocStore):
         candidate = _resolve(bundle / image_path)
         bundle = _resolve(bundle)
         if not candidate.is_relative_to(bundle):
+            _log_refused(candidate, bundle)
             return None
-        if not candidate.is_file():
-            return None
-        return candidate.read_bytes()
+        return _read_file(candidate)
 
     def get_static_manifest_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
         return self._read_static(doc_id, "manifest.json", scope)
@@ -421,14 +475,13 @@ class LocalDocStore(DocStore):
             return None
         path = _resolve(bundle / "assets" / "presets.json")
         if not path.is_relative_to(bundle):
+            _log_refused(path, bundle)
             raise PermissionError("presets path escapes bundle")
-        if not path.is_file():
-            return None
-        return path.read_bytes()
+        return _read_file(path)
 
     def _read_static(self, doc_id: str, rel: str, scope: Optional["Scope"]) -> Optional[bytes]:
         path = self._static_path(doc_id, rel, scope)
-        return None if path is None else path.read_bytes()
+        return None if path is None else _read_file(path)
 
     def _static_path(self, doc_id: str, rel: str, scope: Optional["Scope"]) -> Optional[Path]:
         s = scope if scope is not None else _default_shared_scope()
@@ -438,8 +491,9 @@ class LocalDocStore(DocStore):
             return None
         path = _resolve(bundle / "static" / rel)
         if not path.is_relative_to(_resolve(bundle / "static")):
+            _log_refused(path, bundle / "static")
             raise PermissionError(f"static path escapes bundle: {rel!r}")
-        return path if path.is_file() else None
+        return path if _when_allowed(path.is_file) else None
 
     async def open_binary(
         self,
@@ -460,10 +514,11 @@ class LocalDocStore(DocStore):
             # `glb_path` is bundle-relative — enforce that here too.
             full_path = _resolve(bundle / meta.glb_path)
             if not full_path.is_relative_to(bundle):
+                _log_refused(full_path, bundle)
                 raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
-            if not full_path.exists():
+            if not _when_allowed(full_path.exists):
                 raise FileNotFoundError(f"3D asset file missing on disk: {full_path}")
-            return full_path.open("rb")
+            return _when_allowed(lambda: full_path.open("rb"))
 
         fh = await asyncio.to_thread(_open)
         return ThreadedChunks(lambda: fh.read(chunk_size), fh.close)
