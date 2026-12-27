@@ -303,6 +303,12 @@ def dev(
         "--ws-port",
         help="WebSocket port for reload signals. Default: --port + 1 (or OS-assigned if busy).",
     ),
+    host: str = typer.Option(
+        "localhost",
+        "--host",
+        help="Name or address to listen on. The default is this computer only; any other one, such as 0.0.0.0 for "
+        "all its addresses, lets everyone on the network read the built document and its folder.",
+    ),
     work_dir: Optional[Path] = typer.Option(None, "--work-dir"),
     no_cache: bool = typer.Option(False, "--no-cache"),
     debounce_ms: int = typer.Option(300, "--debounce-ms", help="Coalesce filesystem events within this window."),
@@ -331,6 +337,7 @@ def dev(
                 doc_root,
                 port=port,
                 ws_port=ws_port,
+                host=host,
                 profile=profile,
                 no_cache=no_cache,
                 work_dir=work_dir,

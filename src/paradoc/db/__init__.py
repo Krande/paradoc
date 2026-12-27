@@ -43,7 +43,7 @@ _LAZY_UTILS = {
     "table_data_to_dataframe",
 }
 
-__all__ = [
+__all__ = [  # noqa: PLE0604 - ruff cannot follow the starred names below, which are all strings
     "DbManager",
     "TableData",
     "TableColumn",
