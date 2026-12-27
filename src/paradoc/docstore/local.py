@@ -25,19 +25,31 @@ implicitly serves ``Scope.shared()``; non-shared scopes return
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import re
+import stat
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional, TypeVar
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Iterator, Optional, TypeVar
 
 from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from ._databases import FileVersion, OpenDatabases, read_attempts
-from .base import DocStore, ThreadedChunks, _default_shared_scope, check_doc_id
+from .base import (
+    UPLOAD_CLAIM_FILE,
+    DocExistsError,
+    DocStore,
+    ThreadedChunks,
+    _default_shared_scope,
+    _upload_lock,
+    check_doc_id,
+    is_claim_path,
+)
 from .manifest import UnreadableManifests, read_manifest
 
 if TYPE_CHECKING:
@@ -170,7 +182,7 @@ class LocalDocStore(DocStore):
         if not candidate.is_relative_to(scope_root):
             _log_refused(candidate, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes the scope root")
-        if not _when_allowed(candidate.exists):
+        if candidate == scope_root or not _when_allowed(candidate.exists):
             raise FileNotFoundError(f"unknown doc_id: {doc_id!r}")
         return candidate
 
@@ -274,6 +286,145 @@ class LocalDocStore(DocStore):
                 return data
         return None
 
+    def _upload_dir(self, doc_id: str, scope: "Scope") -> Path:
+        """The bundle folder an upload goes to, with traversal protection."""
+        check_doc_id(doc_id)
+        if "\0" in doc_id:
+            raise PermissionError(f"doc_id {doc_id!r} has a NUL character")
+        # Single-doc deployments shouldn't be uploaded into via the
+        # CLI; the file layout has no per-doc subdirectory.
+        if self._is_single_doc():
+            raise PermissionError("uploads not supported on single-doc deployments")
+        scope_root = self._scope_root(scope)
+        bundle_root = _resolve(scope_root / doc_id)
+        if bundle_root == scope_root or not bundle_root.is_relative_to(scope_root):
+            _log_refused(bundle_root, scope_root)
+            raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
+        return bundle_root
+
+    @staticmethod
+    def _is_claim(bundle: Path, path: Path) -> bool:
+        """Whether a resolved path inside the bundle is its claim file, under whatever name."""
+        if is_claim_path(path.relative_to(bundle).as_posix()):
+            return True
+        try:
+            return _when_allowed(lambda: path.samefile(bundle / UPLOAD_CLAIM_FILE))
+        except PermissionError:
+            return True  # nothing says that it is another file
+        except OSError:
+            return False
+
+    def _upload_target(self, doc_id: str, rel_path: str, scope: "Scope") -> Path:
+        bundle_root = self._upload_dir(doc_id, scope)
+        if "\0" in rel_path:
+            raise PermissionError(f"rel_path {rel_path!r} has a NUL character")
+        target = _resolve(bundle_root / rel_path)
+        if not target.is_relative_to(bundle_root):
+            _log_refused(target, bundle_root)
+            raise PermissionError(f"rel_path {rel_path!r} escapes bundle root")
+        if self._is_claim(bundle_root, target):
+            raise PermissionError(f"rel_path {rel_path!r} is reserved")
+        problem = _when_allowed(lambda: self._why_not_a_file(bundle_root, target))
+        if problem is not None:
+            raise PermissionError(f"rel_path {rel_path!r} {problem}")
+        return target
+
+    @staticmethod
+    def _why_not_a_file(bundle: Path, target: Path) -> Optional[str]:
+        """Why no file can be stored at this resolved path in the bundle; None when nothing speaks against it."""
+
+        def mode(path: Path) -> int:
+            # One look at each path: between two it may be deleted.
+            try:
+                return path.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                return 0
+
+        folders = [target, *target.parents]
+        folders = folders[1 : folders.index(bundle) + 1]
+        existing = bundle.parent
+        while not existing.exists():
+            existing = existing.parent
+        try:
+            # Each name on its own, in a folder that exists: below a missing one a name is not looked at.
+            for path in (*(existing / name for name in target.relative_to(bundle.parent).parts), target):
+                try:
+                    path.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+            if target == bundle or stat.S_ISDIR(mode(target)):
+                return "names a folder"
+            if any(found and not stat.S_ISDIR(found) for found in map(mode, folders)):
+                return "leads through a file"
+        except OSError as exc:
+            if exc.errno not in (errno.ENAMETOOLONG, errno.EINVAL):
+                raise
+            return "is no name for a file here"
+        return None
+
+    @staticmethod
+    def _files_in(bundle: Path) -> Iterator[Path]:
+        """The files of the bundle, without those deleted meanwhile. A folder that can't be read is an error."""
+
+        def failed(exc: OSError) -> None:
+            if not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                raise exc
+
+        for folder, _, names in os.walk(bundle, onerror=failed):
+            yield from (path for path in (Path(folder, name) for name in names) if path.is_file())
+
+    def _has_files(self, doc_id: str, scope: "Scope") -> bool:
+        bundle = self._upload_dir(doc_id, scope)
+        return _when_allowed(lambda: any(True for _ in self._files_in(bundle)))
+
+    def _read_upload_claim(self, doc_id: str, scope: "Scope") -> Optional[bytes]:
+        path = self._upload_dir(doc_id, scope) / UPLOAD_CLAIM_FILE
+        try:
+            data = _when_allowed(path.read_bytes)
+            if not data:
+                # Opened but not written yet: wait for the request that holds the lock. It stays empty when
+                # the process that created it ended before the write.
+                with _upload_lock(doc_id):
+                    data = _when_allowed(path.read_bytes)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return data
+
+    def _write_upload_claim(self, doc_id: str, data: bytes, scope: "Scope", *, create: bool) -> None:
+        path = self._upload_dir(doc_id, scope) / UPLOAD_CLAIM_FILE
+        if not create:
+            # Without the folder another process has deleted the document, and the claim with it.
+            with suppress(FileNotFoundError):
+                _when_allowed(lambda: path.write_bytes(data))
+            return
+
+        def open_new():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return path.open("xb")
+
+        try:
+            fh = _when_allowed(open_new)
+        except FileExistsError as exc:
+            raise DocExistsError(doc_id) from exc
+        try:
+            with fh:
+                fh.write(data)
+        except OSError:
+            # An empty claim would keep everyone but admins from this id.
+            _when_allowed(lambda: path.unlink(missing_ok=True))
+            raise
+
+    def _undo_first_upload(self, doc_id: str, rel_path: str, scope: "Scope") -> None:
+        bundle_root = self._upload_dir(doc_id, scope)
+        own = (_resolve(bundle_root / rel_path), bundle_root / UPLOAD_CLAIM_FILE)
+        if _when_allowed(lambda: any(path not in own for path in self._files_in(bundle_root))):
+            return
+        for path in own:
+            _when_allowed(lambda: path.unlink(missing_ok=True))
+        # Only empty folders go: another process may store a file meanwhile.
+        for folder in (*sorted(bundle_root.rglob("*"), reverse=True), bundle_root):
+            _when_allowed(folder.rmdir)
+
     def put_bundle_file(
         self,
         doc_id: str,
@@ -283,19 +434,8 @@ class LocalDocStore(DocStore):
         scope: Optional["Scope"] = None,
     ) -> None:
         s = scope if scope is not None else _default_shared_scope()
-        # Single-doc deployments shouldn't be uploaded into via the
-        # CLI; the file layout has no per-doc subdirectory.
-        if self._is_single_doc():
-            raise PermissionError("uploads not supported on single-doc deployments")
-        scope_root = self._scope_root(s)
-        bundle_root = _resolve(scope_root / doc_id)
-        if not bundle_root.is_relative_to(scope_root):
-            _log_refused(bundle_root, scope_root)
-            raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
-        target = _resolve(bundle_root / rel_path)
-        if not target.is_relative_to(bundle_root):
-            _log_refused(target, bundle_root)
-            raise PermissionError(f"rel_path {rel_path!r} escapes bundle root")
+        bundle_root = self._upload_dir(doc_id, s)
+        target = self._upload_target(doc_id, rel_path, s)
         target.parent.mkdir(parents=True, exist_ok=True)
         if target == _resolve(bundle_root / self.db_filename):
             # In one step, so that no reader opens a half-written database.
@@ -320,18 +460,19 @@ class LocalDocStore(DocStore):
         if bundle_root == scope_root or not bundle_root.is_relative_to(scope_root):
             _log_refused(bundle_root, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
-        if not bundle_root.is_dir():
-            return 0
-        n = sum(1 for p in bundle_root.rglob("*") if p.is_file())
-        database = bundle_root / self.db_filename
+        with _upload_lock(doc_id):
+            if not bundle_root.is_dir():
+                return 0
+            files = [p for p in bundle_root.rglob("*") if p.is_file()]
+            database = bundle_root / self.db_filename
 
-        def remove() -> None:
-            # The database first: when it can't be removed, the document stays whole.
-            database.unlink(missing_ok=True)
-            shutil.rmtree(bundle_root)
+            def remove() -> None:
+                # The database first: when it can't be removed, the document stays whole.
+                database.unlink(missing_ok=True)
+                shutil.rmtree(bundle_root)
 
-        self._change_db_file(database, remove)
-        return n
+            self._change_db_file(database, remove)
+            return len([p for p in files if p != bundle_root / UPLOAD_CLAIM_FILE] or files)
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional["BundleManifest"]:
         s = scope if scope is not None else _default_shared_scope()
@@ -378,13 +519,15 @@ class LocalDocStore(DocStore):
         out: list[BundleFileEntry] = []
         # `os.walk` passes over a folder that is deleted meanwhile; `rglob` of Python 3.10 raises an error.
         for path in sorted(Path(folder, name) for folder, _, names in os.walk(bundle) for name in names):
+            rel = path.relative_to(bundle).as_posix()
+            if rel == UPLOAD_CLAIM_FILE:
+                continue
             try:
                 if not path.is_file():
                     continue
                 size = path.stat().st_size
             except OSError:
                 continue
-            rel = path.relative_to(bundle).as_posix()
             ctype, _ = mimetypes.guess_type(rel)
             out.append(BundleFileEntry(rel_path=rel, size=size, content_type=ctype or ""))
         return out
@@ -433,6 +576,8 @@ class LocalDocStore(DocStore):
         bundle = _resolve(bundle)
         if not candidate.is_relative_to(bundle):
             _log_refused(candidate, bundle)
+            return None
+        if self._is_claim(bundle, candidate):
             return None
         return _read_file(candidate)
 
@@ -516,6 +661,8 @@ class LocalDocStore(DocStore):
             if not full_path.is_relative_to(bundle):
                 _log_refused(full_path, bundle)
                 raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
+            if self._is_claim(bundle, full_path):
+                raise PermissionError(f"3D asset path is not a bundle file: {meta.glb_path!r}")
             if not _when_allowed(full_path.exists):
                 raise FileNotFoundError(f"3D asset file missing on disk: {full_path}")
             return _when_allowed(lambda: full_path.open("rb"))

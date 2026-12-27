@@ -15,6 +15,8 @@ import pytest
 
 from paradoc.db import DbManager, ThreeDData, dataframe_to_table_data
 from paradoc.docstore import LocalDocStore
+from paradoc.docstore.base import UPLOAD_CLAIM_FILE, DocExistsError
+from paradoc.docstore.scope import Scope
 
 DOC = "doc_a"
 WINDOWS = os.name == "nt"
@@ -566,6 +568,34 @@ def test_a_delete_succeeds_while_readers_keep_coming(windows_rule, steady_reader
     assert steady_readers.delete_doc(DOC) == 2
     assert not folder.bundle.exists()
     assert text(steady_readers) is None
+
+
+def test_uploads_with_a_claim_and_deletes_at_once_do_not_wait_for_each_other(
+    windows_rule, steady_readers, folder, database
+):
+    """An upload holds the document's lock while it waits for the readers; nothing takes them the other way round."""
+    scope = Scope.shared()
+    data = database("v1")
+    assert steady_readers.delete_doc(DOC) == 1
+
+    def own(i):
+        try:
+            claim = steady_readers.check_upload(DOC, "paradoc.sqlite", "a", scope=scope)
+            steady_readers.put_own_file(DOC, "paradoc.sqlite", data, "a", scope=scope, claim=claim)
+        except DocExistsError:
+            pass  # an admin's upload or a delete came in between
+
+    def admin(i):
+        steady_readers.put_file_ending_claim(DOC, "paradoc.sqlite", data, scope=scope)
+
+    actions = [own, own, admin, lambda i: steady_readers.delete_doc(DOC)] * 6
+    with ThreadPoolExecutor(6) as pool:
+        for done in [pool.submit(action, i) for i, action in enumerate(actions)]:
+            done.result(WAIT)
+    steady_readers.delete_doc(DOC)
+    own(0)
+    assert text(steady_readers) == "v1"
+    assert sorted(p.name for p in folder.bundle.iterdir()) == [UPLOAD_CLAIM_FILE, "paradoc.sqlite"]
 
 
 def test_an_upload_waits_for_a_read_and_holds_back_only_its_document(windows_rule, folder, database, held_read):
