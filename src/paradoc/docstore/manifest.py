@@ -14,6 +14,8 @@ created_at`` and ``git == None``.
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -22,6 +24,8 @@ from pydantic import BaseModel, Field
 
 from ._git import extract as _git_extract
 from ._git import find_repo_root
+
+_logger = logging.getLogger(__name__)
 
 # Bump when we make a breaking change to the bundle layout.
 BUNDLE_VERSION = 2
@@ -113,6 +117,31 @@ def read_manifest(bundle_root: Path) -> BundleManifest:
         raise FileNotFoundError(f"no manifest.json at {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
     return BundleManifest(**data)
+
+
+class UnreadableManifests:
+    """Logs which documents have a manifest that can't be read: once each, until it can be read again."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._known: dict[str, set[str]] = {}
+
+    def report(self, place: str, errors: dict[str, Exception], effect: str = "it is left out of the list") -> None:
+        """``errors`` has all the unreadable manifests that a listing of ``place`` found, by document."""
+        with self._lock:
+            new = errors.keys() - self._known.get(place, set())
+            self._known[place] = set(errors)
+        for doc_id in sorted(new):
+            error = errors[doc_id]
+            reason = " ".join(str(error).split())[:300]
+            _logger.warning(
+                "the manifest.json of document %r in %r can't be read, so %s: %s: %s",
+                doc_id,
+                place,
+                effect,
+                type(error).__name__,
+                reason,
+            )
 
 
 def _detect_paradoc_version() -> str:
