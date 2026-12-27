@@ -33,7 +33,11 @@ def plot_file_name(key: str) -> str:
     Keys that are not plain file names (path separators, spaces, very long keys, a leading dot)
     are hashed, so a key can never escape ``_plots/`` or collide with another file.
     """
-    name = key if _SAFE_NAME.match(key) and not key.startswith(".") else hashlib.sha1(key.encode("utf-8")).hexdigest()
+    name = (
+        key
+        if _SAFE_NAME.match(key) and not key.startswith(".")
+        else hashlib.sha1(key.encode("utf-8"), usedforsecurity=False).hexdigest()
+    )
     return f"{PLOT_DIR}/{name}.json"
 
 

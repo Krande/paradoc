@@ -26,8 +26,8 @@ jobs:
             environment: test
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: prefix-dev/setup-pixi@v0.11.4 # https://github.com/prefix-dev/setup-pixi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: v0.68.0
           environments: ${{ matrix.environment }}
@@ -38,7 +38,7 @@ jobs:
       # test) and fails when the download does. Keyed on the lock, so a tectonic upgrade starts a
       # fresh cache.
       - name: Cache tectonic's TeX files
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # The folder on Linux, then on Windows; only the runner's own one exists.
           path: |
@@ -56,7 +56,7 @@ jobs:
 
       - name: Cache Playwright's browsers
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
@@ -77,8 +77,8 @@ jobs:
     name: Frontend unit tests and typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: prefix-dev/setup-pixi@v0.11.4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: v0.68.0
           environments: frontend
