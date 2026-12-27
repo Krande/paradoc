@@ -1,0 +1,52 @@
+name: CAD figures
+
+# Draws a STEP and an IFC file with the locked ada-py. The other test jobs have no ada-py, so they
+# don't notice when the lock breaks these figures. It has a workflow of its own because the
+# environment is large, and only the files below can change the result.
+
+on:
+  pull_request:
+    paths:
+      - pixi.toml
+      - pixi.lock
+      - src/paradoc/figure_sources/**
+      - src/paradoc/camera/**
+      - src/frontend/vendor/ada-viewer/index.js
+      - tests/figure_sources/**
+      - tests/conftest.py
+      - .github/workflows/cad-figures.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cad-figures-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cad-figures:
+    name: CAD figures with the real ada-py
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
+        with:
+          pixi-version: v0.68.0
+          environments: dev
+          # Without a run on the default branch, a cache would only serve later runs of the same pull
+          # request, and this environment would take much of the repository's cache space.
+          cache: false
+
+      # Chromium is one of the two renderers, and brings the software Vulkan driver (SwiftShader) that
+      # the tests give the other one. `--with-deps` adds the system packages it needs.
+      - name: Install Playwright's Chromium and its system dependencies
+        run: pixi run -e dev python -m playwright install --with-deps chromium
+
+      - name: Runs the figure source tests
+        # With these two, a missing ada-py or playwright fails the tests that need it, instead of
+        # skipping them.
+        env:
+          PARADOC_TEST_REQUIRE_ADA: "1"
+          PARADOC_TEST_REQUIRE_IMPORTS: "1"
+        run: pixi run -e dev pytest tests/figure_sources
