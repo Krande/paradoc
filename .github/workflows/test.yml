@@ -41,13 +41,13 @@ jobs:
 
       # Inside the job rather than an `on: paths:` filter, so that the job always reports a status.
       # The list names only what no Python test reads. The browser tests read the packed frontend.zip in
-      # src/paradoc, not src/frontend. README.md, LICENSE, MANIFEST.in, Dockerfile, deploy/ and most of
-      # scripts/ are missing on purpose: tests read them. Everything runs on main, and whenever the
-      # comparison is not certain.
+      # src/paradoc, not src/frontend. README.md, LICENSE, MANIFEST.in, Dockerfile, deploy/ and scripts/
+      # are missing on purpose: tests read them. Everything runs on main, and whenever the comparison
+      # is not certain.
       - name: Could this change affect a Python test?
         id: scope
         run: |
-          UNRELATED='^(src/frontend/|docs/|CHANGELOG\.md$|scripts/feedstock_build\.sh$|\.github/workflows/(feedstock-package\.yml|pr-checks\.yaml|pr-review\.yaml|publish-image\.yaml|tag-on-pr-merge\.yaml)$)'
+          UNRELATED='^(src/frontend/|docs/|CHANGELOG\.md$|\.github/workflows/(feedstock-package\.yml|pr-checks\.yaml|pr-review\.yaml|publish-image\.yaml|tag-on-pr-merge\.yaml)$)'
           RUN=true
           # --no-renames: a file moved out of src/paradoc counts under its old name too.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --quiet --verify 'HEAD^2' &&
