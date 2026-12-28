@@ -22,6 +22,13 @@ from pathlib import Path
 
 import typer
 
+MB = 1024 * 1024
+
+# The limit of servers that don't tell theirs.
+MAX_FILE_SIZE_UNTOLD = 8 * MB
+# How long the server may take no data, or give no answer: an upload waits there while others are under way.
+TIMEOUT_S = 600
+
 app = typer.Typer(add_completion=False, help="Compile and publish a paradoc bundle.")
 
 
@@ -33,33 +40,71 @@ def _env_required(name: str) -> str:
     return val
 
 
-def _put(url: str, token: str, body: bytes) -> None:
-    """One-shot PUT with the bearer token attached.
+def _fail(message: str) -> typer.Exit:
+    sys.stderr.write(f"{message}\n")
+    return typer.Exit(1)
+
+
+def _max_file_size(base: str) -> int:
+    """The largest file that the server takes, in bytes."""
+    try:
+        with urllib.request.urlopen(f"{base}/api/info", timeout=60) as res:
+            limit = json.loads(res.read())["max_upload_bytes"]
+    except (urllib.error.HTTPError, ValueError, KeyError, TypeError):
+        return MAX_FILE_SIZE_UNTOLD
+    except OSError as exc:
+        raise _fail(f"the server at {base} can't be reached: {getattr(exc, 'reason', exc)}")
+    return limit if isinstance(limit, int) else MAX_FILE_SIZE_UNTOLD
+
+
+def _check_sizes(files: dict[str, Path], limit: int) -> None:
+    """End the command when a file is over the limit, naming every such file."""
+    sizes = {rel: path.stat().st_size for rel, path in files.items()}
+    too_large = [f"  {rel}: {size / MB:.1f} MB" for rel, size in sizes.items() if size > limit]
+    if too_large:
+        raise _fail(
+            f"nothing was sent: the server takes files of at most {limit / MB:g} MB, and these are larger:\n"
+            + "\n".join(too_large)
+        )
+
+
+def _put(url: str, token: str, path: Path, rel: str) -> None:
+    """PUT the file with the bearer token attached, read from disk while it is sent.
 
     Uses stdlib urllib so the CLI doesn't pull a runtime requests/httpx
     dependency just for publishing. On 4xx/5xx the server's message is
     printed and the command ends with exit code 1.
     """
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="PUT",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(body)),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60):
-            pass
-    except urllib.error.HTTPError as exc:
+    with path.open("rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        req = urllib.request.Request(
+            url,
+            data=fh,
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(size),
+            },
+        )
         try:
-            message = json.loads(exc.read())["detail"]
-        except (OSError, ValueError, KeyError, TypeError):
-            message = exc.reason
-        sys.stderr.write(f"upload failed: HTTP {exc.code}: {message}\n")
-        raise typer.Exit(1)
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S):
+                pass
+        except urllib.error.HTTPError as exc:
+            try:
+                message = json.loads(exc.read())["detail"]
+            except (OSError, ValueError, KeyError, TypeError):
+                message = exc.reason
+                if exc.code == 413:
+                    message += (
+                        f". This is not the server's own limit: a proxy in front of it refuses {size / MB:.1f} MB"
+                    )
+            raise _fail(f"upload of {rel} failed: HTTP {exc.code}: {message}")
+        except OSError as exc:
+            raise _fail(
+                f"upload of {rel} ({size / MB:.1f} MB) failed: {getattr(exc, 'reason', exc)}. "
+                "A proxy in front of the server may have a lower limit for the size or time of an upload."
+            )
 
 
 @app.command()
@@ -120,19 +165,17 @@ def publish(
         raise typer.Exit(2)
 
     scope_segment = urllib.parse.quote(scope, safe=":")
-    uploaded = 0
     # manifest.json first: every bundle has one, so an upload the server refuses because the
     # document exists is refused before any other file is stored.
-    for fp in sorted(bundle_root.rglob("*"), key=lambda p: (p != bundle_root / "manifest.json", p)):
-        if not fp.is_file():
-            continue
-        rel = fp.relative_to(bundle_root).as_posix()
+    paths = sorted(bundle_root.rglob("*"), key=lambda p: (p != bundle_root / "manifest.json", p))
+    files = {fp.relative_to(bundle_root).as_posix(): fp for fp in paths if fp.is_file()}
+    _check_sizes(files, _max_file_size(base))
+    for rel, fp in files.items():
         encoded = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
         url = f"{base}/api/scopes/{scope_segment}/docs/" f"{urllib.parse.quote(resolved_doc_id)}/bundle/{encoded}"
-        _put(url, token, fp.read_bytes())
-        uploaded += 1
+        _put(url, token, fp, rel)
         typer.echo(f"  PUT {rel}")
-    typer.echo(f"published {uploaded} file(s) to {scope}/{resolved_doc_id}")
+    typer.echo(f"published {len(files)} file(s) to {scope}/{resolved_doc_id}")
 
 
 if __name__ == "__main__":

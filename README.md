@@ -81,6 +81,10 @@ Other commands: `paradoc dev <doc_dir>` (build, serve on this computer and live-
 the network), `paradoc publish <doc_dir>`
 (compile and upload to a running `paradoc-serve`).
 
+`paradoc-serve` takes files of up to 200 MB each. `PARADOC_MAX_UPLOAD_MB` in its environment changes that, and
+`paradoc publish` checks every file against it before it sends the first. A proxy in front of the server can have a
+lower limit of its own.
+
 The `paradoc-serve` container image (`ghcr.io/krande/paradoc`) runs as uid and gid 10001. A folder mounted at
 `/data/bundle` must be readable for that user, and writable for uploads (`chown -R 10001:10001 <folder>`); the Helm
 chart in `deploy/helm` takes care of that. `docker run --user 0:0` runs it as root, as before.

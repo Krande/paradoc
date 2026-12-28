@@ -39,6 +39,10 @@ spec:
               {{- else }}
               value: {{ .Values.bundle.localPath | quote }}
               {{- end }}
+            {{- with .Values.upload }}
+            - name: PARADOC_MAX_UPLOAD_MB
+              value: {{ .maxFileMb | quote }}
+            {{- end }}
             {{- if and (eq .Values.bundle.source "s3") .Values.s3.region }}
             - name: AWS_REGION
               value: {{ .Values.s3.region | quote }}

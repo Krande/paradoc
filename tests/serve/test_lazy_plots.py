@@ -109,20 +109,22 @@ def _bulk(caption: str) -> bytes:
 
 
 class _CountingReads:
-    """Mixin: counts the reads of plots.json, and may hold one back after it has the content."""
+    """Mixin: counts the reads of plots.json, and may hold one back after it has opened the file."""
 
     reads = 0
     hold = None
 
-    def get_static_plots_bytes(self, *args, **kwargs):
-        data = super().get_static_plots_bytes(*args, **kwargs)
+    def open_static_file(self, doc_id, rel, **kwargs):
+        stored = super().open_static_file(doc_id, rel, **kwargs)
+        if rel != "plots.json":
+            return stored
         self.reads += 1
         if self.hold is not None:
             has_content, go_on = self.hold
             self.hold = None
             has_content.set()
             go_on.wait(60)
-        return data
+        return stored
 
 
 class _LocalStore(_CountingReads, LocalDocStore):
