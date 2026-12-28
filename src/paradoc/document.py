@@ -38,6 +38,7 @@ from .db.plot_renderer import PlotRenderer
 from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
+from .own_output import OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
 from .substitution.legacy import (
     LegacyReference,
@@ -145,7 +146,10 @@ class OneDoc:
     of your report.
 
 
-    :param source_dir:
+    :param source_dir: The folder of the document; the current directory by default
+    :param work_dir: Where the document is built, ``temp/<name of the source folder>`` by default. Inside the source
+        directory it is no part of the document, whatever is in it.
+    :param generated_dirs: Other folders the build writes, left out of the document in the same way
     :param export_format:
     :param clean_build_dir:
     :param create_dirs: If not exists create default main and app dirs.
@@ -187,6 +191,7 @@ class OneDoc:
         runner=None,
         doc_root=None,
         chapter_numbering=True,
+        generated_dirs=(),
         **kwargs,
     ):
         # `runner` is an optional `paradoc.tasks.Runner` whose DAG has
@@ -207,12 +212,10 @@ class OneDoc:
         # compat with callers that don't pass a value.
         self.doc_root = pathlib.Path(doc_root).resolve() if doc_root is not None else self.source_dir
         if work_dir is None:
-            work_dir = pathlib.Path("temp") / self.source_dir.name
+            work_dir = default_work_dir(self.source_dir)
         self.work_dir = pathlib.Path(work_dir).resolve().absolute()
-        self.work_dir = self.work_dir.resolve().absolute()
-        # check if work_dir is a subdirectory of source_dir, then raise an error
-        if self.source_dir in self.work_dir.parents:
-            raise ValueError(f"work_dir '{self.work_dir}' cannot be a subdirectory of source_dir '{self.source_dir}'")
+        # Whatever reads the files of the source directory asks this which of them the build wrote itself.
+        self.own_output = OwnOutput(self.source_dir, self.work_dir, generated_dirs, parts=(main_prefix, app_prefix))
 
         self._main_prefix = main_prefix
         self._app_prefix = app_prefix
@@ -296,9 +299,10 @@ class OneDoc:
         self._setup(create_dirs, clean_build_dir)
 
     def _iter_md_files(self) -> Iterable[pathlib.Path]:
-        content_iters = [get_list_of_files(self.main_dir, ".md")]
+        skip = self.own_output.covers
+        content_iters = [get_list_of_files(self.main_dir, ".md", skip=skip)]
         if self.app_dir.exists():
-            content_iters.append(get_list_of_files(self.app_dir, ".md"))
+            content_iters.append(get_list_of_files(self.app_dir, ".md", skip=skip))
 
         # chain to single iterable
         md_file_iter = chain(*content_iters)
@@ -315,9 +319,6 @@ class OneDoc:
             is_appendix = self.app_dir in md_file_path.parents
             md_file_path = pathlib.Path(md_file_path)
             rel_path = md_file_path.relative_to(self.source_dir)
-            if self.dist_dir in md_file_path.parents:
-                logger.info(f"file {md_file_path} located in `dist_dir` dir is skipped")
-                continue
 
             new_file = self.build_dir / rel_path.with_suffix(".docx")
             build_file = self.build_dir / rel_path
@@ -478,6 +479,7 @@ class OneDoc:
             # Output: ./static_output/index.html, manifest.json, sections/, etc.
         """
         output_dir = pathlib.Path(output_dir)
+        self.own_output.add_folder(output_dir)
 
         # get_ast prepares the build directory and substitutes the variables.
         ast_exporter = self.get_ast(metadata_file=metadata_file)
@@ -513,14 +515,8 @@ class OneDoc:
     def _copy_source_files(self) -> None:
         """Copy the source files this preparation has not copied yet, or that changed since it did."""
         # Move/copy all non-markdown assets into build and dist so Pandoc and the HTTP server can resolve them
-        src_root = pathlib.Path(self.source_dir)
-        # The work directory can be the source directory: what is written there is no source file.
-        in_source, outputs = self._work.path == self._work.source, (self.build_dir.name, self.dist_dir.name)
-        for fp in src_root.rglob("*"):
-            fp = pathlib.Path(fp)
-            if not fp.is_file():
-                continue
-
+        # The list is complete before the first copy is made: the copies can lie in the source directory too.
+        for fp in self.own_output.source_files():
             # Skip metadata.yaml files for both build and dist directories
             if fp.suffix.lower() in (".yaml", ".py", ".db"):
                 continue
@@ -532,8 +528,6 @@ class OneDoc:
             # (``.DS_Store`` on macOS, ``Thumbs.db`` on Windows) and
             # any dotfile. None of these belong in the published bundle.
             rel = fp.relative_to(self.source_dir)
-            if in_source and rel.parts[0] in outputs:
-                continue
             if any(part == "__pycache__" or part.startswith(".") for part in rel.parts):
                 continue
             if fp.suffix.lower() in (".pyc", ".pyo"):
@@ -554,14 +548,8 @@ class OneDoc:
             os.makedirs(build_file.parent, exist_ok=True)
             shutil.copy(fp, build_file)
 
-            # Skip markdown and already under dist_dir
             if fp.suffix.lower() in (".md",):
                 continue
-            try:
-                if self.dist_dir in fp.parents:
-                    continue
-            except Exception:
-                pass
 
             dist_file = self.dist_dir / rel_without_first
             os.makedirs(dist_file.parent, exist_ok=True)
@@ -651,6 +639,9 @@ class OneDoc:
         dest_file = (self.dist_dir / output_name).with_suffix(f".{export_format.value}").resolve().absolute()
 
         logger.info(f'Compiling OneDoc report to "{dest_file}"')
+        if self.output_dir is not None:
+            output_dir = pathlib.Path(self.output_dir)
+            self.own_output.add_document(output_dir / dest_file.name if output_dir.is_dir() else output_dir)
         self._prep_compilation(metadata_file=metadata_file)
         self._perform_variable_substitution()
         self._write_bundle_artifacts(doc_id=output_name)

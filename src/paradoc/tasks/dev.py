@@ -53,8 +53,10 @@ from pathlib import Path
 from typing import Optional
 
 from paradoc.frontend.local_access import LocalRequestHandler, host_allowed
+from paradoc.own_output import OwnOutput, default_work_dir
 
-from .orchestrator import build_document
+from .config import load_task_config
+from .orchestrator import build_document, generated_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -380,9 +382,20 @@ def _end(child, patience: float) -> None:
             child.join(2.0)
 
 
-def _is_ignored(path: Path, doc_root: Path) -> bool:
-    """True if a file event should be skipped (cache writes, temp,
+def _own_output(doc_root: Path, profile: str, work_dir: Optional[Path]) -> OwnOutput:
+    """What the build of this profile writes: no change of the document."""
+    config = load_task_config(doc_root / "paradoc.toml", profile=profile)
+    source_dir = config.source_dir or doc_root
+    work_dir = Path(work_dir or default_work_dir(source_dir))
+    # The work directory as a whole, also where it is beside the source directory: tasks can write there.
+    return OwnOutput(source_dir, work_dir, [work_dir, *generated_dirs(doc_root, config, None)])
+
+
+def _is_ignored(path: Path, doc_root: Path, own_output: Optional[OwnOutput] = None) -> bool:
+    """True if a file event should be skipped (what the build writes, temp,
     pycache, etc.)."""
+    if own_output is not None and own_output.covers(path):
+        return True
     parts = path.relative_to(doc_root).parts if doc_root in path.parents or path == doc_root else path.parts
     ignored_segments = {".paradoc-cache", "__pycache__", "_build", "temp", ".cache", "static_output"}
     return any(seg in ignored_segments for seg in parts)
@@ -468,6 +481,14 @@ async def serve_and_watch(
         loop = asyncio.get_running_loop()
         last_event_at = 0.0
         pending_rebuild = asyncio.Event()
+        own_output = _own_output(doc_root, profile, work_dir)
+
+        def before_build() -> None:
+            nonlocal own_output
+            try:
+                own_output = _own_output(doc_root, profile, work_dir)
+            except Exception:  # noqa: BLE001
+                pass  # an error in paradoc.toml: the build reports it
 
         class _Handler(FileSystemEventHandler):
             def __init__(self, only: Optional[set[Path]] = None) -> None:
@@ -477,8 +498,12 @@ async def serve_and_watch(
                 nonlocal last_event_at
                 if event.event_type not in _CHANGES:
                     return
+                if event.is_directory and event.event_type == "modified":
+                    return  # an entry in it has changed, which has an event of its own
                 paths = [Path(os.fsdecode(p)) for p in (event.src_path, event.dest_path) if p]
-                if any(not _is_ignored(p, doc_root) if self.only is None else p in self.only for p in paths):
+                if any(
+                    not _is_ignored(p, doc_root, own_output) if self.only is None else p in self.only for p in paths
+                ):
                     last_event_at = time.monotonic()
                     loop.call_soon_threadsafe(pending_rebuild.set)
 
@@ -524,6 +549,7 @@ async def serve_and_watch(
                 ws_port=ws_port_resolved,
                 debounce_ms=debounce_ms,
                 last_event_at_ref=lambda: last_event_at,
+                before_build=before_build,
                 watch_imported=watch_files,
             )
         finally:
@@ -544,6 +570,7 @@ async def _rebuild_loop(
     ws_port: int,
     debounce_ms: int,
     last_event_at_ref,
+    before_build,
     watch_imported,
 ) -> None:
     """Wait for filesystem events, debounce, rebuild, broadcast reload."""
@@ -557,6 +584,7 @@ async def _rebuild_loop(
         pending.clear()
 
         logger.info("rebuilding...")
+        before_build()
         t0 = time.monotonic()
         started = time.time()
         bundle_dir, imported = await _build(doc_root, profile=profile, no_cache=no_cache, work_dir=work_dir)
