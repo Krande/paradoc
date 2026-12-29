@@ -12,6 +12,7 @@ Pipeline at compile time
 """
 
 from ._plugins import Dispatcher, ensure_plugins_loaded
+from .model_record import write_model_record
 from .models import (
     BaseFigureSource,
     CADModelFile,
@@ -46,4 +47,5 @@ __all__ = [
     "extract_figure_source_blocks",
     "parse_spec_dict",
     "preprocess_markdown",
+    "write_model_record",
 ]

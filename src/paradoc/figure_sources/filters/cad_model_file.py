@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+import shutil
 from pathlib import Path
 
+from ..model_record import record_mismatches, record_path
 from ..models import CADModelFile
 from .base import FigureSourceFilter, RenderResult, register_filter
 
@@ -72,6 +75,51 @@ def _chromium_image(glb: Path, preset):
     return image
 
 
+def _check_prebuilt(source: Path, source_inp: Path, key: str) -> None:
+    """Fail if the `.glb` beside ``source`` was made from another state of it, as far as is recorded.
+
+    ``source_inp`` is the path as the document gives it.
+    """
+    glb = source.with_suffix(".glb")
+    command = f"`{_record_command(source_inp)}`"
+    mismatches = record_mismatches(source)
+    if mismatches is None:
+        logger.warning(
+            f"{key}: shows {glb.name} for {source.name} without knowing whether it was made from the file as it "
+            f"is now. If it was, run {command} in the document's folder to have that checked in every build."
+        )
+    elif mismatches:
+        found = ", ".join(f"{path.name} {problem}" for path, problem in mismatches.items())
+        raise RuntimeError(
+            f"{glb.name} may not show {source.name} as it is now. It doesn't match {record_path(source).name}: "
+            f"{found}. {_ways_out(source, mismatches, command)}"
+        )
+    else:
+        logger.info(f"{key}: shows {glb.name}, recorded as made from {source.name}")
+
+
+def _record_command(source_inp: Path) -> str:
+    path = source_inp.as_posix()
+    return "paradoc record-glb " + (path if re.fullmatch(r"[\w./:-]+", path) else f'"{path}"')
+
+
+def _ways_out(source: Path, mismatches: dict[Path, str], command: str) -> str:
+    glb, png = source.with_suffix(".glb"), source.with_suffix(".png")
+    if list(mismatches) == [png]:
+        return (
+            f"If {png.name} is a picture of {glb.name}, run {command} in the document's folder. If not, replace it "
+            "first, or delete it to have ada-py draw one."
+        )
+    made = f"{glb.name} and {png.name}" if png.is_file() else glb.name
+    convert = f"delete {glb.name} to have {source.name} converted by ada-py"
+    if glb in mismatches:
+        return (
+            f"If you made {made} from {source.name} as it is now, run {command} in the document's folder. If not, "
+            f"do that first, or {convert}."
+        )
+    return f"Make {made} from {source.name} again and run {command} in the document's folder, or {convert}."
+
+
 @register_filter
 class CADModelFileFilter(FigureSourceFilter):
     figure_source = "cad_model_file"
@@ -98,6 +146,10 @@ class CADModelFileFilter(FigureSourceFilter):
         glb_path = out_dir / f"{key}.glb"
         png_path = out_dir / f"{key}.png"
 
+        # What an earlier build left must not stand in for what this one can't make.
+        glb_path.unlink(missing_ok=True)
+        png_path.unlink(missing_ok=True)
+
         # Fast path: a pre-rendered `<source>.glb` (and optional .png)
         # next to the input bypasses the adapy tessellation entirely.
         # Useful when the build env doesn't have ada-py installed, when
@@ -105,20 +157,10 @@ class CADModelFileFilter(FigureSourceFilter):
         # when the asset is genuinely static and re-rendering on every
         # build is wasted work.
         prebuilt_glb = source_path.with_suffix(".glb")
-        prebuilt_png = source_path.with_suffix(".png")
         if prebuilt_glb.is_file():
-            import shutil
-
-            shutil.copy(prebuilt_glb, glb_path)
-            # When the caller asked for the chromium backend we always
-            # re-render — the prebuilt `.png` was almost certainly baked
-            # by the pygfx default and won't reflect the embed's output.
-            if spec.renderer == "pygfx" and prebuilt_png.is_file():
-                shutil.copy(prebuilt_png, png_path)
-            else:
-                # Render from the glb directly using the chosen backend.
-                # Falls back silently to a missing PNG if rendering fails.
-                self._render_png_from_glb(glb_path, png_path, renderer=spec.renderer, preset=preset)
+            _check_prebuilt(source_path, spec.source_inp, key)
+            shutil.copyfile(prebuilt_glb, glb_path)
+            self._poster_of_prebuilt(source_path, glb_path, png_path, spec, preset)
         else:
             self._render_with_adapy(
                 source_path,
@@ -129,7 +171,7 @@ class CADModelFileFilter(FigureSourceFilter):
             )
 
         glb_bytes = glb_path.read_bytes()
-        png_rel = str(Path("assets") / "3d" / png_path.name)
+        png_rel = f"assets/3d/{png_path.name}"
         # `image_path` lives in the metadata dict so it persists into
         # the SQLite ThreeDData row — that's what `/api/docs/.../3d/{key}/meta`
         # reads in REST mode. Without it the REST response carries no
@@ -139,7 +181,7 @@ class CADModelFileFilter(FigureSourceFilter):
         # static mode keeps working unchanged.
         return RenderResult(
             png_path=png_rel,
-            glb_path=str(Path("assets") / "3d" / glb_path.name),
+            glb_path=f"assets/3d/{glb_path.name}",
             glb_sha256=hashlib.sha256(glb_bytes).hexdigest(),
             glb_size=len(glb_bytes),
             caption=spec.figure_title,
@@ -148,54 +190,32 @@ class CADModelFileFilter(FigureSourceFilter):
             metadata={"source_inp": str(source_path), "image_path": png_rel},
         )
 
-    def _render_png_from_glb(
-        self,
-        glb_in: Path,
-        png_out: Path,
-        *,
-        renderer: str = "pygfx",
-        preset=None,
-    ) -> None:
-        """Render a PNG straight from an existing GLB.
+    def _poster_of_prebuilt(self, source: Path, glb: Path, png_out: Path, spec, preset) -> None:
+        """The poster of a figure with a ready-made `.glb`: the `.png` beside it, or drawn from ``glb``.
 
-        Used when a pre-baked `.glb` exists but the matching `.png` is
-        missing OR when the figure spec explicitly asks for the
-        chromium backend (in which case we can't reuse the prebuilt
-        pygfx-baked PNG).
-
-        Failures are swallowed — the bundle survives without a poster
-        and the frontend falls back to a placeholder card.
+        ``renderer: chromium`` is always drawn: a ready-made picture hardly comes from the viewer. If that
+        fails, the figure gets the same poster as with the default renderer, with a warning.
         """
-        if renderer == "chromium":
+        if spec.renderer == "chromium":
             try:
-                _chromium_image(glb_in, preset).save(png_out)
+                self._render_png_with_preset(glb, png_out, preset, renderer="chromium")
                 return
-            except Exception as exc:  # pragma: no cover - exercised manually
-                # Surface the actual failure (playwright not installed,
-                # chromium libs missing on the build host, render
-                # timeout, etc.) so CI logs can pinpoint why the
-                # chromium poster is missing. Then fall through to the
-                # trimesh best-effort path so the bundle still gets
-                # *some* poster.
-                logger.warning(
-                    "chromium poster render failed for %s: %s",
-                    glb_in.name,
-                    exc,
-                    exc_info=True,
-                )
+            except Exception as exc:
+                logger.warning("chromium poster render failed for %s: %s", glb.name, exc, exc_info=True)
 
+        prebuilt_png = source.with_suffix(".png")
+        if prebuilt_png.is_file():
+            if spec.camera_pos != type(spec).model_fields["camera_pos"].default:
+                logger.warning(f"{glb.stem}: {prebuilt_png.name} is used as it is, not drawn from {spec.camera_pos!r}")
+            shutil.copyfile(prebuilt_png, png_out)
+            return
         try:
-            import trimesh
-
-            scene = trimesh.load(glb_in)
-            try:
-                png = scene.save_image(resolution=(800, 600))
-            except Exception:
-                png = None
-            if png:
-                png_out.write_bytes(png)
-        except Exception:
-            pass
+            self._render_png_with_preset(glb, png_out, preset, renderer="pygfx")
+        except Exception as exc:
+            raise RuntimeError(
+                f"no picture of {source.with_suffix('.glb').name} for this figure: there is no {prebuilt_png.name} "
+                f"beside it, and drawing one failed: {exc}"
+            ) from exc
 
     def _render_with_adapy(
         self,
@@ -262,8 +282,8 @@ class CADModelFileFilter(FigureSourceFilter):
                 from ada.visit.rendering.offscreen import glb_to_image
             except ImportError as exc:
                 raise RuntimeError(
-                    "the installed ada-py cannot frame a poster with a camera preset; "
-                    "install a newer ada-py (it needs ada.visit.rendering.offscreen.glb_to_image)."
+                    "ada-py is not installed or cannot frame a poster with a camera preset; "
+                    "install a newer one (it needs ada.visit.rendering.offscreen.glb_to_image)."
                 ) from exc
             image = glb_to_image(glb, backend="auto", preset=_preset_dict(preset))
         image.save(png_out)
