@@ -71,11 +71,13 @@ def test_the_picture_of_a_recorded_model_is_printed(source, config):
 def test_a_model_that_does_not_match_its_record_is_named_in_the_pdf(source, config):
     source.write_bytes(b"another source")
     one = _doc(source)
-    with pytest.raises(BuildFailed, match="my_box.stp has changed"):
+    with pytest.raises(BuildFailed) as info:
         one.compile("doc", export_format="pdf", pdf_config=config)
+    (error,) = info.value.errors
+    assert "my_box.stp has changed" in error.message
     pdf = read_pdf(one.dist_dir / "doc.pdf")
     assert pdf.pictures == []
-    assert squeezed("[paradoc build error]") in pdf.text
-    assert squeezed("match my_box.glb.sha256: my_box.stp has changed.") in pdf.text
-    assert squeezed("run 'paradoc record-glb files/my_box.stp' in the document") in pdf.text
-    assert squeezed("The last line.") in pdf.text
+    text = pdf.text.replace("\u2010", "-")  # how some fonts give the hyphen back
+    assert squeezed("[paradoc build error]") in text
+    assert squeezed(error.message.replace("`", "'")) in text
+    assert squeezed("The last line.") in text

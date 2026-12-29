@@ -8,10 +8,12 @@ import shutil
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
+import paradoc
 from paradoc import OneDoc
 from paradoc.exceptions import BuildFailed
 from paradoc.figure_sources import write_model_record
@@ -287,7 +289,8 @@ def test_a_ready_made_picture_with_another_camera_is_a_warning(files, no_ada, ca
 
 def _record_glb(*paths, **env):
     command = [sys.executable, "-m", "paradoc.cli_app", "record-glb", *map(str, paths)]
-    return subprocess.run(command, capture_output=True, env={**os.environ, **env})
+    env = {**os.environ, "PYTHONPATH": str(Path(paradoc.__file__).parents[1]), **env}
+    return subprocess.run(command, capture_output=True, env=env)
 
 
 def test_the_command_writes_the_record(files):
