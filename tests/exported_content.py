@@ -665,6 +665,20 @@ def require_pdf_engine():
         pytest.skip(str(exc))
 
 
+def chromium_available() -> bool:
+    """Whether Playwright and a Chromium that it can start are here."""
+    try:
+        from playwright.sync_api import sync_playwright
+
+        from paradoc.io.pdf.chromium import launch_browser
+
+        with sync_playwright() as p:
+            launch_browser(p).close()
+        return True
+    except Exception:  # noqa: BLE001 -- no playwright, or no browser build
+        return False
+
+
 def export(one, name: str, export_format: str) -> pathlib.Path:
     """Compile a OneDoc and return the file it wrote."""
     if export_format == "pdf":
