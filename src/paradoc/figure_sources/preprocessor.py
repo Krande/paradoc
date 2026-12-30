@@ -22,6 +22,7 @@ import re
 from typing import Callable
 
 from ..exceptions import error_placeholder
+from ..substitution.origins import Origins
 from .models import FigureSourceSpec, create_figure_source
 
 FIGURE_SOURCE_RE = re.compile(
@@ -117,6 +118,7 @@ def preprocess_markdown(
     *,
     render_block: Callable[[FigureSourceSpec], str],
     on_error: Callable[[Exception, str], str] | None = None,
+    origins: Origins | None = None,
 ) -> str:
     """Rewrite each figure-source block by calling `render_block(spec)`.
 
@@ -126,11 +128,16 @@ def preprocess_markdown(
 
     A block whose body does not parse (or whose ``render_block`` raises) is replaced by a visible
     placeholder. ``on_error(exc, body)`` returns that placeholder, so the caller can also record the
-    failure; the default is the plain placeholder.
+    failure; the default is the plain placeholder. ``origins`` gets where each part of the result was.
     """
     out: list[str] = []
     last = 0
+    origins = Origins() if origins is None else origins
+    result = 0
     for start, end, body in extract_figure_source_blocks(text):
+        origins.add(result, last)
+        result += start - last
+        origins.add(result, start, copied=False)
         out.append(text[last:start])
         try:
             data = parse_spec_dict(body)
@@ -142,6 +149,8 @@ def preprocess_markdown(
             else:
                 replacement = error_placeholder("figure-source block", body.splitlines()[0] if body else "", str(exc))
         out.append(replacement)
+        result += len(replacement)
         last = end
+    origins.add(result, last)
     out.append(text[last:])
     return "".join(out)

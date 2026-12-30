@@ -7,6 +7,7 @@ import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+from paradoc.exceptions import BuildFailed
 from paradoc.filters import Filter, attr
 
 
@@ -85,7 +86,10 @@ def test_a_reference_before_the_filter_that_stores_it(tmp_path, caplog, files, r
 def test_a_reference_that_never_resolves_stays_and_is_warned_of_once(tmp_path, caplog, reference):
     one = _document(tmp_path, f"# A\n\nValue {reference}.\n\nCount ${{ store.count }}.\n")
     one.variables["number"] = 1.5
-    assert f"Value {reference}." in _build(one)
+    with pytest.raises(BuildFailed) as info:
+        _build(one)
+    assert [(e.kind, e.name) for e in info.value.errors] == [("reference", reference)]
+    assert f"Value {reference}." in one.md_files_main[0].read_built_file()
     messages = _messages(caplog, reference.split(":")[0].rstrip(" }"))
     assert len([m for m in messages if m.startswith("Unresolved substitution")]) == 1
     assert len(messages) == len(set(messages))

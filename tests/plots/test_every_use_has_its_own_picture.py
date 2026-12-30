@@ -11,6 +11,7 @@ import pytest
 
 from paradoc import OneDoc
 from paradoc.db import PlotData
+from paradoc.exceptions import BuildFailed
 from paradoc.filters import FigureView, Filter, attr
 
 Image = pytest.importorskip("PIL.Image")
@@ -236,3 +237,30 @@ def _reader(one):
 def test_each_format_shows_every_plot_its_picture(tmp_path, export, uses):
     one = _document(tmp_path, *_parts(uses, 2))
     assert export(one) == [COLOURS[use.removesuffix(HIDDEN)] for use in uses]
+
+
+@pytest.mark.parametrize("export", [_html, _docx, _odt, _reader])
+@pytest.mark.parametrize("repeat", ["case", f"case{HIDDEN}"], ids=["labelled", "no-caption"])
+def test_a_repeat_whose_picture_is_not_there_fails_the_build(tmp_path, monkeypatch, export, repeat):
+    one = _document(tmp_path, "\n\n".join(f"${{ {use} }}" for use in ["case", repeat, "case_1"]))
+    lost = []
+
+    def remove_the_picture_of_the_repeat():
+        name = _files(one)[1].name
+        lost.append(f"images/{name}")
+        for folder in (one.build_dir, one.dist_dir):
+            (folder / "00-main" / "images" / name).unlink()
+
+    monkeypatch.setattr(one, "_remove_unused_plots", remove_the_picture_of_the_repeat)
+    with pytest.raises(BuildFailed) as info:
+        export(one)
+    assert [(e.kind, e.name) for e in info.value.errors] == [("image", lost[0])]
+
+
+@pytest.mark.parametrize("export", [_html, _docx, _odt, _reader])
+def test_a_repeat_with_a_lost_reference_in_its_options_fails_the_build(tmp_path, export):
+    one = _document(tmp_path, "${ case }\n\n{{__case__}}{plt:width:${ lost }}\n\n${ case }\n\n${ case_1 }")
+    with pytest.raises(BuildFailed) as info:
+        export(one)
+    assert [(e.kind, e.name) for e in info.value.errors] == [("reference", "${ lost }")]
+    assert [_colour(f) for f in _files(one)] == [COLOURS["case"], COLOURS["case"], COLOURS["case_1"]]
