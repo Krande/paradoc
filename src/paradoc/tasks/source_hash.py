@@ -23,15 +23,22 @@ What we hash:
   *type* of the objects in library modules. Their bytecode counts beside the source, so a package
   updated under a running process gives a key of its own. The package a task is defined in is never
   library code.
+- Modules imported inside a function, also in `try` and `if`, found without importing them
+  (`modules.py`): the whole file of a module of the user, with what it imports in turn, and name and
+  version of an installed package. One that was loaded before a key was made of its file is followed name by
+  name instead, like an import at the top. Those not found are in `SourceHash.missing`.
 
 What cannot be hashed, and so is never reused: objects that cannot be pickled (open files,
 generators, connections), classes without source, and functions without source that read a module of the
-user; other generated functions count by their code. Locks count by type, loggers by name.
+user or import something; other generated functions count by their code. Locks count by type, loggers by
+name.
 
 What the key does not see (`version_probe` and `@task(depends_on=[...])` are for these):
 
-- Dynamic dispatch: `getattr(obj, name)()`, `globals()[k]()`.
-- Names imported inside a function body, and attributes of parameters (`arg.method()`).
+- Dynamic dispatch: `getattr(obj, name)()`, `globals()[k]()`, `importlib.import_module(name)`.
+- Attributes of parameters (`arg.method()`).
+- What a function changes in `sys.path` before it imports: modules are looked up as the building process
+  would.
 - The inside of a module that is passed on as an object; only `module.NAME` is followed.
 - Values in library modules (`os.environ`, a library's settings, what a decorator registers there),
   files, the clock.
@@ -49,6 +56,7 @@ import dis
 import enum
 import functools
 import hashlib
+import importlib.util
 import inspect
 import os
 import symtable
@@ -62,6 +70,15 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from .models import TaskFn
+from .modules import (
+    SITE_FOLDERS,
+    counts_by_file,
+    find_module,
+    import_statements,
+    package_version,
+    read_module,
+    remember,
+)
 from .running_source import (
     Source,
     UnstableValueError,
@@ -128,7 +145,16 @@ _TYPING_PARTS = (
 _HEAP_TYPE = 1 << 9  # Py_TPFLAGS_HEAPTYPE: unset for the types built into the interpreter
 
 
-def ast_source_hash(fn: Any, *, owner: Optional[TaskFn] = None) -> bytes:
+class SourceHash(bytes):
+    """A hash, with what it says nothing about."""
+
+    missing: frozenset[str] = frozenset()
+    """Modules imported inside a function that this process does not find."""
+    files: dict[str, bytes] = {}
+    """File -> content of the modules that are only imported when the function runs."""
+
+
+def ast_source_hash(fn: Any, *, owner: Optional[TaskFn] = None) -> SourceHash:
     """Hash a callable's source and everything it reads (see the module docstring).
 
     `owner` is the task the hash is for, when `fn` is not that task itself: its package is hashed by
@@ -140,7 +166,7 @@ def ast_source_hash(fn: Any, *, owner: Optional[TaskFn] = None) -> bytes:
     return hasher.digest()
 
 
-def arguments_hash(kwargs: dict[str, Any], owner: TaskFn) -> bytes:
+def arguments_hash(kwargs: dict[str, Any], owner: TaskFn) -> SourceHash:
     """Hash the arguments of a cell of `owner`, exactly as constants are hashed: a dict counts in its
     order. The names are sorted, as arguments are passed by name. Raises `UnstableValueError` as well."""
     hasher = _Hasher(_package_of(owner))
@@ -175,9 +201,14 @@ class _Hasher:
         # meant still counts. Holding the object keeps its id from being given to another one.
         self._seen: dict[int, tuple[int, Any]] = {}
         self._library_seen: dict[int, Any] = {}
+        self._imported: set[str] = set()
+        self._missing: set[str] = set()
+        self._files: dict[str, bytes] = {}
 
-    def digest(self) -> bytes:
-        return self._sha.digest()
+    def digest(self) -> SourceHash:
+        digest = SourceHash(self._sha.digest())
+        digest.missing, digest.files = frozenset(self._missing), self._files
+        return digest
 
     def _add(self, tag: str, data: Any = b"") -> None:
         """Every entry carries its length, so that neighbours cannot run into each other."""
@@ -274,15 +305,15 @@ class _Hasher:
 
     def _set(self, items: Any) -> None:
         """Iteration order follows the hash seed: hash each item from the same start, then sort."""
-        outer = self._sha, self._seen, self._library_seen
+        outer = self._sha, self._seen, self._library_seen, self._imported
         digests = []
         for item in items:
             self._sha = hashlib.sha256()
             if type(item) not in _ATOMS:
-                self._seen, self._library_seen = dict(outer[1]), dict(outer[2])
+                self._seen, self._library_seen, self._imported = dict(outer[1]), dict(outer[2]), set(outer[3])
             self.value(item)
             digests.append(self._sha.digest())
-        self._sha, self._seen, self._library_seen = outer
+        self._sha, self._seen, self._library_seen, self._imported = outer
         self._add("set", len(digests))
         for digest in sorted(digests):
             self._add("item", digest)
@@ -372,7 +403,9 @@ class _Hasher:
 
     def _generated(self, fn: types.FunctionType) -> None:
         """What a function without source reads, as the `__init__` of a dataclass: its code counts anyway."""
-        for name in sorted(_loaded_globals(fn.__code__)):
+        if _operands(fn.__code__, "IMPORT_NAME"):
+            raise UnstableValueError(f"no source for function {fn.__qualname__}, which imports a module")
+        for name in sorted(_operands(fn.__code__, "LOAD_GLOBAL", "LOAD_NAME")):
             item = fn.__globals__.get(name, _MISSING)
             if isinstance(item, types.ModuleType) and not self._is_library(item.__name__):
                 raise UnstableValueError(f"no source for function {fn.__qualname__}")  # it may read any value there
@@ -435,16 +468,29 @@ class _Hasher:
 
     def _source(self, source: Source, scope: dict[str, Any]) -> None:
         self._add("source", source.dump)
+        package = scope.get("__package__")
+        if package is None:
+            name = str(scope.get("__name__") or "")
+            package = name if "__path__" in scope else name.rpartition(".")[0]
+        self._imports(source.tree, import_statements(source.tree), package)
         global_names = _global_names(source.text)
+        # The others are local variables, whatever the module has under that name.
+        chains = [c for c in _referenced_names(source.tree) if global_names is None or c[0] in global_names]
+        self._names(chains, scope)
+
+    def _names(self, chains: list[tuple[str, ...]], scope: dict[str, Any]) -> None:
         done = set()
-        for chain in _referenced_names(source.tree):
-            if global_names is not None and chain[0] not in global_names:
-                continue  # a local variable, whatever the module has under that name
+        for chain in chains:
             obj = scope.get(chain[0], _MISSING)
             used, in_library = 1, False
             while used < len(chain) and isinstance(obj, types.ModuleType):
                 in_library = self._is_library(obj.__name__)
-                obj = getattr(obj, chain[used], _MISSING)
+                inner = f"{obj.__name__}.{chain[used]}"
+                if not in_library and counts_by_file(inner):
+                    self._module(inner)  # as before it was loaded
+                    obj = _MISSING
+                else:
+                    obj = getattr(obj, chain[used], _MISSING)
                 used += 1
             variable = ".".join(chain[:used])
             if variable in done:
@@ -459,18 +505,101 @@ class _Hasher:
                 with _reading(variable):
                     self.reference(obj)
 
+    # ---------------- imports inside functions ----------------
+
+    def _imports(self, tree: ast.AST, statements: list[ast.AST], package: str) -> None:
+        """Follow the imports in a function, or in a file that is not loaded, wherever they stand in it."""
+        bound: list[tuple[str, Any]] = []
+        for node in statements:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    module, top = self._module(alias.name), alias.name.partition(".")[0]
+                    if alias.asname is None and top != alias.name and top not in self._missing:
+                        module = self._module(top)  # that is what the name stands for
+                    bound.append((alias.asname or top, module))
+                continue
+            name = "." * node.level + (node.module or "")
+            if node.level:
+                try:
+                    name = importlib.util.resolve_name(name, package)
+                except (ImportError, ValueError):
+                    self._not_found(name)
+                    continue
+            module = self._module(name)
+            if module is not None and node.names[0].name == "*":  # in an imported file
+                bound += [(key, item) for key, item in list(vars(module).items()) if not key.startswith("__")]
+                continue
+            for alias in node.names:
+                inner = f"{name}.{alias.name}"
+                item = None if module is None else getattr(module, alias.name, None)
+                if name not in self._missing and not self._is_library(name) and alias.name != "*":
+                    # A module in the package, else something its file defines.
+                    if isinstance(item, types.ModuleType) and item.__name__ != inner:
+                        pass
+                    elif item is None or isinstance(item, types.ModuleType):
+                        item = self._module(inner) if find_module(inner) is not None else None
+                bound.append((alias.asname or alias.name, item))
+        chains = _referenced_names(tree) if any(item is not None for _, item in bound) else []
+        for name, item in bound:
+            if item is not None:
+                self._names([(name,), *(chain for chain in chains if chain[0] == name)], {name: item})
+
+    def _module(self, name: str) -> Any:
+        """Hash the module that an import names, and the packages it is in, by their files.
+
+        Returns it instead when it is to be followed by name: a module of the user that was loaded before."""
+        module = None
+        parts = name.split(".")
+        for end in range(1, len(parts) + 1):
+            part = ".".join(parts[:end])
+            module = sys.modules.get(part)
+            if module is not None and not counts_by_file(part) and not self._is_library(part):
+                continue
+            module = None
+            found = find_module(part)
+            if found is None:
+                self._not_found(part)
+                break
+            if self._is_library(part, found.place):
+                if part not in self._imported:
+                    self._imported.add(part)
+                    paradoc = part == "paradoc"
+                    version = _module_fingerprint(sys.modules[part]) if paradoc else package_version(part, found)
+                    remember(part, version.encode(), found.place or part)
+                    self._add("package", version)
+                break  # with all that is in it
+            if part not in self._imported:
+                self._imported.add(part)
+                self._add("module", part)
+                if found.file is not None:
+                    self._file(part, found.file, part if found.folders is not None else part.rpartition(".")[0])
+        return module
+
+    def _file(self, name: str, file: str, package: str) -> None:
+        with _reading(f"module {name}"):
+            content = read_module(file)
+        remember(name, content.digest, file)
+        self._files[file] = hashlib.sha256(content.data).digest()
+        self._add("file", content.digest)
+        if content.tree is not None:
+            self._imports(content.tree, content.imports, package)
+
+    def _not_found(self, name: str) -> None:
+        self._missing.add(name)
+        self._add("not found", name)
+
     # ---------------- library code ----------------
 
-    def _is_library(self, module_name: str) -> bool:
+    def _is_library(self, module_name: str, file: Optional[str] = None) -> bool:
         top = module_name.partition(".")[0]
         if top == "paradoc":
             return True
         if top == self._own_package:
             return False
-        file = getattr(sys.modules.get(module_name), "__file__", None)
+        file = file or getattr(sys.modules.get(module_name), "__file__", None)
         if not file:
             return top in sys.stdlib_module_names
-        return file.startswith(_STDLIB) or not {"site-packages", "dist-packages"}.isdisjoint(Path(file).parts)
+        return file.startswith(_STDLIB) or not SITE_FOLDERS.isdisjoint(Path(file).parts)
 
     def _library_label(self, obj: Any) -> Optional[str]:
         """Name and version of a callable that a library module itself offers under that name."""
@@ -583,11 +712,11 @@ def _evaluated(obj: Any, name: str) -> Any:
         return f"<{type(exc).__name__}>"
 
 
-def _loaded_globals(code: types.CodeType) -> set[str]:
-    names = {step.argval for step in dis.get_instructions(code) if step.opname in ("LOAD_GLOBAL", "LOAD_NAME")}
+def _operands(code: types.CodeType, *instructions: str) -> set[str]:
+    names = {step.argval for step in dis.get_instructions(code) if step.opname in instructions}
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
-            names |= _loaded_globals(const)
+            names |= _operands(const, *instructions)
     return names
 
 

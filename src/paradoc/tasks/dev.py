@@ -2,16 +2,17 @@
 
 The local-development loop:
 
-1. Run `build_document(doc_root, compile=True)` in a child process to
-   populate the static bundle under `<work_dir>/_build/static` (or
-   wherever OneDoc lands it).
-2. Spin up a plain `http.server` over the bundle directory so the
+1. Run `build_document(doc_root)` in a child process. Whatever
+   paradoc.toml says about outputs and their target, it exports the web
+   page with its reader into a folder of the preview's own,
+   `<work_dir>/.paradoc-preview`.
+2. Spin up a plain `http.server` over that folder so the
    browser can fetch index.html + JSON + GLBs. It listens on this
    computer only, unless another host is asked for.
 3. Spin up a `websockets` server on a sibling port that the injected
    reload script connects to.
-4. Inject a tiny `<script>` into `index.html` that opens the WS and
-   reloads the page on any message.
+4. Add a tiny `<script>` to `index.html` as it is sent, which opens the
+   WS and reloads the page on any message. The file stays as built.
 5. Use `watchdog` to observe source-side files (tasks.py, filters.py,
    paradoc.toml, every `.md` under report/, and the modules these
    import). On change, rebuild and broadcast a reload message.
@@ -38,10 +39,12 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import io
 import logging
 import logging.handlers
 import multiprocessing
 import os
+import re
 import socket
 import socketserver
 import sys
@@ -55,7 +58,7 @@ from typing import Optional
 from paradoc.frontend.local_access import LocalRequestHandler, host_allowed
 from paradoc.own_output import OwnOutput, default_work_dir
 
-from .config import load_task_config
+from .config import TaskConfig, load_task_config
 from .orchestrator import build_document, generated_dirs
 
 logger = logging.getLogger(__name__)
@@ -88,23 +91,19 @@ _RELOAD_SCRIPT_TEMPLATE = """
 </script>
 """.strip()
 
-_INJECTION_MARKER = "paradoc dev: auto-reload"
+#: In the work directory: the web page the preview shows.
+_PREVIEW_DIR = ".paradoc-preview"
 
 
-def _inject_reload_script(index_html: Path, ws_port: int) -> None:
-    """Insert the reload script into index.html if it isn't already there."""
-    if not index_html.exists():
-        logger.warning(f"no index.html at {index_html}; reload script not injected")
-        return
-    html = index_html.read_text()
-    if _INJECTION_MARKER in html:
-        return  # already injected from a previous run
-    script = _RELOAD_SCRIPT_TEMPLATE.format(ws_port=ws_port)
-    if "</body>" in html:
-        html = html.replace("</body>", script + "\n</body>", 1)
-    else:
-        html = html + script
-    index_html.write_text(html)
+def _with_reload_script(html: bytes, ws_port: int) -> bytes:
+    """The page with the reload script as the first thing in its head.
+
+    Not before `</body>` or `</head>`: the reader's own script comes before those and has both in its strings.
+    Nothing but the doctype comes before the first `<head>`."""
+    script = _RELOAD_SCRIPT_TEMPLATE.format(ws_port=ws_port).encode()
+    head = re.search(rb"<head(\s[^>]*)?>", html, re.IGNORECASE)
+    start = head.end() if head else 0
+    return html[:start] + script + html[start:]
 
 
 def _addresses(host: str) -> list[str]:
@@ -161,16 +160,30 @@ def _free_port(preferred: Optional[int] = None, host: str = "localhost") -> int:
 
 
 class _BundleServer(threading.Thread):
-    """`http.server` running in a background thread over a directory, on one address."""
+    """`http.server` running in a background thread over a directory, on one address.
 
-    def __init__(self, root: Path, port: int, address: str = "127.0.0.1") -> None:
+    `root` can be set to another directory while it runs."""
+
+    def __init__(self, root: Path, port: int, ws_port: int, address: str = "127.0.0.1") -> None:
         super().__init__(daemon=True, name=f"paradoc-dev-http-{address}")
-        # `directory` kwarg landed in 3.7; supported via closure here.
-        root_str = str(root)
+        self.root = root
+        bundle = self
 
         class _Handler(LocalRequestHandler):
             def __init__(self, *args, **kwargs):
-                super().__init__(*args, directory=root_str, **kwargs)
+                super().__init__(*args, directory=str(bundle.root), **kwargs)
+
+            def send_head(self):
+                index = Path(self.directory) / "index.html"
+                if Path(self.translate_path(self.path)) not in (index, index.parent) or not index.is_file():
+                    return super().send_head()
+                page = _with_reload_script(index.read_bytes(), ws_port)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return io.BytesIO(page)
 
             def log_message(self, fmt, *args):
                 logger.debug("http: " + fmt % args)
@@ -286,8 +299,10 @@ def _build_child(connection, log_level: int, doc_root: Path, build_kwargs: dict)
     bundle_dir = None
     files = set()
     try:
-        _, one = build_document(doc_root, fail_on_block_errors=False, **build_kwargs)
-        bundle_dir = _resolve_bundle_dir(one)
+        config = load_task_config(doc_root / "paradoc.toml", profile=build_kwargs["profile"])
+        preview_dir = _preview_dir(doc_root, config, build_kwargs["work_dir"])
+        build_document(doc_root, fail_on_block_errors=False, preview_dir=preview_dir, **build_kwargs)
+        bundle_dir = preview_dir
     except KeyboardInterrupt:
         return  # Ctrl-C reaches both processes; the parent ends the loop
     except Exception as exc:  # noqa: BLE001
@@ -382,13 +397,19 @@ def _end(child, patience: float) -> None:
             child.join(2.0)
 
 
+def _preview_dir(doc_root: Path, config: TaskConfig, work_dir: Optional[Path]) -> Path:
+    return Path(work_dir or default_work_dir(config.source_dir or doc_root)).resolve() / _PREVIEW_DIR
+
+
 def _own_output(doc_root: Path, profile: str, work_dir: Optional[Path]) -> OwnOutput:
     """What the build of this profile writes: no change of the document."""
     config = load_task_config(doc_root / "paradoc.toml", profile=profile)
     source_dir = config.source_dir or doc_root
     work_dir = Path(work_dir or default_work_dir(source_dir))
     # The work directory as a whole, also where it is beside the source directory: tasks can write there.
-    return OwnOutput(source_dir, work_dir, [work_dir, *generated_dirs(doc_root, config, None)])
+    # The preview is named too: a work directory that holds the source is not left out as a whole.
+    folders = [work_dir, _preview_dir(doc_root, config, work_dir), *generated_dirs(doc_root, config, None)]
+    return OwnOutput(source_dir, work_dir, folders)
 
 
 def _is_ignored(path: Path, doc_root: Path, own_output: Optional[OwnOutput] = None) -> bool:
@@ -463,10 +484,8 @@ async def serve_and_watch(
         raise BuildProcessError(f"the initial build of {doc_root.name} failed, see the log")
     logger.info(f"bundle at {bundle_dir}")
 
-    _inject_reload_script(bundle_dir / "index.html", ws_port_resolved)
-
     # HTTP server threads.
-    http_servers = [_BundleServer(bundle_dir, http_port, address) for address in addresses]
+    http_servers = [_BundleServer(bundle_dir, http_port, ws_port_resolved, address) for address in addresses]
     for http_server in http_servers:
         http_server.start()
     shown = f"[{host}]" if ":" in host else host or "0.0.0.0"
@@ -536,6 +555,10 @@ async def serve_and_watch(
                 last_event_at = time.monotonic()
                 pending_rebuild.set()
 
+        def show(folder: Path) -> None:
+            for http_server in http_servers:
+                http_server.root = folder
+
         watch_files(imported.union(filter(Path.is_file, watched)), build_started)
 
         try:
@@ -546,7 +569,7 @@ async def serve_and_watch(
                 profile=profile,
                 no_cache=no_cache,
                 work_dir=work_dir,
-                ws_port=ws_port_resolved,
+                show=show,
                 debounce_ms=debounce_ms,
                 last_event_at_ref=lambda: last_event_at,
                 before_build=before_build,
@@ -567,7 +590,7 @@ async def _rebuild_loop(
     profile: str,
     no_cache: bool,
     work_dir: Optional[Path],
-    ws_port: int,
+    show,
     debounce_ms: int,
     last_event_at_ref,
     before_build,
@@ -592,7 +615,7 @@ async def _rebuild_loop(
         if bundle_dir is None:
             continue  # the log says why
 
-        _inject_reload_script(bundle_dir / "index.html", ws_port)
+        show(bundle_dir)
         elapsed = (time.monotonic() - t0) * 1000
         logger.info(f"rebuild done in {elapsed:.0f} ms — reloading clients")
         await bus.broadcast('{"event":"reload"}')
@@ -607,22 +630,3 @@ def _modified(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
-
-
-def _resolve_bundle_dir(one) -> Path:
-    """Best-effort resolution of where OneDoc wrote the static bundle.
-
-    OneDoc's compile() puts the static export under work_dir; the
-    actual subdirectory layout has shifted over time. Probe a couple
-    of known patterns and return the first that exists; fall back to
-    work_dir itself.
-    """
-    work_dir = Path(one.work_dir)
-    for candidate in (
-        work_dir / "_build" / "static",
-        work_dir / "static",
-        work_dir,
-    ):
-        if (candidate / "index.html").exists():
-            return candidate
-    return work_dir

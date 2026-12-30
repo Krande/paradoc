@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+
+import pypandoc
 import pytest
+from docx import Document
 
 from paradoc import OneDoc
 from paradoc.filters import Filter, attr
@@ -99,3 +103,95 @@ def test_a_document_with_an_unknown_condition_does_not_build(tmp_path):
     one = OneDoc(tmp_path / "doc", work_dir=tmp_path / "work")
     with pytest.raises(ConditionError, match="no filter registered as 'nobody'"):
         one.compile("Out", export_format="html")
+
+
+CONDITION = "<!-- if a.yes -->\nBranch A\n<!-- else -->\nBranch B\n<!-- endif -->\n"
+
+NO_CODE_BLOCK_IS_OPEN_BEHIND = [
+    "```code``` is a span.",
+    "```code```",
+    "````code```` is a span.",
+    "- item\n\n  ```code``` is a span.",
+    "~~~word~~~ is text.",  # behind tildes there is one word at most
+    "```",  # no line closes it
+    "~~~ python",
+    "- ```python\n  x\n  ```",
+    "1. ~~~ {.python}\n   x\n   ~~~",
+]
+
+# The condition stands at the @.
+CODE_BLOCKS = [
+    "```python\n@```",
+    "``` python\n@```",
+    "```{.python}\n@```",
+    '``` {.python title="a`b"}\n@```',
+    "~~~\n@~~~",
+    "~~~ python\n@~~~",
+    '~~~ {.python title="```"}\n@~~~',
+    "~~~python~\n@~~~",
+    "````\n```\n@````",
+    "```\n~~~\n@```",
+    "```\n``` x\n@`````",
+    "```\n    ```\n@```",
+    "- item\n\n  ```python\n@  ```",
+    "- ```python\n@  ```",
+]
+
+
+@pytest.mark.parametrize("line", NO_CODE_BLOCK_IS_OPEN_BEHIND)
+def test_conditions_behind_a_line_that_leaves_no_code_block_open(line):
+    text = f"{line}\n\n{CONDITION}"
+    assert _apply(text) == f"{line}\n\nBranch A\n"
+    assert _apply(text.replace("a.yes", "a.no")) == f"{line}\n\nBranch B\n"
+
+
+@pytest.mark.parametrize("block", CODE_BLOCKS)
+def test_only_the_conditions_in_a_code_block_are_text(block):
+    code = block.replace("@", CONDITION) + "\n\n"
+    assert _apply(code + CONDITION) == code + "Branch A\n"
+
+
+def test_pandoc_sees_the_same_code_blocks():
+    def blocks_with_word(text):
+        ast = json.loads(pypandoc.convert_text(text, "json", format="markdown"))
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict) and node.get("t") == "CodeBlock":
+                found.append("word" in node["c"][1])
+            elif isinstance(node, (dict, list)):
+                for child in node.values() if isinstance(node, dict) else node:
+                    walk(child)
+
+        walk(ast["blocks"])
+        return sum(found)
+
+    assert {b: blocks_with_word(b.replace("@", "word\n") + "\n\nword\n") for b in CODE_BLOCKS} == dict.fromkeys(
+        CODE_BLOCKS, 1
+    )
+    lines = NO_CODE_BLOCK_IS_OPEN_BEHIND
+    assert {line: blocks_with_word(f"{line}\n\nword\n") for line in lines} == dict.fromkeys(lines, 0)
+
+
+@pytest.mark.parametrize("export_format", ["html", "docx"])
+@pytest.mark.parametrize("flag, kept, dropped", [(True, "Branch A", "Branch B"), (False, "Branch B", "Branch A")])
+def test_an_export_has_one_branch_behind_a_line_that_starts_with_a_code_span(
+    tmp_path, export_format, flag, kept, dropped
+):
+    main = tmp_path / "doc" / "00-main"
+    main.mkdir(parents=True)
+    condition = CONDITION.replace("a.yes", "flag")
+    (main / "test.md").write_text(
+        f"# Title\n\n```code``` is a span.\n\n{condition}\n```python\nshown = 1\n{condition}```\n\nEnd.\n",
+        encoding="utf-8",
+    )
+    one = OneDoc(tmp_path / "doc", work_dir=tmp_path / "work")
+    one.variables["flag"] = flag
+    one.compile("Out", export_format=export_format)
+    (out,) = (tmp_path / "work" / "_dist").rglob(f"Out.{export_format}")
+    if export_format == "docx":
+        text = "\n".join(p.text for p in Document(str(out)).paragraphs)
+    else:
+        text = out.read_text(encoding="utf-8")
+    # The code block shows both.
+    assert (text.count(kept), text.count(dropped)) == (2, 1)
