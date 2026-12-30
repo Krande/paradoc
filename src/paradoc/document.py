@@ -468,7 +468,9 @@ class OneDoc:
         page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
         shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
         with English names of days and months (Word uses the text's language when it updates the
-        field), and as ``MM/dd/yyyy`` when the field has none."""
+        field), and as ``MM/dd/yyyy`` when the field has none. The text switches Upper, Lower, FirstCap
+        and Caps are followed too. A field with another switch, or on a name that isn't given, keeps its
+        text, and a warning names it."""
         from paradoc.io.word.exporter import WordExporter
 
         return WordExporter(
