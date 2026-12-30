@@ -64,7 +64,7 @@ def open_site(tmp_path, monkeypatch, page):
     ],
     ids=["other-without-caption", "other-first", "other-not-printed", "other-with-caption"],
 )
-def test_a_figure_opens_the_data_of_its_own_plot(open_site, page, uses, shown):
+def test_a_figure_opens_the_data_of_its_own_plot(open_site, page, wait_for_images, uses, shown):
     """An image without a caption has no interactive figure."""
     requests = []
     page.on("request", lambda r: requests.append(r.url))
@@ -77,6 +77,7 @@ def test_a_figure_opens_the_data_of_its_own_plot(open_site, page, uses, shown):
         page.reload()
         requests.clear()
         figures.nth(i).wait_for(timeout=30000)
+        wait_for_images(page)
         figures.nth(i).hover()
         figures.nth(i).locator("button:has-text('Interactive')").click()
         page.locator("svg.main-svg").first.wait_for(timeout=30000)
