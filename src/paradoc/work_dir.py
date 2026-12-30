@@ -21,16 +21,12 @@ import sqlite3
 
 from .config import logger
 from .db import DbManager
-
-MARKER = ".paradoc-work.json"
-PLOT_CACHE = ".paradoc_cache"
-# What paradoc writes in a work directory beside data.db and the marker. Nothing else is ever deleted:
-# the caller may have files of their own there.
-OUTPUTS = ("_build", "_dist", PLOT_CACHE)
-SQLITE_FILES = ("", "-journal", "-wal", "-shm")
+from .own_output import MARKER, OUTPUTS, PLOT_CACHE, SQLITE_FILES
 
 
 class WorkDir:
+    """Beside OUTPUTS and the database, nothing in it is ever deleted: the caller may have files of their own there."""
+
     def __init__(self, path: pathlib.Path, source_dir: pathlib.Path):
         self.path = path
         self.source = pathlib.Path(source_dir).resolve()

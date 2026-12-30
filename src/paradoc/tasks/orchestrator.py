@@ -24,7 +24,12 @@ from typing import Any, Optional
 from paradoc.exceptions import BuildFailed
 
 from .cache import TaskCache
-from .config import StaticExportConfig, build_executor_from_config, load_task_config
+from .config import (
+    StaticExportConfig,
+    TaskConfig,
+    build_executor_from_config,
+    load_task_config,
+)
 from .context import BuildContext
 from .discovery import discover_tasks
 from .filter_binding import bind_filter_handles
@@ -33,6 +38,19 @@ from .registry import TaskRegistry, reset_default_registry
 from .runner import Runner
 
 logger = logging.getLogger(__name__)
+
+
+def _static_target(doc_root: Path, static_cfg: Optional[StaticExportConfig]) -> Path:
+    cfg = static_cfg if static_cfg is not None else StaticExportConfig()
+    return doc_root / cfg.target
+
+
+def generated_dirs(doc_root: Path, config: TaskConfig, cache_dir: Optional[Path], export_format: Any = None) -> list:
+    """The folders a build writes beside the work directory; they can lie in the document's folder."""
+    folders = [cache_dir or doc_root / ".paradoc-cache"]
+    if "static" in (config.outputs if export_format is None else [export_format]):
+        folders.append(_static_target(doc_root, config.static))
+    return folders
 
 
 def _dispatch_static(
@@ -47,9 +65,7 @@ def _dispatch_static(
     resolve against the doc_root.
     """
     cfg = static_cfg if static_cfg is not None else StaticExportConfig()
-    target = Path(cfg.target)
-    if not target.is_absolute():
-        target = doc_root / target
+    target = _static_target(doc_root, cfg)
     logger.info(f"exporting static web bundle to {target}")
     one.export_static(
         target,
@@ -196,6 +212,7 @@ def build_document(
             runner=runner,
             doc_root=doc_root,
             chapter_numbering=config.chapter_numbering,
+            generated_dirs=generated_dirs(doc_root, config, cache_dir, export_format),
         )
 
         # Pre-register filters from doc_root (not source_dir) so the

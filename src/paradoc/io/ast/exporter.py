@@ -583,7 +583,7 @@ class ASTExporter:
                 for base in bases
                 if pathlib.Path(base).is_dir()
                 for m in pathlib.Path(base).rglob(name)
-                if m.is_file()
+                if m.is_file() and not (base == self.one_doc.source_dir and self.one_doc.own_output.covers(m))
             }
         )
         if len(matches) == 1:

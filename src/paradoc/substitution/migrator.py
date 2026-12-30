@@ -25,6 +25,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from paradoc.own_output import OwnOutput
+
 _LEGACY_KEY_RE = re.compile(r"\{\{__(\w+)__\}\}")
 _LEGACY_VAR_RE = re.compile(r"\{\{(?!__)([^{}]+?)\}\}")
 _TBL_ANNO_PREFIX = "{tbl:"
@@ -106,9 +108,12 @@ def migrate_file(path: Path, *, dry_run: bool = False) -> MigrationResult:
 
 
 def migrate_tree(root: Path, *, dry_run: bool = False) -> list[MigrationResult]:
-    """Migrate every `.md` file under `root` (recursive)."""
+    """Migrate every `.md` file under `root` (recursive), except the copies builds left there."""
     results: list[MigrationResult] = []
+    own_output = OwnOutput(root)
     for md_path in sorted(root.rglob("*.md")):
+        if own_output.covers(md_path):
+            continue
         results.append(migrate_file(md_path, dry_run=dry_run))
     return results
 
