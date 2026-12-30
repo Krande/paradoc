@@ -123,6 +123,23 @@ def wait_for_frontend():
 
 
 @pytest.fixture
+def wait_for_images():
+    """Wait until every image in the rendered part of the document has loaded.
+
+    An image has no height before that: when it loads, what comes after it moves away from under the mouse,
+    and the buttons that show only while a figure is hovered go. For documents whose images all exist.
+    """
+
+    def _wait(page: Page):
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('[data-search-root] img')]"
+            ".every(i => i.complete && i.naturalWidth > 0)"
+        )
+
+    return _wait
+
+
+@pytest.fixture
 def open_interactive_viewer():
     """Switch a 3D figure from its static poster to the live viewer."""
 

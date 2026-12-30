@@ -19,6 +19,7 @@ from paradoc.docstore.static_plots import (
     index_from_bulk,
     plot_file_name,
 )
+from paradoc.io.file_names import join_with_own_names
 from paradoc.numbering import crossref_args, crossref_filters
 from paradoc.utils import ImageNames
 
@@ -200,33 +201,23 @@ class ASTExporter:
         one = self.one_doc
 
         # Build concatenated markdown with source file markers
-        md_parts = []
-        source_markers = []  # Track marker positions and corresponding files
+        md_files = [*one.md_files_main, *one.md_files_app]
+        source_markers = [
+            _source_marker(f"<!-- PARADOC_SOURCE_FILE: {md_file.path} -->", md_file) for md_file in md_files
+        ]
 
-        # Add main files with markers
-        for md_file in one.md_files_main:
-            marker = f"<!-- PARADOC_SOURCE_FILE: {md_file.path} -->"
-            source_markers.append(_source_marker(marker, md_file))
-            md_parts.append(marker)
-            md_parts.append(md_file.read_built_file())
+        def join(texts: List[str]) -> str:
+            parts = [part for source, text in zip(source_markers, texts) for part in (source["marker"], text)]
+            parts.insert(2 * len(one.md_files_main), "\n\n\\appendix\n\n")
+            return "\n\n".join(parts)
 
-        # Add appendix marker
-        md_parts.append("\n\n\\appendix\n\n")
-
-        # Add appendix files with markers
-        for md_file in one.md_files_app:
-            marker = f"<!-- PARADOC_SOURCE_FILE: {md_file.path} -->"
-            source_markers.append(_source_marker(marker, md_file))
-            md_parts.append(marker)
-            md_parts.append(md_file.read_built_file())
-
-        combined_str = "\n\n".join(md_parts)
+        combined_str, text_format = join_with_own_names([md_file.read_built_file() for md_file in md_files], join)
 
         with _shelf_citation_env(one):
             ast_json = pypandoc.convert_text(
                 combined_str,
                 to="json",
-                format="markdown",
+                format=text_format,
                 extra_args=[
                     "-M2GB",
                     "+RTS",
