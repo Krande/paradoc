@@ -10,6 +10,7 @@ from PIL import Image
 from paradoc import OneDoc
 from paradoc.common import Table
 from paradoc.db import dataframe_to_plot_data, dataframe_to_table_data
+from paradoc.exceptions import BuildFailed
 
 # The second use of the database table `load` is labelled `load_1`.
 REUSED = '${ load }\n\n${ load(sort_by="b") }\n'
@@ -43,10 +44,13 @@ def _prepare(one) -> str:
 
 def _build(one, fmt, tmp_path) -> str:
     """Export, and return the markdown the export was made from."""
-    if fmt == "web":
-        assert one.export_static(tmp_path / "site", include_frontend=False)
-    else:
-        one.compile("doc", export_format=fmt, update_docx_with_com=False)
+    try:
+        if fmt == "web":
+            assert one.export_static(tmp_path / "site", include_frontend=False)
+        else:
+            one.compile("doc", export_format=fmt, update_docx_with_com=False)
+    except BuildFailed as exc:  # the case whose reference is unresolved
+        assert [e.name for e in exc.errors] == ["${ load_1 }"]
     return one.md_files_main[0].read_built_file()
 
 

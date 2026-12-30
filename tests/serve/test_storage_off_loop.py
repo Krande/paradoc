@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -81,7 +82,7 @@ def s3_store(tmp_path, bundle):
 
 
 class SlowObjects:
-    """An object store whose range reads wait at a gate."""
+    """An object store whose objects are read from only after a wait at a gate."""
 
     def __init__(self, inner, gate):
         self._inner, self._gate = inner, gate
@@ -89,9 +90,15 @@ class SlowObjects:
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
-    def get_range(self, *args, **kwargs):
-        self._gate.wait()
-        return self._inner.get_range(*args, **kwargs)
+    def get(self, key):
+        got = self._inner.get(key)
+
+        def stream(**kwargs):
+            if key.endswith(".glb"):
+                self._gate.wait()
+            return got.stream(**kwargs)
+
+        return SimpleNamespace(meta=got.meta, stream=stream)
 
 
 class WatchedFile:
@@ -106,6 +113,9 @@ class WatchedFile:
         if self._gate is not None:
             self._gate.wait()
         return self._fh.read(n)
+
+    def fileno(self):
+        return self._fh.fileno()
 
     def close(self):
         self._fh.close()
@@ -184,14 +194,14 @@ def test_frontend_file_read_does_not_block_other_requests(bundle, tmp_path, monk
     static = tmp_path / "static"
     static.mkdir()
     (static / "index.html").write_bytes(b"<html></html>")
-    real_read = Path.read_bytes
+    real_open = Path.open
 
-    def _read(self):
+    def _open(self, *args, **kwargs):
         if self.name == "index.html":
             gate.wait()
-        return real_read(self)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _read)
+    monkeypatch.setattr(Path, "open", _open)
     app = create_app(doc_store=LocalDocStore(bundle), static_dir=static)
     _check_not_blocked(app, "/some/page", gate, b"<html></html>")
 

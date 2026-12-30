@@ -13,6 +13,12 @@ bundle:
   s3Url: ""                # e.g. s3://my-bucket/reports
   localPath: "/data/bundle"
 
+# Uploads (`paradoc publish`).
+upload:
+  # The largest file of a document, in MB (1 to 10240). A proxy in front of the
+  # server may have a lower limit of its own, see the README.
+  maxFileMb: 200
+
 # Auth posture.
 #
 # The legacy header-trust mode (X-Auth-Request-User) was replaced by an

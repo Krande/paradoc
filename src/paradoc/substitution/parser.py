@@ -12,8 +12,7 @@ Grammar::
 
 Design notes
 ------------
-- The body is matched with a non-greedy regex that forbids `}` inside the
-  body. String literals containing `}` are therefore not allowed in v1; this
+- The body ends at the first `}`. String literals containing `}` are therefore not allowed in v1; this
   keeps the tokenizer trivial and avoids ambiguity with markdown attribute
   blocks. We can revisit if a real use case shows up.
 - Argument values are parsed via `ast.parse` and validated to be `Constant`
@@ -30,13 +29,14 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from .errors import SubstitutionError
+from .fmtspec import validate_fmtspec
+from .maths import Braces, Use, read_dollars
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-# Match `${...}` substitutions in markdown source. The body cannot contain
-# raw `}` because that's our terminator. Escapes/strings-with-`}` are not
-# supported in v1.
-_SUBSTITUTION_RE = re.compile(r"\$\{([^}]*)\}")
+# A `{{name}}`. Its name and flags hold any character but braces and line breaks. So LaTeX such as `{{x}^{2}}`
+# is no reference, and two references on a line are two matches.
+LEGACY_REFERENCE_RE = re.compile(r"{{([^{}\n]+)}}")
 
 # Backtick code spans (`...` or ``...``) and fenced code blocks (```...```)
 # — substitutions inside these are documentation, not references, and
@@ -81,27 +81,71 @@ class Substitution:
         return f"{self.name}.{self.attr}" if self.attr else self.name
 
 
+@dataclass(frozen=True)
+class BrokenSubstitution:
+    """A `${...}` in the text that is no reference, such as `${ a( }`, and why."""
+
+    raw: str
+    span: tuple[int, int]
+    reason: str
+
+
+@dataclass(frozen=True)
+class Scan:
+    """Every `${...}` of a text, in order, and the `{{name}}` that are maths."""
+
+    #: Each with where it is: `Braces.parsed` is the `Substitution`, or None for one that is broken or empty.
+    braces: list[Braces]
+    #: The spans of what looks like a `{{name}}` but starts maths: `${{x}}$`, `$${{x}} = 1$$`.
+    maths_names: list[tuple[int, int]]
+
+
+def scan_substitutions(text: str) -> Scan:
+    """Read the `${...}` of `text`, without those in code and those that start maths (see `maths`)."""
+
+    def parse(body: str, start: int) -> tuple[Substitution, Use]:
+        span = (start, start + len(body) + 3)
+        sub = parse_substitution_body(body, raw=text[slice(*span)], span=span)
+        try:
+            validate_fmtspec(sub.fmtspec or "d")
+        except SubstitutionError:
+            return sub, Use.MATHS
+        return sub, Use.EITHER if body.strip() == sub.name else Use.REFERENCE
+
+    code = [m.span() for regex in (_CODE_FENCE_RE, _CODE_SPAN_RE) for m in regex.finditer(text)]
+    dollars = read_dollars(text, code, parse)
+    names = (LEGACY_REFERENCE_RE.match(text, pos) for pos in dollars.maths_starts)
+    # `${{x}}` behind a price is a dollar sign and a `{{x}}`, not a broken `${...}`.
+    braces = [b for b in dollars.braces if not LEGACY_REFERENCE_RE.match(text, b.start + 1)]
+    return Scan(braces, [m.span() for m in names if m])
+
+
 def find_substitutions(text: str) -> Iterator[Substitution]:
-    """Yield each `${...}` substitution found in `text`, in order.
+    """Yield each `${...}` reference found in `text`, in order.
 
-    Skips matches that fall inside markdown code spans / fenced code
-    blocks — those are docs of the syntax, not references to substitute.
+    Passes over markdown code spans and fenced code blocks, which show the syntax; over an escaped `\\${`; and
+    over maths that starts with a brace, such as `${a}$`. It does not raise for a `${...}` that is no reference
+    (`${ a( }`): `find_broken_substitutions` yields those.
     """
-    masked_spans: list[tuple[int, int]] = []
-    for cm in _CODE_FENCE_RE.finditer(text):
-        masked_spans.append(cm.span())
-    for cm in _CODE_SPAN_RE.finditer(text):
-        masked_spans.append(cm.span())
+    for braces in scan_substitutions(text).braces:
+        if braces.parsed is not None:
+            yield braces.parsed
 
-    def in_code(start: int, end: int) -> bool:
-        return any(s <= start and end <= e for s, e in masked_spans)
 
-    for match in _SUBSTITUTION_RE.finditer(text):
-        if in_code(*match.span()):
-            continue
-        body = match.group(1)
-        sub = parse_substitution_body(body, raw=match.group(0), span=match.span())
-        yield sub
+def find_broken_substitutions(text: str) -> Iterator[BrokenSubstitution]:
+    """Yield each `${...}` of `text` that is meant as a reference but can't be read as one, in order.
+
+    `${}` names nothing and is no broken reference.
+    """
+    for braces in scan_substitutions(text).braces:
+        if braces.parsed is None:
+            raw = text[braces.start : braces.end]
+            if raw[2:-1].strip():
+                yield BrokenSubstitution(raw, (braces.start, braces.end), broken_reason(raw, braces.error))
+
+
+def broken_reason(raw: str, error: Exception | None) -> str:
+    return str(error).removesuffix(f" (in {raw!r})")
 
 
 def parse_substitution_body(
