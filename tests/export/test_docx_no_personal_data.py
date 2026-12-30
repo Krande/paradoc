@@ -55,8 +55,8 @@ STYLE_NAMES = {
     *("Obsah tabulky", "Style Caption + Bold Not Italic Left"),
 }
 STYLE_ALIASES = {
-    *("Heading 1", "X.", "headmain", "Heading1", "_Heading 2", "X.X", "al2", "Heading2DBM", "Heading2DBM1"),
-    *("Section", "X.X.X", "Heading 3DBM", "Heading 3DBM1", "Heading 4DBM"),
+    *("Heading 1", "X.", "headmain", "Heading1", "_Heading 2", "X.X", "al2"),
+    *("Section", "X.X.X"),
     *("Indent normal", "Indent normal1", "Normal Indent", "Normal Indent 2", "Char1"),
 }
 
