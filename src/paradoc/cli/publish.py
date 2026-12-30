@@ -12,6 +12,7 @@ it up in ``api_tokens`` and resolves to the issuing user.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -28,6 +29,8 @@ MB = 1024 * 1024
 MAX_FILE_SIZE_UNTOLD = 8 * MB
 # How long the server may take no data, or give no answer: an upload waits there while others are under way.
 TIMEOUT_S = 600
+# How long it may take to tell its limit.
+INFO_TIMEOUT_S = 60
 
 app = typer.Typer(add_completion=False, help="Compile and publish a paradoc bundle.")
 
@@ -48,12 +51,16 @@ def _fail(message: str) -> typer.Exit:
 def _max_file_size(base: str) -> int:
     """The largest file that the server takes, in bytes."""
     try:
-        with urllib.request.urlopen(f"{base}/api/info", timeout=60) as res:
-            limit = json.loads(res.read())["max_upload_bytes"]
-    except (urllib.error.HTTPError, ValueError, KeyError, TypeError):
+        with urllib.request.urlopen(f"{base}/api/info", timeout=INFO_TIMEOUT_S) as res:
+            answer = res.read()
+    except urllib.error.HTTPError:
         return MAX_FILE_SIZE_UNTOLD
-    except OSError as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # the last two: no usable address
         raise _fail(f"the server at {base} can't be reached: {getattr(exc, 'reason', exc)}")
+    try:
+        limit = json.loads(answer)["max_upload_bytes"]
+    except (ValueError, KeyError, TypeError):
+        return MAX_FILE_SIZE_UNTOLD
     return limit if isinstance(limit, int) else MAX_FILE_SIZE_UNTOLD
 
 
@@ -146,6 +153,8 @@ def publish(
             "use a token from POST /api/me/tokens, not the OIDC bearer.\n"
         )
         raise typer.Exit(2)
+    # Asked before the build, which can take long: a wrong address shows at once.
+    max_size = _max_file_size(base)
 
     # Local import keeps `paradoc publish --help` snappy and avoids
     # pulling pandoc/pypandoc into the CLI module-load path.
@@ -169,7 +178,7 @@ def publish(
     # document exists is refused before any other file is stored.
     paths = sorted(bundle_root.rglob("*"), key=lambda p: (p != bundle_root / "manifest.json", p))
     files = {fp.relative_to(bundle_root).as_posix(): fp for fp in paths if fp.is_file()}
-    _check_sizes(files, _max_file_size(base))
+    _check_sizes(files, max_size)
     for rel, fp in files.items():
         encoded = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
         url = f"{base}/api/scopes/{scope_segment}/docs/" f"{urllib.parse.quote(resolved_doc_id)}/bundle/{encoded}"

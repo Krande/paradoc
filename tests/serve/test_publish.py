@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import threading
+import socket
 import tracemalloc
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -17,49 +16,6 @@ import paradoc  # noqa: E402
 from paradoc.cli import publish as publish_module  # noqa: E402
 
 MB = 1024 * 1024
-
-
-class Receiver:
-    """A server that notes what it gets. ``info`` is its answer to /api/info, None for a 404."""
-
-    def __init__(self):
-        self.info = None
-        self.refusal = None
-        self.got = {}
-        receiver = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def _answer(self, status, body):
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                known = self.path == "/api/info" and receiver.info is not None
-                self._answer(200 if known else 404, receiver.info if known else b"{}")
-
-            def do_PUT(self):
-                left = size = int(self.headers["Content-Length"])
-                while left:
-                    left -= len(self.rfile.read(min(left, 64 * 1024)))
-                receiver.got[self.path.partition("/bundle/")[2]] = size
-                self._answer(*(receiver.refusal or (200, b"{}")))
-
-            def log_message(self, *args):
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-
-@pytest.fixture
-def receiver():
-    receiver = Receiver()
-    yield receiver
-    receiver.server.shutdown()
-    receiver.server.server_close()
 
 
 @pytest.fixture
@@ -120,12 +76,35 @@ def test_a_server_that_does_not_tell_its_limit_has_8_mb(receiver, publish, info)
     assert receiver.got == {}
 
 
-def test_a_server_that_is_not_there_is_named(receiver, publish):
-    receiver.server.shutdown()
-    receiver.server.server_close()
-    res = publish()
-    assert res.exit_code == 1
-    assert receiver.url in res.output and "can't be reached" in res.output
+@pytest.mark.parametrize(
+    "server, reason",
+    [
+        ("refuses", "refused"),
+        ("unknown host", ""),  # the system's own words, which differ
+        ("never answers", "timed out"),
+        ("no address", "unknown url type"),
+    ],
+)
+def test_a_server_that_cannot_be_reached_is_named_before_the_build(receiver, publish, monkeypatch, server, reason):
+    monkeypatch.setattr(paradoc, "OneDoc", lambda *args, **kwargs: pytest.fail("the document was built"))
+    if server == "never answers":
+        monkeypatch.setattr(publish_module, "INFO_TIMEOUT_S", 0.3)
+    monkeypatch.setenv("no_proxy", "*")  # a proxy would answer for the unknown host
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = {
+            "refuses": receiver.url,
+            "unknown host": "http://paradoc.invalid",
+            "never answers": f"http://127.0.0.1:{silent.getsockname()[1]}",
+            "no address": "paradoc.invalid",
+        }[server]
+        if server == "refuses":
+            receiver.close()
+        monkeypatch.setenv("PARADOC_VIEWER_URL", url)
+        res = publish()
+    assert res.exit_code == 1 and isinstance(res.exception, SystemExit)
+    (line,) = res.output.splitlines()
+    start = f"the server at {url} can't be reached: "
+    assert line.startswith(start) and len(line) > len(start) and reason in line
 
 
 def test_a_refusal_by_a_proxy_is_told_apart(receiver, publish):
