@@ -9,6 +9,7 @@ import pytest
 from paradoc import OneDoc
 from paradoc.db import DbManager, dataframe_to_table_data
 from paradoc.db.models import ThreeDData
+from paradoc.exceptions import BuildFailed
 from paradoc.tasks import build_document
 
 
@@ -53,7 +54,9 @@ def test_sources_with_the_same_folder_name_do_not_share_data(tmp_path, monkeypat
     other = OneDoc(b)
 
     assert other.work_dir == one.work_dir == tmp_path / "temp" / "report"
-    assert "from_a" not in _html(other)
+    with pytest.raises(BuildFailed, match="{{__tbl__}}"):
+        _html(other)
+    assert "from_a" not in (other.dist_dir / "D.html").read_text(encoding="utf-8")
 
 
 def test_only_paradocs_own_entries_are_cleared_for_another_source(tmp_path):
@@ -347,7 +350,9 @@ def test_a_table_a_task_no_longer_returns_is_gone(tmp_path):
     html = _build(src, work, ("tbl", "dropped"), ("kept", "still"))
     assert "dropped" in html and "still" in html
 
-    html = _build(src, work, ("kept", "still"), outputs=("odt", "html"))
+    with pytest.raises(BuildFailed, match="{{__tbl__}}"):
+        _build(src, work, ("kept", "still"), outputs=("odt", "html"))
+    html = (work / "_dist" / "D.html").read_text(encoding="utf-8")
     assert "dropped" not in html and "still" in html
 
 

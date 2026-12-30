@@ -11,6 +11,7 @@ from docx.oxml import parse_xml
 from docx.oxml.ns import qn
 
 from paradoc import OneDoc
+from paradoc.exceptions import BuildFailed
 from paradoc.io.html.exporter import HTMLExporter
 
 from .test_numbers_match_html import _norm, _png, _table, _Word
@@ -392,15 +393,26 @@ def test_automatic_labels_that_repeat(export):
     assert len(word.stored) == 6 and all(stored == shown for stored, shown in word.stored)
 
 
-def test_one_label_in_two_files_does_not_stop_the_export(tmp_path):
+def test_one_label_in_two_files_fails_the_build_after_the_docx_is_written(tmp_path):
     for i in (1, 2):
         path = tmp_path / "doc" / "00-main" / f"{i}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"# Chapter {i}\n\nSee @tbl:same.\n\n{_table(f'Values {i}', 'same')}", encoding="utf-8")
+        table = _table(f"Values {i}", "same").replace("| 1 | 2 |", f"| cell {i} | 2 |")
+        path.write_text(f"# Chapter {i}\n\nSee @tbl:same.\n\n{table}", encoding="utf-8")
     one = OneDoc(tmp_path / "doc", work_dir=tmp_path / "work")
-    one.compile("doc", export_format="docx", update_docx_with_com=False)
+    with pytest.raises(BuildFailed) as info:
+        one.compile("doc", export_format="docx", update_docx_with_com=False)
 
-    assert (one.dist_dir / "doc.docx").is_file()
+    (error,) = info.value.errors
+    assert error.kind == "web bundle"
+    assert "the label tbl:same is given twice, in 00-main/1.md" in error.message and "00-main/2.md" in error.message
+
+    doc = Document(str(one.dist_dir / "doc.docx"))
+    assert [p.text for p in doc.paragraphs if p.style.name == "Heading 1"] == ["Chapter 1", "Chapter 2"]
+    captions = [p.text for p in doc.paragraphs if "Values" in p.text]
+    assert len(captions) == 2 and captions[0].endswith("Values 1") and captions[1].endswith("Values 2")
+    cells = [cell.text for table in doc.tables for row in table.rows for cell in row.cells]
+    assert [text for text in cells if text.startswith("cell")] == ["cell 1", "cell 2"]
 
 
 def test_bookmarks_are_valid(export):
