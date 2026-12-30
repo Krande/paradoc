@@ -9,7 +9,6 @@ downloaded as before, but opened as a page of its own it runs no script and has 
 
 import base64
 import hashlib
-from functools import lru_cache
 from html.parser import HTMLParser
 
 # The page of a file opened on its own: no script, no origin; an SVG or HTML file keeps its look.
@@ -41,7 +40,6 @@ class _InlineScripts(HTMLParser):
             self.scripts[-1].append(data)
 
 
-@lru_cache(maxsize=4)
 def page_policy(html: bytes) -> str:
     """The Content-Security-Policy of a page of the reader, with the hash of each of its inline scripts.
 
