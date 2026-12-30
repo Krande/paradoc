@@ -96,6 +96,7 @@ def build_document(
     runner_hooks: Optional[dict] = None,
     pdf_overrides: Optional[dict] = None,
     fail_on_block_errors: bool = True,
+    preview_dir: Optional[Path] = None,
 ):
     """Run the task DAG and compile the document.
 
@@ -134,6 +135,9 @@ def build_document(
         A figure source or plot that fails, a reference that resolves to nothing, a missing image or an
         incomplete web bundle does not stop the build. With True (the default) `BuildFailed` is raised once every
         output is written; pass False to get the result back anyway (the errors are on `OneDoc.build_errors`).
+    preview_dir : Path | None
+        Export the web page with its reader into this folder, whatever the profile's `outputs`, `target` and
+        `include_frontend` say. It takes the place of the `"static"` output; the other outputs are still built.
 
     Returns
     -------
@@ -153,6 +157,9 @@ def build_document(
 
         base = config.pdf.model_dump(exclude_unset=True) if config.pdf is not None else {}
         config.pdf = PdfExportConfig.model_validate(_deep_merge(base, pdf_overrides))
+    own_folders = generated_dirs(doc_root, config, cache_dir, export_format)
+    if preview_dir is not None:
+        own_folders.append(Path(preview_dir))
 
     registry = TaskRegistry()
     discover_tasks(doc_root=doc_root, registry=registry, explicit_modules=config.task_modules)
@@ -212,7 +219,7 @@ def build_document(
             runner=runner,
             doc_root=doc_root,
             chapter_numbering=config.chapter_numbering,
-            generated_dirs=generated_dirs(doc_root, config, cache_dir, export_format),
+            generated_dirs=own_folders,
         )
 
         # Pre-register filters from doc_root (not source_dir) so the
@@ -251,6 +258,12 @@ def build_document(
         else:
             formats = []
 
+        static_cfg = config.static
+        if preview_dir is not None:
+            formats = [fmt for fmt in formats if fmt != "static"] + ["static"]
+            shown = {"target": str(Path(preview_dir).resolve()), "include_frontend": True}
+            static_cfg = (static_cfg or StaticExportConfig()).model_copy(update=shown)
+
         failed_blocks: list = []
         for fmt in formats:
             compile_kwargs: dict[str, Any] = {"auto_open": auto_open}
@@ -260,7 +273,7 @@ def build_document(
                 compile_kwargs["pdf_config"] = config.pdf
             try:
                 if fmt == "static":
-                    _dispatch_static(one, doc_root, config.static)
+                    _dispatch_static(one, doc_root, static_cfg)
                 else:
                     one.compile(name, **compile_kwargs)
             except BuildFailed as exc:

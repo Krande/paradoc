@@ -54,6 +54,7 @@ from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 from .cells import Cell
 from .discovery import path_modules
+from .environments import Environment, UnknownEnvironmentError, pixi_environment
 
 logger = logging.getLogger(__name__)
 
@@ -344,3 +345,28 @@ class HybridExecutor:
     def shutdown(self) -> None:
         self.in_process.shutdown()
         self.pixi.shutdown()
+
+
+def environment_of(executor: Executor, cell: Cell, known: dict[str, Environment]) -> Optional[Environment]:
+    """The environment `executor` runs the cell in. None for this process.
+
+    `known` keeps what was read, for the cells that share an environment. Raises `UnknownEnvironmentError` when
+    it cannot be told: an alias without an environment, a file that cannot be read, or another kind of
+    executor for a task with `env`."""
+    if isinstance(executor, HybridExecutor):
+        executor = executor.in_process if cell.task.env is None else executor.pixi
+    if isinstance(executor, InProcessExecutor):
+        return None
+    if not isinstance(executor, PixiSubprocessExecutor):
+        if cell.task.env is None:
+            return None
+        raise UnknownEnvironmentError(
+            f"{type(executor).__name__} does not tell what it is", "environment of the executor"
+        )
+    try:
+        name = executor._resolve_env(cell)
+    except Exception as exc:  # noqa: BLE001 - also whatever a callable `env` raises
+        raise UnknownEnvironmentError(repr(exc), f"environment of {cell.task.qualname}") from exc
+    if name not in known:
+        known[name] = pixi_environment(executor.pixi_toml, name)
+    return known[name]

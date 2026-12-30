@@ -44,6 +44,7 @@ from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .own_output import OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
+from .plot_drawing import draw
 from .substitution.legacy import (
     LegacyReference,
     blank_unprinted,
@@ -976,16 +977,16 @@ class OneDoc:
             if batch:
                 sizes = {"width": widths, "height": heights}
                 try:
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
                 except Exception:
                     # Fallback to ensure chrome is installed
                     from plotly.io._kaleido import get_chrome
 
                     get_chrome()
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
             else:
                 for fig, file, width, height in zip(figs, files, widths, heights):
-                    fig.write_image(file, format="png", width=width, height=height)
+                    draw(fig.write_image, file, format="png", width=width, height=height)
             for (plot_data, width, height, png, _), file in zip(plots, files):
                 os.replace(file, png)
                 self._build_plots[self._plot_id(plot_data, width, height)] = png
