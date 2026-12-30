@@ -4,9 +4,11 @@ import json
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_plot_data
+from paradoc.exceptions import BuildFailed
 
 
 def _doc(tmp_path):
@@ -88,7 +90,8 @@ def test_an_unresolved_image_is_not_swapped_for_another_file_with_the_same_name(
     (src / "00-main" / "main.md").write_text("# First\n\n![Gone](gone/fea.mesh.png){#fig:gone}\n", encoding="utf-8")
     one = OneDoc(src, work_dir=tmp_path / "work")
     out = tmp_path / "site"
-    assert one.export_static(out, include_frontend=False)
+    with pytest.raises(BuildFailed, match="gone/fea.mesh.png"):
+        one.export_static(out, include_frontend=False)
     assert not list(out.rglob("fea.mesh.png")) and not (out / "_images").exists()
 
 

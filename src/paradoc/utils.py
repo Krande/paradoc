@@ -52,9 +52,9 @@ def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
       rendered into `build_dir/<md_rel>/images/<key>.png`.
 
     Probe source first (cheap and the historical default), then fall
-    back to the matching build-dir path. Skipping when neither exists
-    instead of raising so a single missing image doesn't kill the rest
-    of the export — the html will just have a broken `<img>` ref.
+    back to the matching build-dir path. One that neither has is skipped:
+    the exporter may find it elsewhere, or the document may not show it (a
+    dropped condition). It reports what its output lacks.
     """
     source_dir = pathlib.Path(one.source_dir)
     build_dir = pathlib.Path(one.build_dir)
@@ -140,13 +140,14 @@ def convert_markdown(
         logger.info(output)
 
 
-def get_list_of_files(dir_path, file_ext=None, strict=False):
+def get_list_of_files(dir_path, file_ext=None, strict=False, skip=None):
     """
     Get a list of file and sub directories for a given directory
 
     :param dir_path: Parent directory in which the recursive search for files will take place
     :param file_ext: File extension
     :param strict: If True the function raiser errors when no files are found.
+    :param skip: Called with the path of each file and folder; those it returns True for are left out
     :return: list of all found files
     """
     all_files = []
@@ -156,9 +157,11 @@ def get_list_of_files(dir_path, file_ext=None, strict=False):
     for entry in list_of_file:
         # Create full path
         full_path = os.path.join(dir_path, entry).replace(os.sep, "/")
+        if skip is not None and skip(full_path):
+            continue
         # If entry is a directory then get the list of files in this directory
         if os.path.isdir(full_path):
-            all_files += get_list_of_files(full_path, file_ext, strict)
+            all_files += get_list_of_files(full_path, file_ext, strict, skip)
         else:
             all_files.append(full_path)
 
