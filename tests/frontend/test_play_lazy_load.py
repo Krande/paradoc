@@ -11,10 +11,7 @@ Covers both the static export (served over HTTP) and paradoc-serve's REST mode.
 from __future__ import annotations
 
 import http.server
-import socket
 import socketserver
-import threading
-import time
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +20,8 @@ import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_plot_data
+
+from .servers import http_server, uvicorn_server
 
 N_SECTIONS = 8
 FILLER = "Filler paragraph with enough words in it to wrap across a line or two of the page.\n\n" * 30
@@ -62,19 +61,7 @@ def _serve_dir(directory: Path):
 
     httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _QuietHandler)
     httpd.daemon_threads = True
-    thread = threading.Thread(
-        target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True, name="lazy-static-http"
-    )
-    thread.start()
-    return f"http://127.0.0.1:{httpd.server_address[1]}", thread, httpd
-
-
-def _free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    return http_server(httpd)
 
 
 @pytest.fixture
@@ -86,19 +73,14 @@ def static_site(tmp_path):
     out_dir = tmp_path / "site"
     assert one.export_static(out_dir), "export_static failed"
     assert (out_dir / "plots_index.json").exists()
-    base, thread, httpd = _serve_dir(out_dir)
-    try:
+    with _serve_dir(out_dir) as base:
         yield f"{base}/index.html"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=2.0)
 
 
 @pytest.fixture
 def rest_site(tmp_path):
     pytest.importorskip("fastapi")
-    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("uvicorn")
 
     test_dir = tmp_path / "doc"
     _write_doc(test_dir)
@@ -115,21 +97,8 @@ def rest_site(tmp_path):
     fh = FrontendHandler(one, host="localhost", port=13579)
     assert fh.ensure_frontend_extracted()
     app = create_app(doc_store=LocalDocStore(bundle), static_dir=fh.resources_dir)
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=_free_port(), log_level="warning", access_log=False)
-    )
-    thread = threading.Thread(target=server.run, daemon=True, name="lazy-rest-serve")
-    thread.start()
-    deadline = time.time() + 10
-    while not getattr(server, "started", False):
-        if time.time() > deadline:
-            pytest.fail("paradoc-serve did not start")
-        time.sleep(0.05)
-    try:
-        yield f"http://127.0.0.1:{server.config.port}/?doc=LazyDoc"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
+    with uvicorn_server(app) as base:
+        yield f"{base}/?doc=LazyDoc"
 
 
 def _is_plot_data(url: str) -> bool:

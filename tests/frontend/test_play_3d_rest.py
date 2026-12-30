@@ -19,9 +19,6 @@ Skipped when FastAPI/uvicorn aren't installed (the `serve` extra).
 from __future__ import annotations
 
 import hashlib
-import socket
-import threading
-import time
 from pathlib import Path
 from typing import Literal
 
@@ -31,6 +28,8 @@ from paradoc import OneDoc
 from paradoc.figure_sources import models as figmod
 from paradoc.figure_sources.filters import register_filter
 from paradoc.figure_sources.filters.base import FigureSourceFilter, RenderResult
+
+from .servers import uvicorn_server
 
 _FIXTURE_GLB = Path(__file__).parent.parent.parent / "files" / "doc_figure_sources" / "files" / "cad.glb"
 
@@ -87,16 +86,6 @@ def _patch_create_figure_source(monkeypatch):
     monkeypatch.setattr(preproc, "create_figure_source", _patched_create)
 
 
-def _free_port() -> int:
-    """Grab an unused TCP port on localhost. Race-y vs. another binder
-    but good enough for a single test run."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
 @pytest.fixture
 def served_bundle(tmp_path):
     """Compile a tiny doc, then spin up `paradoc-serve` against the
@@ -145,34 +134,13 @@ def served_bundle(tmp_path):
     assert fh.ensure_frontend_extracted(), "frontend.zip not extracted"
     frontend_dir = fh.resources_dir
 
-    import uvicorn
-
     from paradoc.docstore import LocalDocStore
     from paradoc.serve.app import create_app
 
     app = create_app(doc_store=LocalDocStore(bundle), static_dir=frontend_dir)
 
-    port = _free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
-    server = uvicorn.Server(config)
-
-    server_thread = threading.Thread(target=server.run, daemon=True, name="paradoc-serve-test")
-    server_thread.start()
-
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        if getattr(server, "started", False):
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("paradoc-serve test server did not start within 10s")
-
-    base = f"http://127.0.0.1:{port}"
-    try:
+    with uvicorn_server(app) as base:
         yield base, "RestTestDoc"
-    finally:
-        server.should_exit = True
-        server_thread.join(timeout=5.0)
 
 
 def _attach_recorders(page):
