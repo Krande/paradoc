@@ -74,8 +74,8 @@ class WordExporter:
         file_references = self._convert_markdown_files_to_docx(one)
 
         # Step 2: Compose main and appendix documents
-        composer_main = add_to_composer(self.main_tmpl, one.md_files_main)
-        composer_app = add_to_composer(self.app_tmpl, one.md_files_app)
+        composer_main = add_to_composer(self.main_tmpl, one.md_files_main, self.document_properties)
+        composer_app = add_to_composer(self.app_tmpl, one.md_files_app, self.document_properties)
 
         # Step 3: Extract and format all caption elements (tables, figures, equations)
         # This replaces the previous approach of calling format_tables/format_figures twice
@@ -85,8 +85,12 @@ class WordExporter:
         format_paragraphs_and_headings(composer_app.doc, one.appendix_heading_map, style_doc=composer_main.doc)
 
         # Step 5: Merge documents
+        # The merge turns fields on properties of the appendix template alone into plain text: look first. They
+        # are filled in at the end, as the formatting treats a paragraph with text unlike an empty one.
+        fields_left_alone = self._fill_property_fields(composer_app.doc, dry_run=True)
+        fields_left_alone = [field for field in fields_left_alone if field[-1] == "body"]  # the rest isn't merged
         composer_main.doc.add_page_break()
-        composer_main.append(composer_app.doc)
+        composer_main.append(composer_app.doc, keep_fields=self.document_properties)
         logger.info("[WordExporter] Merged main document and appendix")
 
         # Step 6: Update display numbers and convert cross-references
@@ -102,7 +106,11 @@ class WordExporter:
         fix_bookmark_ids(composer_main.doc)
         complete_fields(composer_main.doc, self.ref_helper)
 
-        # Step 9: Save and optionally update with COM automation
+        # Step 9: Show the document properties: the fields' text, before Word updates them
+        fields_left_alone += self._fill_property_fields(composer_main.doc)
+        self._report_fields_left_alone(fields_left_alone)
+
+        # Step 10: Save and optionally update with COM automation
         self._save_document(composer_main, output_name, dest_file, check_open_docs)
 
     def _convert_markdown_files_to_docx(self, one_doc):
@@ -304,6 +312,25 @@ class WordExporter:
         # Print registry for debugging
         ref_helper.print_registry()
 
+    def _fill_property_fields(self, doc, dry_run=False):
+        """Show the document properties in the document's fields, and return the fields that were left alone."""
+        if not self.document_properties:
+            return []
+        from paradoc.io.word.compose.properties import CustomProperties
+
+        return CustomProperties(doc).fill_fields(self.document_properties, dry_run)
+
+    @staticmethod
+    def _report_fields_left_alone(fields):
+        """One warning for each name and reason, with the places. ``fields``: ``(name, reason, place)`` each."""
+        found = {}
+        for name, reason, place in fields:
+            _, places = found.setdefault((name.lower(), reason), (name, set()))
+            places.add(place)
+        for (_, reason), (name, places) in found.items():
+            where = ", ".join(place for place in ("header", "footer", "body") if place in places)
+            logger.warning(f"[WordExporter] DOCPROPERTY field '{name}' ({where}) keeps its text: {reason}")
+
     def _save_document(self, composer, output_name, dest_file, check_open_docs):
         """Save the document and optionally update with COM automation.
 
@@ -320,10 +347,7 @@ class WordExporter:
         if self.document_properties:
             from paradoc.io.word.compose.properties import CustomProperties
 
-            props = CustomProperties(composer.doc)
-            props.set_properties(self.document_properties)
-            for name, value in self.document_properties.items():
-                props.update(name, value)  # the fields' text, before Word updates them
+            CustomProperties(composer.doc).set_properties(self.document_properties)
         print(f'Saving Composed Document to "{dest_file}"')
         composer.save(dest_file)
 

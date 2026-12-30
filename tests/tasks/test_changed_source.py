@@ -875,3 +875,62 @@ def test_source_edited_while_another_process_runs_the_cell(tmp_path, caplog):
     _write(tmp_path, "def number():\n    return 111\n")
     _forget_helper()
     assert _build(tmp_path) == ([111], 0)
+
+
+INSIDE = """
+from paradoc.tasks import task
+
+@task
+def read():
+    EDIT
+    from changing_helper import number
+    return number()
+"""
+
+
+def test_edited_module_that_was_imported_inside_the_function(tmp_path, caplog):
+    tasks = INSIDE.replace("EDIT", "pass")
+    _write(tmp_path, "def number():\n    return 111\n", tasks)
+    assert _build(tmp_path) == ([111], 0)
+    assert _build(tmp_path) == ([111], 1)  # it is loaded now, and still the same
+    _write(tmp_path, "def number():\n    return 222222\n", tasks)
+    with caplog.at_level(logging.WARNING, logger="paradoc"):
+        assert _build(tmp_path) == ([111], 0)
+    [warning] = _changed_warnings(caplog)
+    assert "changing_helper" in warning
+    assert _build_in_new_process(tmp_path) == ([222222], 0)
+
+
+def test_module_edited_before_the_function_imports_it(tmp_path, caplog):
+    """The key is of the file as it was; the body imports what is there when it runs."""
+    edit = "if edit:\n        from pathlib import Path\n        Path(edit).write_text('def number(): return 222222')"
+    tasks = INSIDE.replace("EDIT", edit).replace("read()", "read(edit=None)")
+    _write(tmp_path, "def number():\n    return 111\n", tasks)
+    edited = {"read": {"edit": [str(tmp_path / "changing_helper.py")]}}
+    with caplog.at_level(logging.WARNING, logger="paradoc"):
+        assert _build(tmp_path, fanout_overrides=edited) == ([222222], 0)
+    assert "changed while it ran" in caplog.text
+    assert not list((tmp_path / "cache").rglob("*.pkl"))
+
+
+@pytest.mark.parametrize(
+    "statement, missing",
+    [
+        ("import changing_folder.inner.leaf as m", ""),  # folders without an `__init__.py`
+        ("from changing_folder.inner import leaf as m", ""),
+        ("import changing_folder.inner.nothing as m", "changing_folder.inner.nothing"),
+        ("from . import something", "."),
+        ("import importlib.metadata, json.decoder", ""),
+    ],
+)
+def test_modules_that_are_not_found_are_named(tmp_path, statement, missing):
+    (tmp_path / "changing_folder" / "inner").mkdir(parents=True)
+    (tmp_path / "changing_folder" / "inner" / "leaf.py").write_text(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import only_for_type_checkers\n"
+    )
+    _write(tmp_path, "", TASKS)
+    (tmp_path / "tasks.py").write_text(f"def f():\n    {statement}\n")
+    namespace: dict = {"__name__": "tasks_of_a_test"}
+    exec(compile((tmp_path / "tasks.py").read_text(), str(tmp_path / "tasks.py"), "exec", dont_inherit=True), namespace)
+    assert ast_source_hash(namespace["f"]).missing == ({missing} if missing else set())
+    assert "changing_folder.inner.leaf" not in sys.modules

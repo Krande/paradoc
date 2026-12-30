@@ -25,6 +25,15 @@ CUSTOM_PROPERTY_TYPES = {
 }
 MIN_PID = 2  # Property IDs have to start with 2
 
+# The names Word gives a DOCPROPERTY field of its own accord (ISO/IEC 29500-1, 17.16.5.16), in lower case.
+BUILT_IN_PROPERTIES = frozenset(
+    (
+        "author bytes category characters characterswithspaces comments company createtime hyperlinkbase keywords "
+        "lastprinted lastsavedby lastsavedtime lines manager nameofapplication odmadocid pages paragraphs "
+        "revisionnumber security subject template title totaleditingtime words"
+    ).split()
+)
+
 
 def value2vt(value):
     if isinstance(value, bool):
@@ -249,15 +258,18 @@ class CustomProperties(object):
         """This method searches for all doc-properties in the document and
         in section headers and footers.
         """
-        docprops = []
+        return [docprop for _, element in self._stories() for docprop in self._find_docprops_in(element, name=name)]
+
+    def _stories(self):
+        """``(place, element)`` for each header and footer of the document, and for its body."""
         for section in self.doc.sections:
             all_header_footers = [
-                section.first_page_header,
-                section.header,
-                section.even_page_header,
-                section.first_page_footer,
-                section.footer,
-                section.even_page_footer,
+                ("header", section.first_page_header),
+                ("header", section.header),
+                ("header", section.even_page_header),
+                ("footer", section.first_page_footer),
+                ("footer", section.footer),
+                ("footer", section.even_page_footer),
             ]
             # word seems to keep "hidden" header and footer definitions, so
             # even though some may have been deactivated via the
@@ -267,52 +279,143 @@ class CustomProperties(object):
             # we deliberately bypass the `different_first_page_header_footer`
             # accessor method and check via the underlying `_has_definition`
             # method if the header/footer has a definition in xml.
-            for container in all_header_footers:
+            for place, container in all_header_footers:
                 if container._has_definition and not container.is_linked_to_previous:
-                    docprops.extend(self._find_docprops_in(container.part.element, name=name))
+                    yield place, container.part.element
 
-        docprops.extend(self._find_docprops_in(self.doc.element.body, name=name))
-
-        return docprops
+        yield "body", self.doc.element.body
 
     def _find_docprops_in(self, element, name=None):
         # First we search for the simple fields:
-        sfield_nodes = xpath(element, ".//w:fldSimple[contains(@w:instr, 'DOCPROPERTY ')]")
-
-        docprops = [SimpleField(sfield_node) for sfield_node in sfield_nodes]
+        docprops = [SimpleField(sfield_node) for sfield_node in xpath(element, ".//w:fldSimple")]
 
         # Now for the complex fields
-        cfield_nodes = xpath(element, ".//w:instrText[contains(.,'DOCPROPERTY ')]")
+        docprops.extend(ComplexField(parts.instr[0], parts) for parts in _complex_fields(element) if parts.instr)
 
-        docprops.extend([ComplexField(cfield_node) for cfield_node in cfield_nodes])
-
+        # A field of another kind has no name. Word compares the names without regard to case.
+        docprops = [docprop for docprop in docprops if docprop.name is not None]
         if name is not None:
-            docprops = filter(lambda prop: prop.name == name, docprops)
+            docprops = [docprop for docprop in docprops if docprop.name.lower() == name.lower()]
         return docprops
+
+    def fill_fields(self, properties, dry_run=False):
+        """Show the given properties in the document's fields. ``dry_run``: change nothing.
+
+        Returns ``(name, reason, place)`` for each field that keeps its text although it shows a custom property.
+        """
+        values = {name.lower(): value for name, value in properties.items()}
+        left_alone = []
+        for place, element in self._stories():
+            for docprop in self._find_docprops_in(element):
+                key = docprop.name.lower()
+                if docprop.name and key not in values:
+                    if key not in BUILT_IN_PROPERTIES:
+                        left_alone.append((docprop.name, "no property of this name was given", place))
+                elif docprop.problem:
+                    left_alone.append((docprop.name, docprop.problem, place))
+                elif not dry_run:
+                    docprop.update(values[key], language=self.language)
+        return left_alone
 
     def update_all(self):
         """Update all the document's doc-properties."""
-        docprops = self.find_docprops_in_document()
-        available_docprops = dict(self.items())
-
-        for docprop in docprops:
-            value = available_docprops.get(docprop.name)
-            if value is None:
-                continue
-            docprop.update(value, language=self.language)
+        self.fill_fields({name: value for name, value in self.items() if value is not None})
 
     def update(self, name, value):
         """Update all instances of a given doc-property in the document."""
-        docprops = self.find_docprops_in_document(name)
-        for docprop in docprops:
-            docprop.update(value, language=self.language)
+        self.fill_fields({name: value})
 
     def dissolve_fields(self, name):
-        """Remove the property fields but keep their value."""
-        docprops = self.find_docprops_in_document(name)
+        """Remove the property fields but keep their value.
 
-        for docprop in docprops:
-            docprop.replace_field_with_value()
+        Only fields written as Word's dialog writes them are removed: the name, a date format if any, and
+        MERGEFORMAT. The others stay fields.
+        """
+        for docprop in self.find_docprops_in_document(name):
+            if docprop.can_be_dissolved():
+                docprop.replace_field_with_value()
+
+
+# A field's instruction: its kind, the property's name and the switches. A value is quoted or reaches to the
+# next switch; blanks before it are optional, a closing quote may be missing, and a backslash in it is doubled.
+_VALUE = r'\s*(?:["“”]((?:\\.|[^"“”\\])*)["“”]?|((?:\\\\|[^\\])*))'
+_DOCPROPERTY = re.compile(r'\s*DOCPROPERTY(?![^\s"“”\\])' + _VALUE, flags=re.IGNORECASE | re.DOTALL)
+_SWITCH = re.compile(r"\\(\S)" + _VALUE, flags=re.DOTALL)
+
+
+def _value(quoted, unquoted):
+    """The text of a ``_VALUE``."""
+    text = unquoted.strip().strip('"“”') if quoted is None else quoted
+    return re.sub(r"\\(.)", r"\1", text, flags=re.DOTALL).strip()
+
+
+def _upper(text):
+    # Letter by letter, as Word does it: a letter whose capital is two letters (ß) stays.
+    return "".join(char.upper() if len(char.upper()) == 1 else char for char in text)
+
+
+# What a \* switch does to the text. An apostrophe inside a word doesn't start a new one, a hyphen does.
+_TEXT_FORMATS = {
+    "mergeformat": lambda text: text,  # these two choose the look only
+    "charformat": lambda text: text,
+    "upper": _upper,
+    "lower": lambda text: text.lower(),
+    "firstcap": lambda text: re.sub(r"\A[\W_]*[^\W\d_]", lambda match: _upper(match.group()), text),
+    "caps": lambda text: re.sub(r"(?<![^\W_])(?<![^\W_]['’])[^\W\d_]", lambda match: _upper(match.group()), text),
+}
+
+
+class _ComplexFieldParts(object):
+    """The nodes of one complex field: its w:fldChar, w:instrText and w:t elements, without a nested field's."""
+
+    def __init__(self, begin):
+        self.begin = begin
+        self.separate = None
+        self.end = None
+        self.instr = []
+        self.texts = []
+        self.nested = False
+
+
+def _complex_fields(root):
+    """The parts of each complete complex field in the element. The nodes of one can be spread over several
+    runs, or stand in a single one."""
+    w = "{{{}}}".format(NS["w"])
+    fields, open_fields = [], []
+    for node in root.iter(w + "fldChar", w + "instrText", w + "t", w + "fldSimple"):
+        tag = QName(node).localname
+        kind = node.get(w + "fldCharType") if tag == "fldChar" else None
+        if kind == "begin":
+            if open_fields:
+                open_fields[-1].nested = True
+            open_fields.append(_ComplexFieldParts(node))
+        elif not open_fields:
+            continue
+        elif kind == "separate":
+            open_fields[-1].separate = node
+        elif kind == "end":
+            field = open_fields.pop()
+            field.end = node
+            fields.append(field)
+        elif tag == "fldSimple":
+            open_fields[-1].nested = True
+        elif tag == "instrText" and open_fields[-1].separate is None:
+            open_fields[-1].instr.append(node)
+        elif tag == "t" and open_fields[-1].separate is not None:
+            open_fields[-1].texts.append(node)
+    return fields
+
+
+def _show_text(texts, value):
+    """Write the value into the first w:t and drop the others, which hold the rest of the old text."""
+    first_run = texts[0].getparent()
+    texts[0].text = value
+    for text in texts[1:]:
+        run = text.getparent()
+        if run is first_run or xpath(run, "w:fldChar"):
+            run.remove(text)
+        elif run.getparent() is not None:
+            run.getparent().remove(run)
 
 
 class FieldBase(object):
@@ -324,11 +427,19 @@ class FieldBase(object):
 
     def __init__(self, field_node):
         self.node = field_node
+        self.text_formats = []
+        self.problem = None  # why the field can't be filled in
         self.name, self.date_format = self._parse_fieldname_and_format()
         if not self.date_format:
             self.date_format = "short"
 
     def _format_value(self, value, language=None):
+        text = self._value_as_text(value)
+        for text_format in self.text_formats:
+            text = _TEXT_FORMATS[text_format](text)
+        return text
+
+    def _value_as_text(self, value):
         if isinstance(value, bool):
             return "Y" if value else "N"
         elif isinstance(value, datetime):
@@ -353,10 +464,38 @@ class FieldBase(object):
         raise NotImplementedError()
 
     def _parse_fieldname_and_format(self):
-        match = self.fieldname_and_format_search_expr.search(self._get_fieldname_string())
+        instruction = self._get_fieldname_string()
+        match = _DOCPROPERTY.match(instruction)
         if match is None:
             return None, None
-        return match.groups()
+        name, date_format, unknown = _value(*match.groups()), None, []
+        for switch in _SWITCH.finditer(instruction, match.end()):
+            value = _value(*switch.groups()[1:])
+            if switch.group(1) == "@":
+                date_format = value
+            elif switch.group(1) == "*" and value.lower() in _TEXT_FORMATS:
+                self.text_formats.append(value.lower())
+            else:
+                unknown.append(switch.group().strip())
+        if self._holds_a_field():
+            self.problem = "there is another field inside it"
+        elif not name:
+            self.problem = "it names no property"
+        elif unknown:
+            self.problem = "paradoc doesn't know its switch {}".format(" ".join(unknown))
+        elif self._spans_paragraphs():
+            self.problem = "it spans several paragraphs"
+        return name, date_format
+
+    def _holds_a_field(self):
+        raise NotImplementedError()
+
+    def _spans_paragraphs(self):
+        raise NotImplementedError()
+
+    def can_be_dissolved(self):
+        """Whether :meth:`CustomProperties.dissolve_fields` removes the field."""
+        return self.fieldname_and_format_search_expr.search(self._get_fieldname_string()) is not None
 
 
 class SimpleField(FieldBase):
@@ -368,12 +507,21 @@ class SimpleField(FieldBase):
     attr_name = "{{{}}}instr".format(NS["w"])
 
     def _get_fieldname_string(self):
-        return self.node.attrib[self.attr_name]
+        return self.node.get(self.attr_name, "")
+
+    def _holds_a_field(self):
+        return bool(xpath(self.node, ".//w:fldSimple | .//w:fldChar"))
+
+    def _spans_paragraphs(self):
+        return bool(xpath(self.node, ".//w:p"))
 
     def update(self, value, language=None):
-        text = xpath(self.node, ".//w:t")
-        if text:
-            text[0].text = self._format_value(value, language=language)
+        texts = xpath(self.node, ".//w:t")
+        if not texts:
+            run = parse_xml('<w:r xmlns:w="{}"><w:t/></w:r>'.format(NS["w"]))
+            self.node.append(run)
+            texts = [run[0]]
+        _show_text(texts, self._format_value(value, language=language))
 
     def replace_field_with_value(self):
         parent = self.node.getparent()
@@ -400,24 +548,40 @@ class ComplexField(FieldBase):
     XPATH_FOLLOWING_SEPARATES = './following-sibling::w:r/w:fldChar[@w:fldCharType="separate"]/..'
     XPATH_TEXTS = "w:instrText"
 
-    def __init__(self, field_node):
+    def __init__(self, field_node, parts=None):
         # run and paragraph containing the field
         self.w_r = field_node.getparent()
         self.w_p = self.w_r.getparent()
+        if parts is None:
+            fields = _complex_fields(field_node.getroottree().getroot())
+            parts = next((field for field in fields if any(node is field_node for node in field.instr)), None)
+        if parts is None:
+            raise InvalidComplexField("Complex field without begin or end node is not supported")
+        self.parts = parts
         super(ComplexField, self).__init__(field_node)
 
     def _get_fieldname_string(self):
-        """The field name can be split up in several instrText runs
-        so we look for all the instrText nodes between the begin and either
-        separate or end runs
-        """
-        separate_run = self.get_separate_run()
-        last = self.w_p.index(separate_run) if separate_run is not None else self.w_p.index(self.end_run)
-        runs = [run for run in self._runs if self.w_p.index(run) < last]
-        texts = []
-        for run in runs:
-            texts.extend(xpath(run, self.XPATH_TEXTS))
-        return "".join([each.text for each in texts])
+        """The instruction can be split up in several instrText nodes, at any place."""
+        return "".join(node.text or "" for node in self.parts.instr)
+
+    def _holds_a_field(self):
+        return self.parts.nested
+
+    def _spans_paragraphs(self):
+        nodes = [self.parts.begin, self.parts.end, *self.parts.texts]
+        return len({next(node.iterancestors("{{{}}}p".format(NS["w"])), None) for node in nodes}) > 1
+
+    def can_be_dissolved(self):
+        # Only when the parts are runs of their own beside each other.
+        parts = self.parts
+        nodes = [parts.begin, parts.instr[0], parts.end] + ([] if parts.separate is None else [parts.separate])
+        runs = {node.getparent() for node in nodes}
+        return (
+            super(ComplexField, self).can_be_dissolved()
+            and not parts.nested
+            and len(runs) == len(nodes)
+            and all(run.getparent() is self.w_p for run in runs)
+        )
 
     @property
     def begin_run(self):
@@ -490,60 +654,42 @@ class ComplexField(FieldBase):
         return runs
 
     def update(self, value, language=None):
-        runs_after_separate = self.get_runs_for_update()
+        value = self._format_value(value, language=language)
+        if self.parts.texts:
+            _show_text(self.parts.texts, value)
+            return
 
-        if runs_after_separate:
-            first_w_r = runs_after_separate[0]
-            text = xpath(first_w_r, ".//w:t")
-            if text:
-                text[0].text = self._format_value(value, language=language)
-            # remove any additional text-nodes inside the first run. we
-            # update the first text-node only with the full cached
-            # docproperty value. if for some reason the initial cached
-            # value is split into multiple text nodes we remove any
-            # additional node after updating the first node.
-            for unnecessary_w_t in text[1:]:
-                first_w_r.remove(unnecessary_w_t)
+        # There is no text yet: add a run with the value, and the
+        # <w:fldChar w:fldCharType="separate"/> before it if that is missing too.
+        # The run with the "begin" node is the template of both, for its
+        # formatting (w:rPr).
+        def new_run(node):
+            run = deepcopy(self.parts.begin.getparent())
+            for child in list(run):
+                if QName(child).localname != "rPr":
+                    run.remove(child)
+            run.append(node)
+            return run
 
-            # if there are multiple runs between "separate" and "end" they
-            # all may contain a piece of the cached docproperty value. we
-            # can't reliably handle this situation and only update the
-            # first node in the first run with the full cached value. it
-            # appears any additional runs with text nodes should then be
-            # removed to avoid duplicating parts of the cached docproperty
-            # value.
-            for run in runs_after_separate[1:]:
-                text = xpath(run, ".//w:t")
-                if text:
-                    self.w_p.remove(run)
+        text = parse_xml('<w:t xmlns:w="{}"></w:t>'.format(NS["w"]))
+        text.text = value
+        separate, end = self.parts.separate, self.parts.end
+        new_nodes = [text]
+        if separate is None:
+            separate = deepcopy(self.parts.begin)
+            separate.set("{{{}}}fldCharType".format(NS["w"]), "separate")
+            new_nodes.insert(0, separate)
+
+        end_run = end.getparent()
+        if len(xpath(end_run, "w:fldChar | w:instrText")) > 1:
+            # The end shares its run with other parts of the field, so the new nodes go into that run.
+            for node in new_nodes:
+                end.addprevious(node)
         else:
-            # create a <w:fldChar w:fldCharType="separate"/> run using
-            # the <w:fldChar w:fldCharType="begin"/> run as a template.
-            # the node can contain all kind of formatting information, the
-            # easiest way to preserve it seems to base new nodes on an existing
-            # node.
-            # we just swap out the fldCharType from begin to separate.
-            separate_run = deepcopy(self.begin_run)
-            w_fld_char = xpath(separate_run, "w:fldChar")[0]
-            w_fld_char.set("{{{}}}fldCharType".format(NS["w"]), "separate")
-
-            # create new run containing the actual docproperty value using
-            # the <w:fldChar w:fldCharType="begin"/> run as a template.
-            # the node can contain all kind of formatting information, the
-            # easiest way to preserve it seems to base new nodes on an existing
-            # node.
-            # we drop the fldChar node and insert a text node instead.
-            value_run = deepcopy(self.begin_run)
-            value_run.remove(xpath(value_run, "w:fldChar")[0])
-            text = parse_xml('<w:t xmlns:w="{}"></w:t>'.format(NS["w"]))
-            text.text = self._format_value(value, language=language)
-            value_run.append(text)
-
-            # insert newly created nodes after the node containing the
-            # docproperty field code in <w:instrText>.
-            docprop_index = self.w_p.index(self.w_r)
-            self.w_p.insert(docprop_index + 1, separate_run)
-            self.w_p.insert(docprop_index + 2, value_run)
+            for node in new_nodes:
+                end_run.addprevious(new_run(node))
+        self.parts.separate = separate
+        self.parts.texts = [text]
 
     def replace_field_with_value(self):
         # Get list of <w:r> nodes for removal
