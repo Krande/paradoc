@@ -20,7 +20,7 @@ TEXT = "A sentence that is printed once."
 @pytest.fixture(autouse=True)
 def limited_copies(monkeypatch):
     """A build that copies its own copies would fill the disk: every file it copies goes through here."""
-    copy, count = shutil.copy, Counter()
+    copy, count = shutil.copyfile, Counter()
 
     def limited(source, target, **kwargs):
         count["copies"] += 1
@@ -28,7 +28,7 @@ def limited_copies(monkeypatch):
             pytest.fail(f"the build copies its own output: {target}")
         return copy(source, target, **kwargs)
 
-    monkeypatch.setattr(shutil, "copy", limited)
+    monkeypatch.setattr(shutil, "copyfile", limited)
 
 
 def write_document(folder: pathlib.Path) -> pathlib.Path:
@@ -168,18 +168,18 @@ def test_static_export_of_another_document_is_a_source(doc, tmp_path):
 
 
 @pytest.mark.parametrize("command", ["compile", "publish", "build"])
-def test_commands_in_the_folder_of_the_document(doc, monkeypatch, command):
+def test_commands_in_the_folder_of_the_document(doc, monkeypatch, receiver, outside, command):
     if command == "compile":
         from paradoc.cli.compile import app
 
         args, work = [".", "report", "--export-format", "html"], doc / "temp"
     elif command == "publish":
-        from paradoc.cli import publish
+        from paradoc.cli.publish import app
 
-        monkeypatch.setenv("PARADOC_VIEWER_URL", "http://localhost:1")
+        receiver.info = b'{"max_upload_bytes": 1000000}'
+        monkeypatch.setenv("PARADOC_VIEWER_URL", receiver.url)
         monkeypatch.setenv("PARADOC_VIEWER_TOKEN", "paradoc_x")
-        monkeypatch.setattr(publish, "_put", lambda *args: None)
-        app, args, work = publish.app, ["."], doc / "temp"
+        args, work = ["."], doc / "temp"
     else:
         from paradoc.tasks.cli import app
 
@@ -190,9 +190,25 @@ def test_commands_in_the_folder_of_the_document(doc, monkeypatch, command):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 0, result.output
         after.append(files(doc))
+        if command == "publish":
+            assert sorted(receiver.got) == outside("docx")[0]
+            assert receiver.got == {name: (work / "_build" / name).stat().st_size for name in receiver.got}
+            receiver.got.clear()
         built = [name for name in files(work / "_build") if name.endswith((".md", ".txt"))]
         assert built == ["00-main/images/note.txt", "00-main/text.md"]
     assert after[0] == after[1]
+
+
+def test_a_document_that_lost_content_is_not_published(doc, monkeypatch, receiver):
+    from paradoc.cli.publish import app
+
+    (doc / "00-main" / "lost.md").write_text("<!-- paradoc:figure\nfigure_source: no_such_source\n-->\n")
+    monkeypatch.setenv("PARADOC_VIEWER_URL", receiver.url)
+    monkeypatch.setenv("PARADOC_VIEWER_TOKEN", "paradoc_x")
+    result = CliRunner().invoke(app, ["."])
+    assert result.exit_code == 1
+    assert (doc / "temp" / "_build" / "manifest.json").is_file()  # there was something to send
+    assert receiver.got == {}
 
 
 def test_folders_of_the_user_with_such_names_are_copied(doc, tmp_path):

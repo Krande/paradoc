@@ -13,7 +13,7 @@ from docx.oxml.coreprops import CT_CoreProperties
 from lxml.etree import FunctionNamespace, QName
 from six import binary_type, text_type
 
-from paradoc.io.word.compose.utils import NS, word_to_python_date_format, xpath
+from paradoc.io.word.compose.utils import NS, format_word_date, xpath
 
 CUSTOM_PROPERTY_FMTID = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
 CUSTOM_PROPERTY_TYPES = {
@@ -325,22 +325,17 @@ class FieldBase(object):
     def __init__(self, field_node):
         self.node = field_node
         self.name, self.date_format = self._parse_fieldname_and_format()
-        if self.date_format:
-            self.date_format = word_to_python_date_format(self.date_format)
-        else:
+        if not self.date_format:
             self.date_format = "short"
 
     def _format_value(self, value, language=None):
         if isinstance(value, bool):
             return "Y" if value else "N"
         elif isinstance(value, datetime):
-            # Use Python's built-in strftime for datetime formatting
-            # The date_format is already converted from Word format to Python format
-            # via word_to_python_date_format() in __init__
             if self.date_format == "short":
                 # Default short format
                 return value.strftime("%m/%d/%Y")
-            return value.strftime(self.date_format)
+            return format_word_date(value, self.date_format)
         else:
             return text_type(value)
 

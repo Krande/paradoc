@@ -30,6 +30,9 @@ _logger = logging.getLogger(__name__)
 # Bump when we make a breaking change to the bundle layout.
 BUNDLE_VERSION = 2
 
+# A manifest is read whole for every listing of the documents. One has less than 2 kB.
+MAX_MANIFEST_SIZE = 1024 * 1024
+
 
 class GitProvenance(BaseModel):
     """Pydantic mirror of ``_git.GitProvenance``.
@@ -115,8 +118,14 @@ def read_manifest(bundle_root: Path) -> BundleManifest:
     path = bundle_root / "manifest.json"
     if not path.exists():
         raise FileNotFoundError(f"no manifest.json at {path}")
+    check_manifest_size(path.stat().st_size)
     data = json.loads(path.read_text(encoding="utf-8"))
     return BundleManifest(**data)
+
+
+def check_manifest_size(size: int) -> None:
+    if size > MAX_MANIFEST_SIZE:
+        raise ValueError(f"it has {size} bytes, and one of more than {MAX_MANIFEST_SIZE} is not read")
 
 
 class UnreadableManifests:

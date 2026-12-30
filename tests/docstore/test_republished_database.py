@@ -106,10 +106,7 @@ class Objects:
         self.gets += 1
         got = self.memory.get(key)
         self.after_get()
-        return _Got(self._meta(got.meta), got.bytes())
-
-    def get_range(self, key, **kwargs):
-        return self.memory.get_range(key, **kwargs)
+        return _Got(self._meta(got.meta), got)
 
     def add_file(self, rel: str, data: bytes) -> None:
         self.memory.put(f"shared/{DOC}/{rel}", data)
@@ -125,12 +122,9 @@ class Objects:
 
 
 class _Got:
-    def __init__(self, meta, data):
+    def __init__(self, meta, got):
         self.meta = meta
-        self._data = data
-
-    def bytes(self):
-        return self._data
+        self.stream = got.stream
 
 
 @pytest.fixture

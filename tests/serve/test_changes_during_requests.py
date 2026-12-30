@@ -153,11 +153,7 @@ class Objects:
                 memory.delete(key)
             return memory.get(key)
 
-        def get_range(key, **kwargs):
-            memory.delete(key)
-            return memory.get_range(key, **kwargs)
-
-        self.store._store = _Without(memory, get=get, get_range=get_range)
+        self.store._store = _Without(memory, get=get)
 
 
 @pytest.fixture(params=[Folder, Objects], ids=["folder", "objects"])
@@ -258,8 +254,8 @@ def test_a_library_request_fetches_each_manifest_once(tmp_path, monkeypatch):
     for doc_id in doc_ids:
         objects.add(doc_id)
     fetched = []
-    fetch = objects.store._fetch_object
-    monkeypatch.setattr(objects.store, "_fetch_object", lambda key: fetched.append(key) or fetch(key))
+    fetch = objects.store._fetch_manifest
+    monkeypatch.setattr(objects.store, "_fetch_manifest", lambda key: fetched.append(key) or fetch(key))
     docs = _client(objects).get("/api/library").json()["docs"]
     assert [d["id"] for d in docs] == doc_ids
     assert sorted(fetched) == [f"shared/{d}/manifest.json" for d in doc_ids]

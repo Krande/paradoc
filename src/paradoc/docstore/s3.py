@@ -18,16 +18,16 @@ bytes stream directly from S3 via obstore range reads.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional, TypeVar
+from typing import TYPE_CHECKING, Callable, Optional, TypeVar, Union
 from urllib.parse import urlparse
 
 from paradoc.db import DbManager
@@ -37,15 +37,21 @@ from ._databases import OpenDatabases, read_attempts
 from .base import (
     UPLOAD_CLAIM_FILE,
     DocExistsError,
-    DocStore,
-    ThreadedChunks,
+    FileStore,
     _default_shared_scope,
     _upload_lock,
     check_doc_id,
     few_at_a_time,
     is_claim_path,
 )
-from .manifest import BundleManifest, UnreadableManifests
+from .manifest import BundleManifest, UnreadableManifests, check_manifest_size
+from .transfer import (
+    PIECE_SIZE,
+    FileReplacedError,
+    StagedFile,
+    StoredFile,
+    UploadEndedError,
+)
 
 if TYPE_CHECKING:
     from .scope import Scope
@@ -56,6 +62,12 @@ _T = TypeVar("_T")
 _ABANDONED_AFTER_S = 3600
 
 _MAX_KEY_BYTES = 1024
+
+# An upload goes to the storage in parts of this size, the smallest that S3 takes; one that fits into a single
+# part is stored with a plain PUT. At most this and the part being sent are in memory.
+_PART_SIZE = 5 * 1024 * 1024
+
+_logger = logging.getLogger(__name__)
 
 
 def _remove_file(path: Path) -> None:
@@ -75,8 +87,66 @@ def _env_first(*names: str) -> Optional[str]:
     return None
 
 
-class S3DocStore(DocStore):
-    """Read-only DocStore over an S3 (or S3-compatible) prefix.
+class _StoredObject(StoredFile):
+    """The answer to one GET request, read as it arrives."""
+
+    def __init__(self, store, key: str, got) -> None:
+        super().__init__(got.meta["size"], got.meta.get("e_tag"))
+        self._store, self._key, self._got = store, key, got
+        self._stream = None
+        self._held = bytearray()
+
+    def _go_to(self, start: int, end: int) -> None:
+        from obstore.exceptions import PreconditionError
+
+        # A request of its own for that range, which the storage refuses when the object was replaced.
+        options = {"range": (start, end), **({"if_match": self.tag} if self.tag else {})}
+        try:
+            self._got = self._store.get(self._key, options=options)
+        except (FileNotFoundError, PreconditionError) as exc:
+            raise FileReplacedError(self._key) from exc
+
+    def _next(self, size: int) -> bytes:
+        if self._stream is None:
+            self._stream = iter(self._got.stream(min_chunk_size=PIECE_SIZE))
+        while len(self._held) < size:
+            data = next(self._stream, None)
+            if data is None:
+                break
+            self._held += data
+        piece = bytes(self._held[:size])
+        del self._held[:size]
+        return piece
+
+    def close(self) -> None:
+        # Without a reference to it, the request ends.
+        self._got = self._stream = None
+        self._held = bytearray()
+
+
+class _StagedObject(StagedFile):
+    """An upload in parts, which the storage makes one object of, readable from then on, when it is stored."""
+
+    def __init__(self, store, key: str) -> None:
+        import obstore as _obstore
+
+        super().__init__()
+        self._key = key
+        self.writer = _obstore.open_writer(store, key, buffer_size=_PART_SIZE, max_concurrency=1)
+
+    def _write(self, data: Union[bytes, bytearray]) -> None:
+        self.writer.write(data)
+
+    def _abort(self) -> None:
+        error = UploadEndedError("aborted")
+        try:
+            self.writer.__exit__(type(error), error, None)
+        except Exception as exc:
+            _logger.warning("the unfinished upload of %r could not be removed from the storage: %r", self._key, exc)
+
+
+class S3DocStore(FileStore):
+    """DocStore over an S3 (or S3-compatible) prefix.
 
     Requires `obstore` to be installed. The sqlite db is downloaded to
     a local cache directory once per version of the stored object.
@@ -178,7 +248,7 @@ class S3DocStore(DocStore):
 
         def read(doc_id: str) -> Optional[BundleManifest]:
             try:
-                raw = self._fetch_object(self._key(doc_id, s, "manifest.json"))
+                raw = self._fetch_manifest(self._key(doc_id, s, "manifest.json"))
                 return None if raw is None else BundleManifest(**json.loads(raw))
             except PermissionError:
                 return None  # a name that is not allowed as a doc_id
@@ -304,14 +374,14 @@ class S3DocStore(DocStore):
                 return None
             # The ETag that came with these bytes: the object can have changed since the HEAD request.
             etag = got.meta.get("e_tag")
-            data = got.bytes()
             name = Path(self.db_filename)
             part = folder / f"{name.stem}-{uuid.uuid4().hex}.part"
             copy = self._copy_path(folder, object_key, etag) if etag else part
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 with part.open("wb") as fh:
-                    fh.write(data)
+                    for piece in got.stream(min_chunk_size=PIECE_SIZE):
+                        fh.write(piece)
                     fh.flush()
                     os.fsync(fh.fileno())
                 if etag:
@@ -323,6 +393,9 @@ class S3DocStore(DocStore):
                 # Windows: another process has the same version in place, and open.
                 if not (etag and copy.exists()):
                     raise
+            except Exception:  # the storage broke off
+                _remove_file(part)
+                raise
             if not etag:
                 # Nothing would tell this version from the next, so the copy serves one request.
                 return part, False
@@ -390,14 +463,9 @@ class S3DocStore(DocStore):
         s = scope if scope is not None else _default_shared_scope()
         return self._read_db(doc_id, s, lambda db: db.get_three_d(key))
 
-    def get_three_d_fea_artefact(
-        self,
-        doc_id: str,
-        key: str,
-        filename: str,
-        *,
-        scope: Optional["Scope"] = None,
-    ) -> Optional[bytes]:
+    def open_three_d_fea_artefact(
+        self, doc_id: str, key: str, filename: str, *, scope: Optional["Scope"] = None
+    ) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
         clean = filename.replace("\\", "/").strip("/")
         if not clean or ".." in clean.split("/") or "/" in key or ".." in key:
@@ -406,9 +474,9 @@ class S3DocStore(DocStore):
         # Compose the key the same way; no separate guarded prefix
         # because the docstore's own _key helper already roots us in
         # the bundle.
-        return self._fetch_object(self._key(doc_id, s, "assets", "3d", key, *clean.split("/")))
+        return self._open_object(self._key(doc_id, s, "assets", "3d", key, *clean.split("/")))
 
-    def get_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+    def open_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
         meta = self.get_three_d_meta(doc_id, key, scope=s)
         if meta is None or not isinstance(meta.metadata, dict):
@@ -424,15 +492,9 @@ class S3DocStore(DocStore):
         clean = image_path.replace("\\", "/").strip("/")
         if not clean or ".." in clean.split("/") or is_claim_path(clean):
             return None
-        return self._fetch_object(self._key(doc_id, s, *clean.split("/")))
+        return self._open_object(self._key(doc_id, s, *clean.split("/")))
 
-    def get_file_bytes(
-        self,
-        doc_id: str,
-        rel_path: str,
-        *,
-        scope: Optional["Scope"] = None,
-    ) -> Optional[bytes]:
+    def open_file(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
         # Reject path-traversal attempts. Posix-normalised, we expect a
         # purely-relative path with no `..` segments. The S3 key path is
@@ -452,10 +514,10 @@ class S3DocStore(DocStore):
         # from that src, so without this fallback DB-backed plots
         # (`${ historical_trends }` substitutions) 404 in REST mode
         # despite the file being present in the bundle.
-        primary = self._fetch_object(self._key(doc_id, s, "files", *parts))
+        primary = self._open_object(self._key(doc_id, s, "files", *parts))
         if primary is not None:
             return primary
-        return self._fetch_object(self._key(doc_id, s, "static", *parts))
+        return self._open_object(self._key(doc_id, s, "static", *parts))
 
     def delete_doc(self, doc_id: str, *, scope: Optional["Scope"] = None) -> int:
         import shutil
@@ -517,11 +579,15 @@ class S3DocStore(DocStore):
         if set(keys) <= {self._upload_target(doc_id, rel_path, scope), prefix + UPLOAD_CLAIM_FILE}:
             _obstore.delete(self._store, keys)
 
+    def stage_file(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> StagedFile:
+        s = scope if scope is not None else _default_shared_scope()
+        return _StagedObject(self._store, self._upload_target(doc_id, rel_path, s))
+
     def put_bundle_file(
         self,
         doc_id: str,
         rel_path: str,
-        data: bytes,
+        data: Union[bytes, StagedFile],
         *,
         scope: Optional["Scope"] = None,
     ) -> None:
@@ -529,44 +595,27 @@ class S3DocStore(DocStore):
 
         s = scope if scope is not None else _default_shared_scope()
         key = self._upload_target(doc_id, rel_path, s)
-        _obstore.put(self._store, key, data)
+        if isinstance(data, _StagedObject):
+            data.commit(data.writer.close)
+        else:
+            _obstore.put(self._store, key, data)
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[BundleManifest]:
         s = scope if scope is not None else _default_shared_scope()
         # Bundle manifest sits at the bundle root, NOT under static/ —
         # static/manifest.json is the DocManifest the SPA reads.
-        raw = self._fetch_object(self._key(doc_id, s, "manifest.json"))
-        if raw is None:
-            return None
         try:
-            return BundleManifest(**json.loads(raw))
+            raw = self._fetch_manifest(self._key(doc_id, s, "manifest.json"))
+            return None if raw is None else BundleManifest(**json.loads(raw))
         except Exception:
             return None
 
-    def get_static_manifest_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "static", "manifest.json"))
-
-    def get_static_section_bytes(self, doc_id: str, idx: int, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        if idx < 0:
-            return None
-        s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "static", "sections", f"{idx}.json"))
-
-    def get_static_plots_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "static", "plots.json"))
-
-    def get_static_tables_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "static", "tables.json"))
-
-    def get_static_file_bytes(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+    def open_static_file(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         parts = rel.split("/")
         if not rel or any(p in ("", ".", "..") for p in parts) or "\\" in rel:
             return None
         s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "static", *parts))
+        return self._open_object(self._key(doc_id, s, "static", *parts))
 
     def get_static_file_tag(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[str]:
         s = scope if scope is not None else _default_shared_scope()
@@ -576,58 +625,37 @@ class S3DocStore(DocStore):
             # Absent or unreachable: the caller reads the object itself and keeps nothing.
             return None
 
-    def get_static_images_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+    def open_presets(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "static", "images.json"))
+        return self._open_object(self._key(doc_id, s, "assets", "presets.json"))
 
-    def get_presets_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        s = scope if scope is not None else _default_shared_scope()
-        return self._fetch_object(self._key(doc_id, s, "assets", "presets.json"))
-
-    def _fetch_object(self, key: str) -> Optional[bytes]:
+    def _open_object(self, key: str) -> Optional[StoredFile]:
         try:
-            payload = self._store.get(key).bytes()
+            return _StoredObject(self._store, key, self._store.get(key))
         except Exception:
-            # obstore raises a generic error on missing key; return None
-            # rather than swallowing real I/O errors silently — but we
-            # don't have per-error-type granularity here, so any failure
-            # surfaces as a 404 to the API client. Acceptable: missing
-            # static/ output is the only realistic failure mode.
+            # Any failure surfaces as a 404 to the API client, not only a missing object. Acceptable:
+            # missing static/ output is the only realistic failure mode.
             return None
-        return bytes(payload)
 
-    async def open_binary(
-        self,
-        doc_id: str,
-        key: str,
-        *,
-        scope: Optional["Scope"] = None,
-        chunk_size: int = 1024 * 1024,
-    ) -> AsyncIterator[bytes]:
+    def _fetch_manifest(self, key: str) -> Optional[bytes]:
+        """The content of a bundle's manifest; raises ``ValueError`` for one that is too large to be read."""
+        stored = self._open_object(key)
+        if stored is None:
+            return None
+        check_manifest_size(stored.size)
+        try:
+            return stored.read_all()
+        except Exception:
+            return None
+
+    def open_three_d(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> StoredFile:
         s = scope if scope is not None else _default_shared_scope()
-
-        def _open():
-            meta = self.get_three_d_meta(doc_id, key, scope=s)
-            if meta is None:
-                raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
-            if ".." in meta.glb_path.split("/") or is_claim_path(meta.glb_path):
-                raise PermissionError(f"3D asset path is not a bundle file: {meta.glb_path!r}")
-            s3_key = self._key(doc_id, s, *meta.glb_path.split("/"))
-
-            def _chunks():
-                for offset in range(0, meta.size, chunk_size):
-                    # `get_range` returns an obstore `Bytes` object directly
-                    # (unlike `get`, which wraps a `GetResult` you'd then call
-                    # `.bytes()` on). Calling `.bytes()` here raises
-                    # AttributeError and the whole HTTP/2 stream resets with
-                    # INTERNAL_ERROR before any bytes hit the client.
-                    payload = self._store.get_range(s3_key, start=offset, end=min(offset + chunk_size, meta.size))
-                    yield bytes(payload)
-
-            # Read the first chunk now: a missing object is found before the caller starts its answer.
-            chunks = _chunks()
-            return next(chunks, b""), chunks
-
-        first, chunks = await asyncio.to_thread(_open)
-        pending = [first]
-        return ThreadedChunks(lambda: pending.pop() if pending else next(chunks, b""))
+        meta = self.get_three_d_meta(doc_id, key, scope=s)
+        if meta is None:
+            raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
+        if ".." in meta.glb_path.split("/") or is_claim_path(meta.glb_path):
+            raise PermissionError(f"3D asset path is not a bundle file: {meta.glb_path!r}")
+        stored = self._open_object(self._key(doc_id, s, *meta.glb_path.split("/")))
+        if stored is None:
+            raise FileNotFoundError(f"3D asset file missing in the storage: {meta.glb_path!r}")
+        return stored

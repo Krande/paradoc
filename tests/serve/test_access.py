@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from paradoc.db import ThreeDData  # noqa: E402
 from paradoc.docstore import DocStore  # noqa: E402
+from paradoc.docstore.transfer import OpenFile  # noqa: E402
 from paradoc.serve import auth as auth_module  # noqa: E402
 from paradoc.serve import create_app  # noqa: E402
 
@@ -109,11 +110,8 @@ class MemoryStore(DocStore):
         sha256 = hashlib.sha256(data).hexdigest() if self.sha256 is None else self.sha256
         return ThreeDData(key=key, glb_path="a.glb", sha256=sha256, size=len(data), source_type="test")
 
-    async def open_binary(self, doc_id, key, *, scope=None, chunk_size=1024):
-        async def chunks():
-            yield self._get(doc_id, scope)
-
-        return chunks()
+    def open_three_d(self, doc_id, key, *, scope=None):
+        return OpenFile.of_bytes(self._get(doc_id, scope))
 
     def put_bundle_file(self, doc_id, rel_path, data, *, scope=None):
         self.docs.setdefault(scope.prefix(), {})[doc_id] = data
@@ -312,7 +310,7 @@ def test_without_sign_in_the_headers_allow_any_cache(monkeypatch, asset):
     assert res.headers["cache-control"] == (
         "public, max-age=31536000, immutable" if is_blob else "public, max-age=3600"
     )
-    assert ("etag" in res.headers) == is_blob
+    assert res.headers["etag"]
 
 
 class _Claims:
