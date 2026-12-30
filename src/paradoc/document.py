@@ -508,8 +508,12 @@ class OneDoc:
         self._reclaim_work_dir()
         self.build_dir.mkdir(exist_ok=True, parents=True)
         self.dist_dir.mkdir(exist_ok=True, parents=True)
+        before = set(self._copied_files)
         self._copied_files.clear()
         self._copy_source_files()
+        # A file deleted since this object's last build must not stay beside its former neighbours.
+        for gone in before - set(self._copied_files):
+            (self.build_dir / gone.relative_to(self.source_dir)).unlink(missing_ok=True)
         self._set_metadata_file(metadata_file)
 
     def _copy_source_files(self) -> None:
@@ -546,14 +550,14 @@ class OneDoc:
             rel_without_first = pathlib.Path(*rel_path.parts[1:]) if len(rel_path.parts) > 1 else rel_path
             build_file = self.build_dir / rel_path
             os.makedirs(build_file.parent, exist_ok=True)
-            shutil.copy(fp, build_file)
+            shutil.copyfile(fp, build_file)  # without a read-only mode, which would stop the next build
 
             if fp.suffix.lower() in (".md",):
                 continue
 
             dist_file = self.dist_dir / rel_without_first
             os.makedirs(dist_file.parent, exist_ok=True)
-            shutil.copy(fp, dist_file)
+            shutil.copyfile(fp, dist_file)
 
     def _set_metadata_file(self, metadata_file) -> None:
         # A metadata file of the document's own is used as is; otherwise a default one is generated in the

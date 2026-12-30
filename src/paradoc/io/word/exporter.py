@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 import pypandoc
@@ -12,6 +13,7 @@ from paradoc.config import logger
 from paradoc.document import OneDoc
 from paradoc.io.word.com_api.com_utils import close_word_docs_by_name, docx_update
 
+from .file_references import FileReferences, complete_fields
 from .formatting import fix_headers_after_compose, format_paragraphs_and_headings
 from .models import DocXFigureRef, DocXTableRef, apply_table_format
 from .pandoc_bookmarks import identifiers_in_markdown, restore_pandoc_bookmark_names
@@ -68,7 +70,7 @@ class WordExporter:
         logger.info("[WordExporter] Initialized ReferenceHelper for cross-reference management")
 
         # Step 1: Convert individual markdown files to DOCX
-        self._convert_markdown_files_to_docx(one)
+        file_references = self._convert_markdown_files_to_docx(one)
 
         # Step 2: Compose main and appendix documents
         composer_main = add_to_composer(self.main_tmpl, one.md_files_main)
@@ -87,7 +89,7 @@ class WordExporter:
         logger.info("[WordExporter] Merged main document and appendix")
 
         # Step 6: Update display numbers and convert cross-references
-        self._update_and_convert_references(composer_main.doc)
+        self._update_and_convert_references(composer_main.doc, file_references)
 
         # Step 7: Format all paragraphs
         format_paragraphs_and_headings(composer_main.doc, one.paragraph_style_map)
@@ -95,6 +97,7 @@ class WordExporter:
         # Step 8: Apply final fixes
         fix_headers_after_compose(composer_main.doc)
         fix_bookmark_ids(composer_main.doc)
+        complete_fields(composer_main.doc, self.ref_helper)
 
         # Step 9: Save and optionally update with COM automation
         self._save_document(composer_main, output_name, dest_file, check_open_docs)
@@ -104,10 +107,15 @@ class WordExporter:
 
         Args:
             one_doc: The OneDoc instance containing markdown files
+
+        Returns:
+            The references between the files, which are placeholders in the converted files
         """
         logger.info("[WordExporter] Converting markdown files to DOCX")
 
-        def convert(mdf) -> None:
+        files = one_doc.md_files_main + one_doc.md_files_app
+
+        def convert(mdf, filters, labels) -> None:
             # Use build_file parent as resource path since images are stored relative to build location
             resource_paths = f"--resource-path={mdf.build_file.parent.absolute()}"
             pypandoc.convert_file(
@@ -123,18 +131,22 @@ class WordExporter:
                     resource_paths,
                     f"--metadata-file={one_doc.metadata_file}",
                 ],
-                filters=["pandoc-crossref"],
+                filters=filters,
                 sandbox=False,
             )
             # pandoc >= 3.12 hashes ids like "eq:basic" into bookmark names; the steps below
             # find equations and cross-references by those ids.
-            restore_pandoc_bookmark_names(mdf.new_file, identifiers_in_markdown(mdf.read_built_file()))
+            restore_pandoc_bookmark_names(mdf.new_file, identifiers_in_markdown(mdf.read_built_file()) | labels)
 
         # One pandoc process per file, each with files of its own: run some side by side.
-        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-            list(pool.map(convert, one_doc.md_files_main + one_doc.md_files_app))
+        with tempfile.TemporaryDirectory() as filter_dir:
+            references = FileReferences(one_doc, filter_dir)
+            chains = [references.filters(i) for i in range(len(files))]
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+                list(pool.map(convert, files, chains, [references.labels] * len(files)))
 
-        logger.info(f"[WordExporter] Converted {len(one_doc.md_files_main) + len(one_doc.md_files_app)} markdown files")
+        logger.info(f"[WordExporter] Converted {len(files)} markdown files")
+        return references
 
     def _extract_and_format_captions(self, main_doc, app_doc):
         """Extract and format all caption elements (tables, figures, equations) from both documents.
@@ -249,11 +261,12 @@ class WordExporter:
             f"{len(main_equations) + len(app_equations)} equations"
         )
 
-    def _update_and_convert_references(self, document):
+    def _update_and_convert_references(self, document, file_references: FileReferences):
         """Update display numbers and convert cross-references to REF fields.
 
         Args:
             document: The merged Word document
+            file_references: The references between the files, whose placeholders stay as they are
         """
         logger.info("[WordExporter] Updating display numbers in ReferenceHelper")
 
@@ -268,7 +281,10 @@ class WordExporter:
             hyperlink_refs = ref_helper.extract_hyperlink_references(document)
             logger.info(f"[WordExporter] Found {len(hyperlink_refs)} hyperlink references")
 
-            if len(hyperlink_refs) == 0:
+            if len(hyperlink_refs) == 0 and file_references.placed and file_references.links:
+                # Every reference became a placeholder: "Figure 1" in the text is the author's own.
+                logger.info("[WordExporter] All references are fields already")
+            elif len(hyperlink_refs) == 0:
                 # Fallback: No hyperlinks found (pandoc-crossref may have already evaluated references)
                 # Use pattern-based conversion instead
                 logger.warning("[WordExporter] No hyperlinks found - falling back to pattern-based conversion")

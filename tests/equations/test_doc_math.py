@@ -142,22 +142,7 @@ def test_equation_references_in_the_main_part(exported, export_format):
     assert_same(_sentences_with_equation_references(exported(export_format), table=False), expected)
 
 
-@pytest.mark.parametrize(
-    "export_format",
-    [
-        "odt",
-        "html",
-        pytest.param(
-            "docx",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="the appendix is converted apart from the main part, so pandoc-crossref does not know the "
-                "equations there and prints '¿eq:my_equation_1?'",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("export_format", ["docx", "odt", "html"])
 def test_equation_references_from_the_appendix_to_the_main_part(exported, export_format):
     expected = [
         "The results from equation eq. 1.1 is presented in table Table A.1 below.",

@@ -18,6 +18,7 @@ import typer
 
 from paradoc.cli.compile import app as legacy_compile_app
 from paradoc.cli.publish import app as publish_app
+from paradoc.cli.record_glb import record_glb as record_glb_command
 from paradoc.tasks.cli import build as build_command
 from paradoc.tasks.cli import dev as dev_command
 
@@ -37,6 +38,9 @@ app.command("build")(build_command)
 # Local dev loop: HTTP server over the static bundle, WebSocket
 # channel that fires `reload` on every successful rebuild.
 app.command("dev")(dev_command)
+
+# `paradoc record-glb <source>` — record which source a ready-made .glb was made from.
+app.command("record-glb")(record_glb_command)
 
 # `paradoc paradoc <src_dir> <name>` — legacy pre-task-runner shape.
 # Kept for backwards compat; new code should use `paradoc build`.
