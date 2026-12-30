@@ -117,11 +117,24 @@ class TestFindSubstitutions:
         "1. item\n\n    ~~~\n    ${ a }\n    ~~~",
         "```\n${ a }\n`````",
         "```\n    ```\n${ a }\n```",
+        '``` {title="`"}\n${ a }\n```',
+        '~~~ {title="`"}\n${ a }\n~~~',
+        "```\n```~\n${ a }\n```",
+        "- ```python\n  ${ a }\n  ```",
+        ":   ~~~ python\n    ${ a }\n    ~~~",
     ],
 )
 def test_fenced_code_is_not_parsed(code):
     """Also when the block is indented, or its last line is longer than its first."""
     assert [s.name for s in find_substitutions(f"{code}\n\n${{ b }}\n")] == ["b"]
+
+
+@pytest.mark.parametrize(
+    "line", ["```code``` is a span.", "~~~word~~~ is text.", "~~~ two words", "~~~~", "- ```py\n  x\n"]
+)
+def test_text_behind_a_line_that_opens_no_code_block_is_parsed(line):
+    last = "~~~" if "~" in line else "```"
+    assert [s.name for s in find_substitutions(f"{line}\n\n${{ a }}\n\n{last}\n")] == ["a"]
 
 
 def test_text_after_an_empty_fenced_block_is_parsed():
