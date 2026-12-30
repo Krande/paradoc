@@ -100,3 +100,10 @@ def test_preprocess_error_in_block_does_not_kill_render():
     out = preprocess_markdown(md, render_block=render)
     assert "paradoc build error" in out
     assert "rest of doc" in out
+
+
+@pytest.mark.parametrize("line", ["```code``` is a span.", "~~~word~~~ is text.", "```", "- ```python\n  x\n  ```"])
+def test_a_line_that_opens_no_code_block_leaves_the_figure_behind_it(line):
+    figure = "<!-- paradoc:figure\nfigure_title: T\n-->\n"
+    assert [body for *_, body in extract_figure_source_blocks(f"{line}\n\n{figure}")] == ["figure_title: T"]
+    assert extract_figure_source_blocks(f"```python\n{figure}```\n") == []
