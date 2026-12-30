@@ -42,11 +42,21 @@ LEGACY_REFERENCE_RE = re.compile(r"{{([^{}\n]+)}}")
 # — substitutions inside these are documentation, not references, and
 # parsing them would surface as `SubstitutionError` whenever the doc
 # describes the syntax itself. Match conservatively: same-line backticks
-# for spans, multi-line for fences. A fence can be indented, as in a list, and its last line can be longer
-# than its first.
+# for spans, multi-line for fences.
 _CODE_SPAN_RE = re.compile(r"(?P<ticks>`+)(?:(?!\n).)*?(?P=ticks)")
+# What pandoc takes for a fenced code block, as far as single lines tell:
+# * it can be indented, or start right behind the marker of a list item or a definition, which ends at a blank line
+#   with an unindented one behind it;
+# * behind the backticks of its first line there is no other backtick, unless in attributes: "```a``` is b" is a
+#   code span. Behind tildes there is at most one word, and attributes;
+# * its last line has the same character, at least as often, and nothing else. Without one there is no block.
+_FENCE_INFO = r"""[ \t]*(?:[^\s`{}]+[ \t]*)?(?:\{(?:[^{}"'\n]|"[^"\n]*"|'[^'\n]*')*\}[ \t]*)?\r?\n"""
 _CODE_FENCE_RE = re.compile(
-    r"^([ \t]*)(`{3,}|~{3,})[^`\n]*\n(?:.*?\n)??(?:\1)? {0,3}\2[`~]*\s*$", re.MULTILINE | re.DOTALL
+    r"^([ \t]*)(?P<item>(?:(?:[-*+:~]|\(?(?:\d+|[A-Za-z]|\#)[.)])[ \t]+)+)?"
+    rf"(?P<fence>`{{3,}}(?=[^`\n]*\n|{_FENCE_INFO})|~{{3,}}(?!~)(?={_FENCE_INFO}))[^\n]*\n"
+    r"(?(item)(?:(?![ \t\r]*\n\S)[^\n]*\n)*?[ \t]*|(?:.*?\n)??(?:\1)? {0,3})"
+    r"(?P=fence)(?:(?<=`)`*|(?<=~)~*)\s*$",
+    re.MULTILINE | re.DOTALL,
 )
 
 # Quick header pattern: `name`, `name.attr`. Anything after this is args+fmt.
