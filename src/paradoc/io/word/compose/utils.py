@@ -31,19 +31,59 @@ def xpath(element, xpath_str):
         return element.xpath(xpath_str, namespaces=NS)
 
 
-# Format specifications for docproperties can be found at
-# https://support.microsoft.com/en-us/office/format-field-results-baa61f5a-5636-4f11-ab4f-6c36ae43508c?ui=en-US&rs=en-US&ad=US#ID0EAABAAA=Date-Time_format_switch_(\@)
-date_format_map = (
-    ("Y", "y"),  # Upper or lower case Y are equivalent
-    ("D", "d"),
-    ("dddd", "EEEE"),
-    ("ddd", "E"),
-    ("am/pm", "AM/PM"),  # Upper or lower case are equivalent
-    ("AM/PM", "a"),
+# English on every machine, unlike calendar.month_name and strftime, which follow the process's locale.
+MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 )
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+# The items of a Word date format (the \@ switch). M is the month and m the minute, H counts to 24 and h
+# to 12; the other letters mean the same in both cases. A closing quote may be missing.
+# https://support.microsoft.com/en-us/office/format-field-results-baa61f5a-5636-4f11-ab4f-6c36ae43508c
+_DATE_ITEM = re.compile(r"'([^']*)'?|[aA][mM]/[pP][mM]|[yY]{1,4}|M{1,4}|[dD]{1,4}|H{1,2}|h{1,2}|m{1,2}|[sS]{1,2}")
 
 
-def word_to_python_date_format(format_str):
-    for word_format, python_format in date_format_map:
-        format_str = re.sub(word_format, python_format, format_str)
-    return format_str
+def format_word_date(value, word_format):
+    """The datetime as text in a Word date format, e.g. ``d MMMM yyyy``.
+
+    Names of days and months are English, whatever the language of the machine or the document. (Word
+    itself uses the language of the field's text when it updates the field.) What is no item of a date
+    format stays as it is.
+    """
+
+    def item_text(match):
+        item = match.group()
+        if match.group(1) is not None:
+            return match.group(1)
+        if "/" in item:
+            return "AM" if value.hour < 12 else "PM"  # upper case for am/pm too, as in Word
+        letter, length = item[0], len(item)
+        if letter in "yY":
+            return f"{value.year:04d}" if length > 2 else f"{value.year % 100:02d}"
+        if length > 2:  # only months and days have names
+            name = MONTHS[value.month - 1] if letter == "M" else WEEKDAYS[value.weekday()]
+            return name if length == 4 else name[:3]
+        number = {
+            "M": value.month,
+            "d": value.day,
+            "D": value.day,
+            "H": value.hour,
+            "h": value.hour % 12 or 12,
+            "m": value.minute,
+            "s": value.second,
+            "S": value.second,
+        }[letter]
+        return f"{number:0{length}d}"
+
+    return _DATE_ITEM.sub(item_text, word_format)

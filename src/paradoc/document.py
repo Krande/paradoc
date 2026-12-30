@@ -44,6 +44,7 @@ from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .own_output import OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
+from .plot_drawing import draw
 from .substitution.legacy import (
     LegacyReference,
     blank_unprinted,
@@ -465,7 +466,10 @@ class OneDoc:
         """The DOCX exporter. ``main_tmpl`` / ``app_tmpl``: the templates the main part and the
         appendix are composed into. ``document_properties``: ``{name: value}`` set as the document's
         custom properties, and shown by every DOCPROPERTY field of the document -- e.g. a template's
-        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``."""
+        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
+        shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
+        with English names of days and months (Word uses the text's language when it updates the
+        field), and as ``MM/dd/yyyy`` when the field has none."""
         from paradoc.io.word.exporter import WordExporter
 
         return WordExporter(
@@ -972,16 +976,16 @@ class OneDoc:
             if batch:
                 sizes = {"width": widths, "height": heights}
                 try:
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
                 except Exception:
                     # Fallback to ensure chrome is installed
                     from plotly.io._kaleido import get_chrome
 
                     get_chrome()
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
             else:
                 for fig, file, width, height in zip(figs, files, widths, heights):
-                    fig.write_image(file, format="png", width=width, height=height)
+                    draw(fig.write_image, file, format="png", width=width, height=height)
             for (plot_data, width, height, png, _), file in zip(plots, files):
                 os.replace(file, png)
                 self._build_plots[self._plot_id(plot_data, width, height)] = png
