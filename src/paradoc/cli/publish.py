@@ -1,9 +1,10 @@
-"""`paradoc publish` — compile a doc and PUT every bundle file to a
-running paradoc-serve.
+"""`paradoc publish` — compile a doc, PUT every bundle file to a running
+paradoc-serve, and make them live with one request at the end.
 
 Mirrors the ergonomics of `ada-build run` + `ada-build upload`: one
 command, one HTTPS round-trip per file, bearer-token auth via
-``PARADOC_VIEWER_URL`` + ``PARADOC_VIEWER_TOKEN`` env vars.
+``PARADOC_VIEWER_URL`` + ``PARADOC_VIEWER_TOKEN`` env vars. A server that
+has no versions of a document gets the files one by one, each live at once.
 
 Token shape is the same opaque ``paradoc_<base64url>`` string the
 ``POST /api/me/tokens`` route hands out; the server's verifier looks
@@ -19,7 +20,10 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -31,6 +35,8 @@ MAX_FILE_SIZE_UNTOLD = 8 * MB
 TIMEOUT_S = 600
 # How long it may take to tell its limit.
 INFO_TIMEOUT_S = 60
+# Files sent at once; the server takes as many.
+UPLOADS_AT_ONCE = 8
 
 app = typer.Typer(add_completion=False, help="Compile and publish a paradoc bundle.")
 
@@ -48,19 +54,25 @@ def _fail(message: str) -> typer.Exit:
     return typer.Exit(1)
 
 
-def _max_file_size(base: str) -> int:
-    """The largest file that the server takes, in bytes."""
+def _server_info(base: str) -> dict[str, Any]:
+    """What the server tells of itself; nothing for one that doesn't."""
     try:
         with urllib.request.urlopen(f"{base}/api/info", timeout=INFO_TIMEOUT_S) as res:
             answer = res.read()
     except urllib.error.HTTPError:
-        return MAX_FILE_SIZE_UNTOLD
+        return {}
     except (OSError, ValueError, http.client.HTTPException) as exc:  # the last two: no usable address
         raise _fail(f"the server at {base} can't be reached: {getattr(exc, 'reason', exc)}")
     try:
-        limit = json.loads(answer)["max_upload_bytes"]
-    except (ValueError, KeyError, TypeError):
-        return MAX_FILE_SIZE_UNTOLD
+        info = json.loads(answer)
+    except ValueError:
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _max_file_size(info: dict[str, Any]) -> int:
+    """The largest file that the server takes, in bytes."""
+    limit = info.get("max_upload_bytes")
     return limit if isinstance(limit, int) else MAX_FILE_SIZE_UNTOLD
 
 
@@ -75,8 +87,16 @@ def _check_sizes(files: dict[str, Path], limit: int) -> None:
         )
 
 
-def _put(url: str, token: str, path: Path, rel: str) -> None:
-    """PUT the file with the bearer token attached, read from disk while it is sent.
+def _detail(exc: urllib.error.HTTPError) -> str:
+    """The server's own words in an error answer; empty for an answer that is not the server's."""
+    try:
+        return str(json.loads(exc.read())["detail"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def _put(url: str, token: str, path: Path, rel: str) -> bytes:
+    """PUT the file with the bearer token attached, read from disk while it is sent; returns the answer.
 
     Uses stdlib urllib so the CLI doesn't pull a runtime requests/httpx
     dependency just for publishing. On 4xx/5xx the server's message is
@@ -95,12 +115,11 @@ def _put(url: str, token: str, path: Path, rel: str) -> None:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT_S):
-                pass
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as res:
+                return res.read()
         except urllib.error.HTTPError as exc:
-            try:
-                message = json.loads(exc.read())["detail"]
-            except (OSError, ValueError, KeyError, TypeError):
+            message = _detail(exc)
+            if not message:
                 message = exc.reason
                 if exc.code == 413:
                     message += (
@@ -112,6 +131,51 @@ def _put(url: str, token: str, path: Path, rel: str) -> None:
                 f"upload of {rel} ({size / MB:.1f} MB) failed: {getattr(exc, 'reason', exc)}. "
                 "A proxy in front of the server may have a lower limit for the size or time of an upload."
             )
+
+
+def _put_as_version(doc_url: str, token: str, files: dict[str, Path], urls: dict[str, str]) -> None:
+    """Upload the files where nobody reads them yet, then make them live together with one request."""
+    upload = uuid.uuid4().hex
+    first, *others = files
+    answer = _put(f"{urls[first]}?upload={upload}", token, files[first], first)
+    typer.echo(f"  PUT {first}")
+    try:
+        taken = json.loads(answer).get("upload") == upload
+    except (ValueError, AttributeError):
+        taken = False
+    if not taken:
+        # A server ignores what it doesn't know, and stores the file as a live one.
+        raise _fail(f"the server took {first} but no upload id: another, older server answers at this address too")
+
+    pool = ThreadPoolExecutor(UPLOADS_AT_ONCE)
+    try:
+        sent = {pool.submit(_put, f"{urls[rel]}?upload={upload}", token, files[rel], rel): rel for rel in others}
+        for done in as_completed(sent):
+            done.result()
+            typer.echo(f"  PUT {sent[done]}")
+    except BaseException:
+        sys.stderr.write("not published: what was live before is unchanged\n")
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+    sizes = {rel: path.stat().st_size for rel, path in files.items()}
+    req = urllib.request.Request(
+        f"{doc_url}/publish",
+        data=json.dumps({"upload": upload, "files": sizes}).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S):
+            pass
+    except urllib.error.HTTPError as exc:
+        raise _fail(f"not published: HTTP {exc.code}: {_detail(exc) or exc.reason}")
+    except (OSError, http.client.HTTPException) as exc:
+        raise _fail(
+            f"the files are uploaded, but the server gave no answer to making them live: {getattr(exc, 'reason', exc)}. "
+            "Look at the document, or publish again."
+        )
 
 
 @app.command()
@@ -154,7 +218,7 @@ def publish(
         )
         raise typer.Exit(2)
     # Asked before the build, which can take long: a wrong address shows at once.
-    max_size = _max_file_size(base)
+    info = _server_info(base)
 
     # Local import keeps `paradoc publish --help` snappy and avoids
     # pulling pandoc/pypandoc into the CLI module-load path.
@@ -184,12 +248,16 @@ def publish(
     # document exists is refused before any other file is stored.
     paths = sorted(bundle_root.rglob("*"), key=lambda p: (p != bundle_root / "manifest.json", p))
     files = {fp.relative_to(bundle_root).as_posix(): fp for fp in paths if fp.is_file()}
-    _check_sizes(files, max_size)
-    for rel, fp in files.items():
-        encoded = "/".join(urllib.parse.quote(seg) for seg in rel.split("/"))
-        url = f"{base}/api/scopes/{scope_segment}/docs/" f"{urllib.parse.quote(resolved_doc_id)}/bundle/{encoded}"
-        _put(url, token, fp, rel)
-        typer.echo(f"  PUT {rel}")
+    _check_sizes(files, _max_file_size(info))
+    doc_url = f"{base}/api/scopes/{scope_segment}/docs/{urllib.parse.quote(resolved_doc_id)}"
+    urls = {rel: f"{doc_url}/bundle/{urllib.parse.quote(rel)}" for rel in files}
+    if info.get("publishes_versions") is True:
+        _put_as_version(doc_url, token, files, urls)
+    else:
+        typer.echo("this server is older and makes each file live as it arrives")
+        for rel, fp in files.items():
+            _put(urls[rel], token, fp, rel)
+            typer.echo(f"  PUT {rel}")
     typer.echo(f"published {len(files)} file(s) to {scope}/{resolved_doc_id}")
 
 

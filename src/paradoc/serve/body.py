@@ -19,6 +19,8 @@ DEFAULT_MAX_UPLOAD_MB = 200
 _HIGHEST_MAX_UPLOAD_MB = 10 * 1024
 # The JSON of an API call, which has a few short fields.
 MAX_JSON_SIZE = 64 * 1024
+# The JSON that lists the files of a version: room for some 100,000.
+MAX_FILE_LIST_SIZE = 8 * MB
 # How much of a refused body is read and dropped, so that the client gets the answer: a connection closed
 # on a client that is still sending loses it. Whoever sends more may see a reset connection instead.
 MAX_DROPPED = 1024 * MB

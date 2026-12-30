@@ -43,6 +43,21 @@ PR — by the cloud REST server backed by S3 / obstore.
 <root>/<doc_id_2>/manifest.json
 ```
 
+A document that was published to a server in one step has its bundle in
+a folder for each version instead, and only the manifest of the live
+version beside it, with a `live` entry that names it:
+
+```
+<root>/shared/<doc_id>/manifest.json
+<root>/shared/<doc_id>/.versions/<version>/manifest.json
+<root>/shared/<doc_id>/.versions/<version>/paradoc.sqlite
+<root>/shared/<doc_id>/.versions/<version>/assets/...
+```
+
+A bundle placed in the storage by hand has no such entry, and is read
+from beside its manifest as above. See `deploy/helm/paradoc-frontend`
+for how long versions stay, and for going back to an older server.
+
 The future REST follow-up uses the multi-doc layout in S3 at
 `s3://<bucket>/<doc_id>/...`.
 
