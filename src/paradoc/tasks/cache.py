@@ -5,12 +5,13 @@ Layout:
     <cache_dir>/
       <task_qualname>/
         <hex_key>.pkl     # pickled cell result
-        <hex_key>.meta    # JSON sidecar (kwargs, version_probe, parent_key)
+        <hex_key>.meta    # JSON sidecar (kwargs, version_probe, parent_key, hashes of the outputs)
 
 The hex_key is sha256(qualname + ast_source_hash + arguments_hash +
-version_probe + parent_key + depends_on_hashes). `ast_source_hash` covers
-the code a task runs and the values that code reads; `source_hash.py`
-says exactly what.
+environment + version_probe + parent_key + depends_on_hashes).
+`ast_source_hash` covers the code a task runs and the values that code
+reads; `source_hash.py` says exactly what. `environment` is the pixi
+environment of a task with `env`: `environments.py`.
 
 A stale result is worse than a slow build: when a value has no stable hash
 or a version_probe raises, the cell gets a key that is used once
@@ -40,12 +41,13 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
+from .environments import Environment, UnknownEnvironmentError
 from .models import TaskFn
 from .running_source import SourceChangedError, UnstableValueError
 from .serializers import PickleSerializer, Serializer, atomic_write
-from .source_hash import arguments_hash, ast_source_hash
+from .source_hash import SourceHash, arguments_hash, ast_source_hash
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,7 @@ def compute_cache_key(
     upstream_keys: Optional[list[CacheKey]] = None,
     ast_hash_memo: Optional[dict[int, Optional[bytes]]] = None,
     warned: Optional[set[str]] = None,
+    environment: Union[Environment, UnknownEnvironmentError, None] = None,
 ) -> CacheKey:
     """Construct a stable cache key for a single cell.
 
@@ -100,9 +103,13 @@ def compute_cache_key(
     in it means "cannot be hashed". `warned` holds what was already said in
     this build, so that a changed module is named once and not for each task.
 
+    `environment` is what the cell runs in, or the reason why that cannot be told. None is this process.
+
     The key is not `cacheable` when the task reads or is given a value that
     cannot be hashed, when a file it runs code of changed since it was
-    imported, when its version_probe raises, or when an upstream key is not.
+    imported, when its version_probe raises, or when an upstream key is not. Nor when its environment is
+    not known, or when it imports a module there that this process does not find and the lock file does not
+    pin, unless a version_probe tells the version.
     """
     h = hashlib.sha256()
     h.update(task.qualname.encode())
@@ -122,11 +129,24 @@ def compute_cache_key(
     else:
         h.update(source_hash)
 
+    missing: set[str] = set(getattr(source_hash, "missing", ()))
     try:
-        h.update(arguments_hash(kwargs, task))
+        arguments = arguments_hash(kwargs, task)
+        h.update(arguments)
+        missing |= arguments.missing
     except UnstableValueError as exc:
         _warn_unstable(task, exc, warned)
         cacheable = False
+
+    if isinstance(environment, UnknownEnvironmentError):
+        _warn_unstable(task, environment, warned)
+        cacheable = False
+    elif environment is not None:
+        h.update(b"environment" + environment.digest)
+        if task.version_probe is None:
+            for module in sorted(name for name in missing if not environment.has_locked(name)):
+                warn_missing(task, module, warned)
+                cacheable = False
 
     if task.version_probe is not None:
         try:
@@ -150,9 +170,24 @@ def compute_cache_key(
     return CacheKey(qualname=task.qualname, digest=h.digest(), cacheable=cacheable)
 
 
-def task_source_hash(task: TaskFn) -> bytes:
+def task_source_hash(task: TaskFn) -> SourceHash:
     """Hash of the code a task depends on. Raises UnstableValueError when it has none."""
-    return b"".join(ast_source_hash(fn, owner=task) for fn in (task, *task.depends_on))
+    parts = [ast_source_hash(fn, owner=task) for fn in (task, *task.depends_on)]
+    whole = SourceHash(b"".join(parts))
+    whole.missing = frozenset().union(*(part.missing for part in parts))
+    whole.files = {file: content for part in parts for file, content in part.files.items()}
+    return whole
+
+
+def warn_missing(task: TaskFn, module: str, warned: set[str]) -> None:
+    if module not in warned:
+        warned.add(module)
+        logger.warning(
+            f"module {module}, imported inside a function that {task.qualname} runs, is not found by the "
+            f"building process or in the lock file of the environment, so a change of it would go unseen: the "
+            f"cells that use it are rebuilt every time and not cached. Return its version from a version_probe, "
+            f"or load it where the tasks are defined and name its functions in depends_on"
+        )
 
 
 def _warn_unstable(task: TaskFn, exc: UnstableValueError, warned: set[str]) -> None:
@@ -163,6 +198,9 @@ def _warn_unstable(task: TaskFn, exc: UnstableValueError, warned: set[str]) -> N
             f"the old code: start it again to use the new code. Until then the cells that use the module "
             f"(first seen in {task.qualname}) are rebuilt every time and not cached"
         )
+    elif isinstance(exc, UnknownEnvironmentError):
+        about = str(exc)
+        message = f"{exc}; the cells that run in it (first seen in {task.qualname}) are rebuilt every time"
     else:
         about = message = f"{task.qualname}: {exc}; its cells are rebuilt every time"
     if about not in warned:
@@ -222,8 +260,11 @@ class TaskCache:
         parent_key: Optional[CacheKey] = None,
         version_probe: Optional[str] = None,
         serializer: Optional[Serializer] = None,
+        outputs: Optional[dict[str, str]] = None,
     ) -> None:
         """Write a result + sidecar metadata. Serializer handles atomicity.
+
+        `outputs` are the hashes of the files the cell left, see `set_outputs`.
 
         Raises OSError when the files cannot be written or replaced (on Windows
         also while another process reads them)."""
@@ -242,9 +283,31 @@ class TaskCache:
             "serializer": type(s).__name__,
             "extension": s.extension,
             "timestamp": time.time(),
+            "outputs": outputs,
+            "outputs_shared_with": {},
         }
+        self._write_meta(key, meta_doc)
+
+    def _write_meta(self, key: CacheKey, meta_doc: dict[str, Any]) -> None:
         with atomic_write(self._meta_path(key)) as fh:
             fh.write(json.dumps(meta_doc, indent=2, default=str).encode())
+
+    def meta(self, key: CacheKey) -> dict[str, Any]:
+        """The metadata stored with a result. Empty when it cannot be read."""
+        try:
+            meta_doc = json.loads(self._meta_path(key).read_bytes())
+        except (OSError, ValueError):
+            return {}
+        return meta_doc if isinstance(meta_doc, dict) else {}
+
+    def set_outputs(self, key: CacheKey, outputs: dict[str, str], shared_with: dict[str, list[str]]) -> None:
+        """Replace the hashes of the files a stored result vouches for: declared path -> hash.
+
+        `shared_with` has the paths that several cells wrote, with the keys of these cells in their order:
+        the hash is then of what they left together. Raises OSError like `put`."""
+        meta_doc = self.meta(key)
+        if meta_doc:
+            self._write_meta(key, {**meta_doc, "outputs": outputs, "outputs_shared_with": shared_with})
 
     def clear(self) -> None:
         """Wipe the entire cache directory. Mostly for tests."""
