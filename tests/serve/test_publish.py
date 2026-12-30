@@ -1,4 +1,4 @@
-"""``paradoc publish`` checks every file against the server's limit first, and sends from disk."""
+"""``paradoc publish`` checks every file against the server's limit first, sends from disk, and switches at the end."""
 
 from __future__ import annotations
 
@@ -112,6 +112,77 @@ def test_a_refusal_by_a_proxy_is_told_apart(receiver, publish):
     res = publish(a=3 * MB)
     assert res.exit_code == 1
     assert "manifest.json" in res.output and "413" in res.output and "proxy" in res.output
+
+
+# ---------------- a server that keeps versions ----------------
+
+
+@pytest.fixture
+def versions(receiver):
+    receiver.info = json.dumps({"max_upload_bytes": 10 * MB, "publishes_versions": True}).encode()
+    return receiver
+
+
+FILES = {f"assets__{i}": i for i in range(30)}
+
+
+def test_files_are_sent_eight_at_once_and_made_live_by_one_request(versions, publish):
+    res = publish(**FILES)
+    assert res.exit_code == 0, res.output
+    (first, *others, last) = versions.requests
+    assert first[:2] == ("PUT", "manifest.json")  # alone: a refusal comes before any other file is sent
+    assert last == ("POST", "/api/scopes/user:me/docs/doc/publish", None)
+    assert sorted(rel for _, rel, _ in others) == sorted(name.replace("__", "/") for name in FILES)
+    (upload,) = {upload for method, _, upload in versions.requests if method == "PUT"}
+    assert versions.published == [{"upload": upload, "files": versions.got}]
+    assert 1 <= versions.most_at_once <= 8
+    assert "published 31 file(s)" in res.output and "older" not in res.output
+
+
+def test_each_publish_has_an_upload_id_of_its_own(versions, publish):
+    assert publish().exit_code == publish().exit_code == 0
+    first, second = (sent["upload"] for sent in versions.published)
+    assert first != second
+
+
+@pytest.mark.parametrize("failing", ["manifest.json", "assets/7"])
+def test_a_failed_upload_ends_without_a_switch(versions, publish, failing):
+    versions.refused[failing] = (403, b'{"detail": "not yours"}')
+    res = publish(**FILES)
+    assert res.exit_code == 1 and isinstance(res.exception, SystemExit)
+    assert f"upload of {failing} failed: HTTP 403: not yours" in res.output
+    assert "published 31" not in res.output
+    assert versions.published == []
+    if failing == "manifest.json":
+        assert list(versions.got) == ["manifest.json"]
+    else:
+        assert "what was live before is unchanged" in res.output
+
+
+@pytest.mark.parametrize("answer, shown", [(b'{"detail": "files/a (missing)"}', "files/a (missing)"), (b"<html>", "")])
+def test_a_refused_switch_is_an_error(versions, publish, answer, shown):
+    versions.refused["publish"] = (409, answer)
+    res = publish(a=1)
+    assert res.exit_code == 1 and isinstance(res.exception, SystemExit)
+    assert "not published: HTTP 409" in res.output and shown in res.output
+
+
+@pytest.mark.parametrize("info", [None, b"{}", b'{"max_upload_bytes": 9000000}', b'{"publishes_versions": false}'])
+def test_an_older_server_gets_the_files_one_by_one(receiver, publish, info):
+    receiver.info = info
+    res = publish(**FILES)
+    assert res.exit_code == 0, res.output
+    assert "this server is older" in res.output
+    assert receiver.requests[0] == ("PUT", "manifest.json", None)
+    assert {(method, upload) for method, _, upload in receiver.requests} == {("PUT", None)}
+    assert len(receiver.requests) == 31 and receiver.most_at_once == 1
+
+
+def test_an_older_server_behind_the_same_address_is_noticed_at_the_first_file(versions, publish):
+    versions.ignores_ids = True
+    res = publish(**FILES)
+    assert res.exit_code == 1 and "older server" in res.output
+    assert list(versions.got) == ["manifest.json"] and versions.published == []
 
 
 def test_a_file_is_not_held_in_memory(receiver, tmp_path):

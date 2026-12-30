@@ -595,7 +595,7 @@ def test_an_upload_during_a_delete_waits_for_its_end(app, store, monkeypatch):
     delete, has_files = store.delete_doc, store._has_files
 
     def slow_delete(doc_id, *, scope):
-        with base._upload_lock(doc_id):
+        with store._alone(doc_id, scope):
             if isinstance(store, LocalDocStore):
                 (store.root / "shared" / doc_id / CLAIM).unlink()
             else:
@@ -1036,10 +1036,13 @@ def test_publish_command_shows_why_an_overwrite_is_refused(app, store, server_ur
     first = run("one")
     assert first.exit_code == 0, first.output
     before = _files(store, "doc")
+    version = store.at_version("doc").version
+    assert version
 
     # The uploader may repeat the command.
     again = run("one")
     assert again.exit_code == 0, again.output
+    assert store.at_version("doc").version not in ("", version)
 
     # A file that is new in the bundle must not reach the stored document before the refusal.
     (tmp_path / "bundle" / "assets" / "a-new-file.bin").write_bytes(b"new")

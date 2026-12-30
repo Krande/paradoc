@@ -22,12 +22,13 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     AsyncIterator,
     Callable,
+    Mapping,
     Optional,
     Sequence,
     TypeVar,
@@ -38,6 +39,7 @@ from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from .scope import Scope
 from .transfer import OpenFile, StagedFile, StagedInMemory, StoredFile
+from .versions import VERSIONS_FOLDER, DocAtVersion, VersionGoneError
 
 if TYPE_CHECKING:
     from .manifest import BundleManifest
@@ -94,6 +96,8 @@ def check_doc_id(doc_id: str) -> None:
     """Refuse a doc id that is not one plain path segment (empty, ``.``/``..``, or with a separator)."""
     if not doc_id or doc_id in (".", "..") or "/" in doc_id or "\\" in doc_id:
         raise PermissionError(f"doc_id {doc_id!r} is not a single path segment")
+    if _name_anywhere(doc_id) == VERSIONS_FOLDER:
+        raise PermissionError(f"doc_id {doc_id!r} is reserved")
 
 
 class ThreadedChunks:
@@ -134,11 +138,7 @@ UPLOAD_CLAIM_FILE = ".upload-claim.json"
 UPLOAD_CLAIM_TTL_S = 3600.0
 # What a claim is replaced with when an admin writes to the document: nobody's.
 _ENDED_CLAIM = b'{"owner": null}'
-# Held while a file of a shared document is stored and while a document is deleted, chosen by document id. Some
-# S3-compatible servers ignore the condition of an exclusive write; the lock still gives one winner there, but only
-# among the requests of this process.
-# Order: such a change takes this lock first and then waits for the reads of the document's database. So nothing that
-# reads from a database may take it.
+# For a store without locks of its own, chosen by document id.
 _upload_locks = tuple(threading.RLock() for _ in range(64))
 
 
@@ -165,6 +165,12 @@ def is_claim_path(rel_path: str) -> bool:
     return bool(parts) and _name_anywhere(parts[0]) == UPLOAD_CLAIM_FILE
 
 
+def is_reserved_path(rel_path: str) -> bool:
+    """Whether a bundle-relative path is, or is below, what the store keeps beside the files of a bundle."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
+    return bool(parts) and _name_anywhere(parts[0]) in (UPLOAD_CLAIM_FILE, VERSIONS_FOLDER)
+
+
 class DocExistsError(Exception):
     """An upload that may only add a new document, or repeat its own, would change another one."""
 
@@ -183,6 +189,45 @@ class DocStore(ABC):
     ``<root>/<scope.prefix()>/<doc_id>/...``. When no scope is passed,
     they default to ``Scope.shared()`` for backwards-compat.
     """
+
+    # Whether the store has the versions that `publish_version` makes live, see `versions.py`. One that has them takes
+    # a :class:`DocAtVersion` as the ``doc_id`` of every read, and of `stage_file` and the methods that store a file.
+    keeps_versions = False
+
+    def at_version(self, doc_id: str, *, scope: Optional["Scope"] = None) -> str:
+        """``doc_id`` at the version that is live now, so that several reads give files of one version.
+
+        One that names a version stays as it is. Raises :class:`VersionGoneError` when that can't be had.
+        """
+        if isinstance(doc_id, DocAtVersion):
+            raise VersionGoneError(f"this store has no versions of {str(doc_id)!r}")
+        return doc_id
+
+    def check_version(self, doc_id: str, *, scope: Optional["Scope"] = None) -> None:
+        """After a file was not found: raise :class:`VersionGoneError` if the reader's version itself is gone."""
+
+    def check_upload_version(self, doc_id: DocAtVersion, *, scope: "Scope") -> None:
+        """Raise :class:`PublishError` for a version that is live or was: it takes no files any more."""
+
+    def publish_version(
+        self, doc_id: str, version: str, files: Mapping[str, int], *, scope: "Scope", owner: Optional[str] = None
+    ) -> None:
+        """Make an uploaded version live, in one step for every reader, and remove what is no longer needed.
+
+        ``files`` has the size of every file by its path. Raises :class:`PublishError` when one is not there with that
+        size, or the version can't be made live otherwise. With ``owner``, a user who may only change a document
+        they are uploading, it raises :class:`DocExistsError` as :meth:`check_upload` does; without, it ends the claim
+        of the document's uploader. A repeated call does nothing.
+        """
+        raise NotImplementedError
+
+    def _alone(self, doc_id: str, scope: "Scope") -> AbstractContextManager[None]:
+        """Held while the document is changed. The thread that holds it may take it again.
+
+        Order: a change takes this first and then waits for the reads of the document's database. So nothing that
+        reads from a database may take it.
+        """
+        return _upload_lock(doc_id)
 
     @abstractmethod
     def list_doc_ids(self, scope: Optional["Scope"] = None) -> list[str]:
@@ -298,7 +343,7 @@ class DocStore(ABC):
                 return None
             # A parallel request may have stored the claim and the first file since the look above, or be deleting
             # the document, claim first: look again when it is done.
-            with _upload_lock(doc_id):
+            with self._alone(doc_id, scope):
                 raw = self._read_upload_claim(doc_id, scope)
                 if raw is None:
                     if not self._has_files(doc_id, scope):
@@ -329,34 +374,52 @@ class DocStore(ABC):
         others get :class:`DocExistsError`, as does an upload whose claim has ended since the check. When the
         first file can't be stored, the id is free again.
         """
-        with _upload_lock(doc_id):
-            new = None
-            if claim is None:
-                # Look again: another request may have claimed the id since.
-                if self.check_upload(doc_id, rel_path, owner, scope=scope) is None:
-                    new = json.dumps({"owner": owner, "started_at": time.time()}).encode("utf-8")
-                    self._write_upload_claim(doc_id, new, scope, create=True)
-            elif self._read_upload_claim(doc_id, scope) != claim:
-                raise DocExistsError(doc_id)
+        with self._alone(doc_id, scope):
+            new = self._take_claim(doc_id, rel_path, owner, scope, claim)[1]
             try:
                 self.put_bundle_file(doc_id, rel_path, data, scope=scope)
             except Exception:
                 if new is not None:
-                    # The error to report is why the file was not stored, not that the storage fails here too.
-                    with suppress(Exception):
-                        if self._read_upload_claim(doc_id, scope) == new:
-                            self._undo_first_upload(doc_id, rel_path, scope)
+                    self._give_up_claim(doc_id, rel_path, scope, new)
                 raise
+
+    def _take_claim(
+        self, doc_id: str, rel_path: str, owner: str, scope: "Scope", claim: Optional[bytes]
+    ) -> tuple[bytes, Optional[bytes]]:
+        """The claim that ``owner`` has now, and again if it is a new one; ``claim`` is an earlier look's."""
+        if claim is None:
+            # Look again: another request may have claimed the id since.
+            claim = self.check_upload(doc_id, rel_path, owner, scope=scope)
+            if claim is None:
+                new = json.dumps({"owner": owner, "started_at": time.time()}).encode("utf-8")
+                self._write_upload_claim(doc_id, new, scope, create=True)
+                return new, new
+        elif self._read_upload_claim(doc_id, scope) != claim:
+            raise DocExistsError(doc_id)
+        return claim, None
+
+    def _give_up_claim(self, doc_id: str, rel_path: str, scope: "Scope", new: bytes) -> None:
+        """After the first file could not be stored."""
+        # The error to report is why the file was not stored, not that the storage fails here too.
+        with suppress(Exception):
+            if self._read_upload_claim(doc_id, scope) == new:
+                self._undo_first_upload(doc_id, rel_path, scope)
 
     def put_file_ending_claim(
         self, doc_id: str, rel_path: str, data: Union[bytes, StagedFile], *, scope: "Scope"
     ) -> None:
         """Store a file as :meth:`put_bundle_file` does, after ending the claim of the doc's uploader, if any."""
         self._upload_target(doc_id, rel_path, scope)
-        with _upload_lock(doc_id):
-            if self._read_upload_claim(doc_id, scope) not in (None, _ENDED_CLAIM):
-                self._write_upload_claim(doc_id, _ENDED_CLAIM, scope, create=False)
+        with self._alone(doc_id, scope):
+            self._end_claim(doc_id, scope)
             self.put_bundle_file(doc_id, rel_path, data, scope=scope)
+
+    def _end_claim(self, doc_id: str, scope: "Scope") -> bool:
+        """End the claim of the doc's uploader; False when there is none."""
+        if self._read_upload_claim(doc_id, scope) in (None, _ENDED_CLAIM):
+            return False
+        self._write_upload_claim(doc_id, _ENDED_CLAIM, scope, create=False)
+        return True
 
     # What the server sends goes through the `open_*` methods, so that a large file is not held in memory. Their
     # defaults read it whole, for a store that has only the `get_*_bytes` methods. `FileStore` is the reverse.
