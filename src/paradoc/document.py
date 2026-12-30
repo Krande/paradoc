@@ -417,7 +417,10 @@ class OneDoc:
         """The DOCX exporter. ``main_tmpl`` / ``app_tmpl``: the templates the main part and the
         appendix are composed into. ``document_properties``: ``{name: value}`` set as the document's
         custom properties, and shown by every DOCPROPERTY field of the document -- e.g. a template's
-        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``."""
+        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
+        shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
+        with English names of days and months (Word uses the text's language when it updates the
+        field), and as ``MM/dd/yyyy`` when the field has none."""
         from paradoc.io.word.exporter import WordExporter
 
         return WordExporter(
