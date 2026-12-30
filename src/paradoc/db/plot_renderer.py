@@ -17,6 +17,8 @@ except ImportError:
 
 import pandas as pd
 
+from paradoc.plot_drawing import draw
+
 from .models import PlotAnnotation, PlotData
 
 logger = logging.getLogger(__name__)
@@ -88,11 +90,11 @@ class PlotRenderer:
             # Save to file
             # get_chrome()
             if img_format == "svg":
-                fig.write_image(str(output_path), format="svg", width=width, height=height)
+                draw(fig.write_image, str(output_path), format="svg", width=width, height=height)
             elif img_format == "jpeg":
-                fig.write_image(str(output_path), format="jpeg", width=width, height=height)
+                draw(fig.write_image, str(output_path), format="jpeg", width=width, height=height)
             else:
-                fig.write_image(str(output_path), format="png", width=width, height=height)
+                draw(fig.write_image, str(output_path), format="png", width=width, height=height)
 
             # Return markdown reference with proper pandoc-crossref syntax
             # The correct syntax is: ![caption](path){#fig:key}
@@ -109,7 +111,7 @@ class PlotRenderer:
             return md_str
         else:
             # Return base64 embedded image
-            img_bytes = fig.to_image(format=img_format, width=width, height=height)
+            img_bytes = draw(fig.to_image, format=img_format, width=width, height=height)
             img_b64 = base64.b64encode(img_bytes).decode()
 
             caption = "" if (annotation and annotation.no_caption) else plot_data.caption
