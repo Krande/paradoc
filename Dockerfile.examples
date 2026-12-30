@@ -23,6 +23,9 @@ WORKDIR /work
 # bundled `chrome-linux64/deb.deps` (with noble's t64-renamed
 # libasound2/libcurl4 substituted). libatomic1 is for the Node that the
 # Playwright wheel bundles and runs `playwright install` with.
+# mesa-vulkan-drivers has the software Vulkan driver (lavapipe) that the CAD
+# posters are drawn with; libvulkan1 is only the loader, and without a driver
+# the renderer finds no adapter.
 #
 # Rewrite Ubuntu's mirrors to HTTPS first: the Forgejo runner's build
 # sandbox blocks plain-HTTP egress (so `http://archive.ubuntu.com`
@@ -38,6 +41,7 @@ RUN sed -i 's|http://archive.ubuntu.com|https://archive.ubuntu.com|g; s|http://s
         libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 \
         libvulkan1 libx11-6 libxcb1 libxcomposite1 libxdamage1 \
         libxext6 libxfixes3 libxkbcommon0 libxrandr2 \
+        mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/*
 
 # Solve envs first so source-only edits don't bust the heavy layer

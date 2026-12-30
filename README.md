@@ -54,6 +54,9 @@ instead, pass
 `OneDoc(..., chapter_numbering=False)` or set `chapter_numbering = false` under `[paradoc]` in
 `paradoc.toml`.
 
+A figure can show a STEP or IFC file, in 3D in the web reader. [docs/3d_models.md](docs/3d_models.md) describes the
+figure block, and how to use a ready-made `.glb` and record which source it was made from (`paradoc record-glb`).
+
 ### Cli usage
 
 Make sure you activate the conda environment you installed `paradoc` in. Then run
@@ -85,8 +88,14 @@ A build that lost content still writes every output, then lists what is missing 
 - a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document
   shows and that is not found.
 
-Other commands: `paradoc dev <doc_dir>` (build, serve and live-reload), `paradoc publish <doc_dir>`
-(compile and upload to a running `paradoc-serve`).
+Other commands: `paradoc dev <doc_dir>` (build, serve on this computer and live-reload; `--host 0.0.0.0` opens it to
+the network), `paradoc publish <doc_dir>`
+(compile and upload to a running `paradoc-serve`), `paradoc record-glb <source>` (see
+[3D models](docs/3d_models.md)).
+
+The `paradoc-serve` container image (`ghcr.io/krande/paradoc`) runs as uid and gid 10001. A folder mounted at
+`/data/bundle` must be readable for that user, and writable for uploads (`chown -R 10001:10001 <folder>`); the Helm
+chart in `deploy/helm` takes care of that. `docker run --user 0:0` runs it as root, as before.
 
 The older single-shot compile, without the task DAG, is the `paradoc` command inside the `paradoc`
 group (hence the repeated name):

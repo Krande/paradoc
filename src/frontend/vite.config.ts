@@ -20,6 +20,8 @@ export default defineConfig({
     // inlined module evaluated at startup.
     '__PARADOC_SINGLEFILE__': 'true',
   },
+  // Keep the licence notices of the bundled packages, which their licences ask for: Vite drops them by default.
+  esbuild: { legalComments: 'inline' },
   build: {
     // Ensure inlined assets
     assetsInlineLimit: 100000000,

@@ -62,7 +62,9 @@ def _serve_dir(directory: Path):
 
     httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _QuietHandler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="lazy-static-http")
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True, name="lazy-static-http"
+    )
     thread.start()
     return f"http://127.0.0.1:{httpd.server_address[1]}", thread, httpd
 

@@ -26,14 +26,26 @@ WORKDIR /app
 # source of truth and every dep resolves from conda-forge, so no sibling
 # checkouts or extra apt packages are needed here.
 COPY pixi.toml pixi.lock pyproject.toml ./
-RUN pixi install --environment serve --locked
+# The bytecode is compiled here because the server's user can't write it:
+# without it every start compiles the packages again.
+RUN pixi install --environment serve --locked \
+    && .pixi/envs/serve/bin/python -m compileall -q -j 0 .pixi/envs/serve/lib/python3.12/site-packages
 
 # Source last for cache friendliness. PYTHONPATH points at src/ so the
 # package is importable without a separate editable install.
 COPY src/paradoc /app/src/paradoc
+RUN .pixi/envs/serve/bin/python -m compileall -q src/paradoc
 
 # Static SPA bundle from stage 1, served alongside the API by Traefik.
 COPY --from=frontend-build /frontend/dist /app/static
+
+# The server's own user. Everything in /app stays root's, so the server can't
+# change its code. It writes to /tmp (copies of databases from S3) and, when
+# documents are kept in a local folder, to /data/bundle. The chart's
+# `podSecurityContext` has the same numbers.
+RUN groupadd --gid 10001 paradoc \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin paradoc \
+    && install -d -o 10001 -g 10001 /data/bundle
 
 # Build identity. The CI workflow passes --build-arg BUILD_SHA=$GITHUB_SHA
 # (and BUILD_TAG / BUILD_TIME) so the running pod can self-report what
@@ -43,7 +55,9 @@ ARG BUILD_SHA=unknown
 ARG BUILD_TAG=unknown
 ARG BUILD_TIME=unknown
 
-ENV PYTHONPATH=/app/src \
+ENV PATH=/app/.pixi/envs/serve/bin:$PATH \
+    CONDA_PREFIX=/app/.pixi/envs/serve \
+    PYTHONPATH=/app/src \
     PARADOC_BUNDLE=/data/bundle \
     PARADOC_STATIC_DIR=/app/static \
     PARADOC_HOST=0.0.0.0 \
@@ -54,7 +68,11 @@ ENV PYTHONPATH=/app/src \
 
 EXPOSE 8000
 
-# `pixi run` activates the serve env and exec's python so PID 1 handles
-# SIGTERM correctly under Kubernetes. Args are passed through the shell
-# so the env-var defaults above can be overridden per-deploy.
-ENTRYPOINT ["sh", "-c", "exec pixi run --environment serve python -m paradoc.serve.cli \"$PARADOC_BUNDLE\" --host \"$PARADOC_HOST\" --port \"$PARADOC_PORT\" \"$@\"", "--"]
+# Numeric, so that Kubernetes can check `runAsNonRoot`.
+USER 10001:10001
+
+# The environment's python directly, exec'd so that PID 1 gets SIGTERM under
+# Kubernetes: `pixi run` stays as its parent. The `serve` environment has no
+# activation scripts, only PATH and CONDA_PREFIX. Args are passed through
+# the shell so the env-var defaults above can be overridden per-deploy.
+ENTRYPOINT ["sh", "-c", "exec python -m paradoc.serve.cli \"$PARADOC_BUNDLE\" --host \"$PARADOC_HOST\" --port \"$PARADOC_PORT\" \"$@\"", "--"]

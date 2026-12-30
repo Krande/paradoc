@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import http.server
 import os
 import socket
@@ -9,18 +10,35 @@ import threading
 import time
 from pathlib import Path
 
+from .local_access import FROM_DISK, LocalRequestHandler, origin_allowed
 
-class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+
+class QuietHTTPRequestHandler(LocalRequestHandler):
     # Suppress logging to stdout
     def log_message(self, format: str, *args):  # noqa: A003 (shadow builtins)
         pass
 
     def end_headers(self):
-        # Add CORS headers to allow requests from any origin
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # The reader fetches from here when it is opened from disk or served by the Vite dev server.
+        origin = self._origin()
+        if origin is not None and origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Vary", "Origin")
         super().end_headers()
+
+    def _origin(self) -> str | None:
+        # A request that could not be parsed is answered without headers.
+        headers = getattr(self, "headers", None)
+        return headers.get("Origin") if headers is not None else None
+
+    def list_directory(self, path):
+        # The reader never asks for a listing, which would name the other documents of the folder.
+        if self._origin() in FROM_DISK:
+            self.send_error(404, "File not found")
+            return None
+        return super().list_directory(path)
 
     def do_OPTIONS(self):
         # Handle preflight requests
@@ -29,10 +47,7 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def _serve(directory: str, host: str, port: int) -> None:
-    # Change working dir for the handler to serve from the desired root
-    os.chdir(directory)
-
-    Handler = QuietHTTPRequestHandler
+    Handler = functools.partial(QuietHTTPRequestHandler, directory=directory)
 
     # Use ThreadingTCPServer for concurrency
     class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

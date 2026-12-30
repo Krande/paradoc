@@ -11,6 +11,8 @@ export default defineConfig({
     // See vite.config.ts: only the single-file build loads plotly from source text.
     '__PARADOC_SINGLEFILE__': 'false',
   },
+  // Keep the licence notices of the bundled packages, which their licences ask for: Vite drops them by default.
+  esbuild: { legalComments: 'inline' },
   build: {
     // Split per-route chunks so heavy libs load separately and cache
     // independently of app code. plotly is intentionally NOT pinned —

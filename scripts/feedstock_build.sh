@@ -2,9 +2,8 @@
 # Build and test THIS checkout with the paradoc feedstock's recipe, as conda-forge does.
 #
 # WHY THE FEEDSTOCK'S OWN BUILD AND NOT JUST ITS RECIPE. conda-forge builds inside
-# quay.io/condaforge/linux-anvil-* with the feedstock mounted at /home/conda/feedstock_root, and
-# the packaged tests run inside that checkout against whatever the solver picks TODAY -- not the
-# versions in pixi.lock. Only the feedstock's build-locally.py reproduces the image, the mounts,
+# quay.io/condaforge/linux-anvil-* with the feedstock mounted into the container, and the packaged
+# tests run there against whatever the solver picks TODAY -- not the versions in pixi.lock. Only the feedstock's build-locally.py reproduces the image, the mounts,
 # the layout and the dependency resolution together (adapy learned the layout part the hard way:
 # conda-forge/ada-py-feedstock#221).
 #
@@ -35,8 +34,11 @@ mkdir -p "$SRC"
 (cd "$REPO" && git ls-files -z --cached --others --exclude-standard |
     rsync -a --from0 --ignore-missing-args --files-from=- ./ "$SRC/")
 
+# Relative to the recipe folder, not an absolute path in the container: where the feedstock is
+# mounted is conda-smithy's choice and has changed. run_docker_build.sh mounts the recipe folder
+# (recipe_root), which rattler-build builds from, and the whole feedstock (feedstock_root) side by side.
 python3 "$REPO/scripts/localise_feedstock_recipe.py" "$FEEDSTOCK/recipe/recipe.yaml" \
-    --checkout /home/conda/feedstock_root/paradoc-src --pyproject "$REPO/pyproject.toml"
+    --checkout ../feedstock_root/paradoc-src --pyproject "$REPO/pyproject.toml"
 sed -n '1,25p' "$FEEDSTOCK/recipe/recipe.yaml"
 
 # Off: the feedstock's last step asks conda-forge's list whether it may publish a package of this
@@ -46,5 +48,5 @@ sed -i 's/^conda_forge_output_validation: *true\b/conda_forge_output_validation:
     "$FEEDSTOCK/conda-forge.yml"
 
 cd "$FEEDSTOCK"
-# CI set: run_docker_build.sh adds `docker run -it` without it, which fails with no terminal.
+# CI set: an older run_docker_build.sh adds `docker run -it` without it, which fails with no terminal.
 CI="${CI:-true}" python3 build-locally.py "$CONFIG"

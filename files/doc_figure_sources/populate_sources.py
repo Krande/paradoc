@@ -1,6 +1,6 @@
 """Generate the figure-sources demo's CAD assets from scratch.
 
-Three outputs land next to this script under ``files/``:
+These outputs land next to this script under ``files/``:
 
   * ``cad.stp`` — the STEP source the markdown's ``<!-- paradoc:figure -->``
     block consumes. paradoc's figure-source pipeline reads this and emits
@@ -12,8 +12,10 @@ Three outputs land next to this script under ``files/``:
   * ``cad.png`` — an offscreen-rendered rasterized image of the same
     model. Used as the standalone PNG in the "Rasterized preview"
     section of ``source_3d.md``.
+  * ``cad.glb.sha256`` — records that ``cad.glb`` and ``cad.png`` were
+    made from this ``cad.stp``; a build fails when they no longer match.
 
-Re-running this script regenerates all three. The renderer-comparison
+Re-running this script regenerates all of them. The renderer-comparison
 section in ``source_3d.md`` does *not* pre-render PNGs here — it relies
 on the ``<!-- paradoc:figure renderer: pygfx|chromium -->`` block sugar
 to bake both backends at compile time straight from this same
@@ -22,6 +24,7 @@ to bake both backends at compile time straight from this same
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 
@@ -62,6 +65,20 @@ def write_png(assembly: ada.Assembly, dest: Path) -> None:
     image = assembly.render_offscreen(camera=None)
     image.save(dest)
     logger.info("wrote %s (size %s, mode %s)", dest, image.size, image.mode)
+
+
+def write_record(dest: Path) -> None:
+    """What `paradoc record-glb files/cad.stp` writes; this script runs without paradoc."""
+
+    def line(path: Path) -> str:
+        data = path.read_bytes()
+        if path.suffix == ".stp":  # hashed with LF line ends
+            data = data.replace(b"\r\n", b"\n")
+        return f"{hashlib.sha256(data).hexdigest()}  {path.name}\n"
+
+    lines = [line(dest.with_name(name)) for name in ("cad.stp", "cad.glb", "cad.png")]
+    dest.write_text("".join(lines), encoding="utf-8", newline="\n")
+    logger.info("wrote %s", dest)
 
 
 # Side-by-side renderer comparison: one beam, four camera presets, both
@@ -115,6 +132,7 @@ def main() -> None:
     write_step(assembly, OUT_DIR / "cad.stp")
     write_glb(assembly, OUT_DIR / "cad.glb")
     write_png(assembly, OUT_DIR / "cad.png")
+    write_record(OUT_DIR / "cad.glb.sha256")
     write_comparison_grid(assembly)
 
 

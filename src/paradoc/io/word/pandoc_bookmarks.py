@@ -45,7 +45,7 @@ def pandoc_bookmark_name(identifier: str) -> str:
     if len(identifier) < 40 and all(c.isalnum() or c == "_" for c in identifier):
         return "_" + identifier
     # A SHA-1 is 40 hex digits; pandoc drops the first to make room for the "_".
-    return "_" + hashlib.sha1(identifier.encode("utf-8")).hexdigest()[1:]
+    return "_" + hashlib.sha1(identifier.encode("utf-8"), usedforsecurity=False).hexdigest()[1:]
 
 
 def identifiers_in_markdown(text: str) -> set[str]:

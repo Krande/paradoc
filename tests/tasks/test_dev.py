@@ -8,9 +8,11 @@ document: real builds in child processes, real file events.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -429,3 +431,111 @@ def test_interrupt_ends_the_build_too(doc: Path, tmp_path: Path):
     assert "stopped." in output and "Traceback" not in output
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+def _addresses_of_this_machine() -> list[str]:
+    """127.0.0.1, ::1 if there is one, and the address other computers use, if any."""
+    found = dev._addresses("localhost")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))  # sends nothing
+            found.append(sock.getsockname()[0])
+        except OSError:
+            pass
+    return list(dict.fromkeys(found))
+
+
+async def _served(tmp_path: Path, monkeypatch, caplog, check, **options) -> None:
+    """Run `check(port, ws_port)` in a thread while the loop serves a page; the build is a stand-in."""
+    doc, bundle = tmp_path / "doc", tmp_path / "bundle"
+    doc.mkdir()
+    bundle.mkdir()
+    (bundle / "index.html").write_text("<body>built</body>")
+
+    async def build(doc_root, **kwargs):
+        return bundle, set()
+
+    monkeypatch.setattr(dev, "_build", build)
+    host = options.get("host", "localhost")
+    port, ws_port = dev._free_port(None, host), dev._free_port(None, host)
+    loop = asyncio.create_task(dev.serve_and_watch(doc, port=port, ws_port=ws_port, **options))
+    while "serving http" not in caplog.text:
+        assert not loop.done(), loop.exception()
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.2)
+    try:
+        await asyncio.to_thread(check, port, ws_port)
+    finally:
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+
+
+def _page(address: str, port: int, **headers) -> tuple[int, str]:
+    connection = http.client.HTTPConnection(address, port, timeout=5)
+    connection.request("GET", "/", headers=headers)
+    response = connection.getresponse()
+    text = response.read().decode()
+    connection.close()
+    return response.status, text
+
+
+def _url(address: str, port: int) -> str:
+    return f"ws://[{address}]:{port}" if ":" in address else f"ws://{address}:{port}"
+
+
+def test_only_this_computer_reaches_the_page_and_its_reload_channel(tmp_path: Path, monkeypatch, caplog):
+    websocket = pytest.importorskip("websocket")
+    pytest.importorskip("watchdog")
+    addresses = _addresses_of_this_machine()
+    monkeypatch.setenv("no_proxy", ",".join(addresses))
+
+    def check(port, ws_port):
+        # Both, as a browser may take either for "localhost".
+        for address in dev._addresses("localhost"):
+            status, text = _page(address, port)
+            assert status == 200 and f"':{ws_port}'" in text
+            websocket.create_connection(_url(address, ws_port), timeout=5).close()
+        for address in set(addresses) - {"127.0.0.1", "::1"}:
+            for closed in (port, ws_port):
+                with pytest.raises(OSError):
+                    socket.create_connection((address, closed), timeout=2).close()
+        # A name that somebody else pointed at this computer.
+        assert _page("127.0.0.1", port, Host="rebound.example.com")[0] == 403
+        with pytest.raises(websocket.WebSocketBadStatusException):
+            websocket.create_connection(_url("127.0.0.1", ws_port), timeout=5, host="rebound.example.com")
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(_served(tmp_path, monkeypatch, caplog, check))
+    assert "serving http://localhost:" in caplog.text
+
+
+def test_host_option_opens_the_page_to_the_network(tmp_path: Path, monkeypatch, caplog):
+    websocket = pytest.importorskip("websocket")
+    pytest.importorskip("watchdog")
+    addresses = [address for address in _addresses_of_this_machine() if ":" not in address]
+    monkeypatch.setenv("no_proxy", ",".join(addresses))
+
+    def check(port, ws_port):
+        for address in addresses:
+            assert _page(address, port, Host="any-name")[0] == 200
+            websocket.create_connection(_url(address, ws_port), timeout=5, origin="http://any-name").close()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(_served(tmp_path, monkeypatch, caplog, check, host="0.0.0.0"))
+    assert "serving http://0.0.0.0:" in caplog.text
+
+
+def test_a_port_in_use_on_the_address_is_not_taken():
+    for address in dev._addresses("localhost"):
+        with dev._listen(address, 0) as taken:
+            taken.listen()
+            port = taken.getsockname()[1]
+            assert dev._free_port(port) != port
+    # In use on another address only: free.
+    others = set(_addresses_of_this_machine()) - {"127.0.0.1", "::1"}
+    for address in others:
+        with dev._listen(address, 0) as taken:
+            taken.listen()
+            port = taken.getsockname()[1]
+            assert dev._free_port(port) == port

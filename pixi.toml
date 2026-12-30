@@ -77,7 +77,8 @@ plotly = "*"
 python-kaleido = "*"
 pydantic = ">=2.0"
 pypdf = "*"
-pillow = ">=12.3.0,<13"
+# 13.0.0 has the fixes of the advisories known for 12.x.
+pillow = ">=13.0.0"
 
 [feature.examples.dependencies]
 # obstore for uploading compiled bundles to the configured object store.
@@ -101,17 +102,21 @@ upload-examples = { cmd = "python scripts/upload_examples.py", env = { PYTHONPAT
 [feature.examples-figs.dependencies]
 # adapy (STEP/IFC → glb + PNG) straight from conda-forge — replaces the
 # former editable `../adapy` path dependency now that adapy ships proper
-# releases. conda `ada-py` pulls its own OCC stack transitively; the
-# explicit natives below are kept as floors for paradoc's own headless
-# render pipeline (scipy, wgpu, …), which the offscreen path needs
-# regardless of what adapy happens to require.
-ada-py = "*"
+# releases. conda `ada-py` and `ada-cpp` pull their own OCC stack
+# transitively. Don't add `pythonocc-core`: it holds OCCT at 7.9, and
+# with it ada-cpp at 0.22, which has no renderer. The explicit natives
+# below are kept as floors for paradoc's own headless render pipeline
+# (scipy, wgpu, …), which the offscreen path needs regardless of what
+# adapy happens to require.
+#
+# The figure-source filter needs this version: older ada-py versions can't
+# convert the models and lack `glb_to_image`. ada-cpp, the renderer of the
+# poster pictures, is set per platform further down.
+ada-py = ">=0.216.1"
 # Pin ruff to match `feature.lint` (CI's lint version): ada-py → xsdata
 # declares `ruff >=0.9.8`, which otherwise floats to 0.15.x here. 0.12.8
 # satisfies that floor and keeps one ruff across the workspace.
 ruff = "==0.12.8"
-pythonocc-core = "*"
-occt = "*"
 ifcopenshell = "*"
 bcf-client = "*"
 python-gmsh = "*"
@@ -175,6 +180,8 @@ compile-examples-figs = { cmd = "python scripts/compile_examples.py doc_figure_s
 # and paradoc-serve runs in shared-only mode.
 python = "3.12.*"
 fastapi = ">=0.115"
+# fastapi accepts older starlette versions; 1.3.1 is the first without known advisories.
+starlette = ">=1.3.1"
 uvicorn = ">=0.30"
 typer = "*"
 pydantic = ">=2.0"
@@ -182,9 +189,10 @@ obstore = ">=0.3"
 asyncpg = ">=0.29"
 # pyjwt + httpx drive the OIDC verifier — JWT decode/signature checks
 # and JWKS fetching against Authentik / Azure AD discovery endpoints.
-pyjwt = ">=2.8"
+# The bounds of pyjwt and cryptography are the first versions with the fixes of their known advisories.
+pyjwt = ">=2.15.0"
 httpx = ">=0.27"
-cryptography = "*"
+cryptography = ">=50.0.0"
 
 [feature.test-core.pypi-dependencies]
 # Keep the pin in step with `feature.examples-figs`.
@@ -200,12 +208,26 @@ tectonic = ">=0.17.0,<0.18"
 pytest = "*"
 
 [feature.dev.dependencies]
-ada-py = "*"
+ada-py = ">=0.216.1"
 # Pin ruff to match `feature.lint` (== the CI lint version). ada-py pulls
 # xsdata, which declares `ruff >=0.9.8` and otherwise floats to 0.15.x —
 # so an IDE pointed at this env would lint differently from CI. 0.12.8
 # still satisfies xsdata's floor.
 ruff = "==0.12.8"
+
+# ada-cpp draws the poster pictures. osx-64 has no bound: conda-forge's newest build there is
+# 0.36.0, and the solver takes one without the renderer, so no poster can be drawn on osx-64.
+[feature.examples-figs.target.linux-64.dependencies]
+ada-cpp = ">=0.62.0"
+
+[feature.examples-figs.target.win-64.dependencies]
+ada-cpp = ">=0.62.0"
+
+[feature.dev.target.linux-64.dependencies]
+ada-cpp = ">=0.62.0"
+
+[feature.dev.target.win-64.dependencies]
+ada-cpp = ">=0.62.0"
 
 [feature.frontend.dependencies]
 nodejs = "*"

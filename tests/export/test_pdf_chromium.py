@@ -4,6 +4,7 @@ Playwright and a Chromium build are available, a printed document with a header 
 import pathlib
 
 import pytest
+from exported_content import chromium_available
 
 from paradoc.io.pdf.chromium import (
     ChromiumPdfExporter,
@@ -172,20 +173,7 @@ def test_pdf_overrides_merge_over_the_profile():
     assert merged.document.revision == "A" and merged.document.company == "X"
 
 
-def _chromium_available() -> bool:
-    try:
-        from playwright.sync_api import sync_playwright
-
-        from paradoc.io.pdf.chromium import launch_browser
-
-        with sync_playwright() as p:
-            launch_browser(p).close()
-        return True
-    except Exception:  # noqa: BLE001 -- no playwright, or no browser build
-        return False
-
-
-@pytest.mark.skipif(not _chromium_available(), reason="needs Playwright and a Chromium build")
+@pytest.mark.skipif(not chromium_available(), reason="needs Playwright and a Chromium build")
 def test_a_document_prints_with_title_page_toc_and_page_numbers(tmp_path):
     pypdf = pytest.importorskip("pypdf")
     from paradoc import OneDoc
@@ -255,7 +243,7 @@ def _rules_past_the_clip(page) -> list[tuple[float, float]]:
     return found
 
 
-@pytest.mark.skipif(not _chromium_available(), reason="needs Playwright and a Chromium build")
+@pytest.mark.skipif(not chromium_available(), reason="needs Playwright and a Chromium build")
 def test_a_wide_tables_right_border_is_printed_inside_the_page(tmp_path):
     """A table spanning the text width had its right border painted almost wholly past the content area's clip
     (0.7 of its 0.75 pt), so viewers showed the table without its right edge once zoomed out."""
@@ -279,7 +267,7 @@ def test_a_wide_tables_right_border_is_printed_inside_the_page(tmp_path):
     assert [r for page in reader.pages for r in _rules_past_the_clip(page)] == []
 
 
-@pytest.mark.skipif(not _chromium_available(), reason="needs Playwright and a Chromium build")
+@pytest.mark.skipif(not chromium_available(), reason="needs Playwright and a Chromium build")
 def test_a_title_page_of_ones_own_prints_without_the_running_header(tmp_path):
     pypdf = pytest.importorskip("pypdf")
     from paradoc import OneDoc

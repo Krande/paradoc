@@ -770,7 +770,8 @@ class ReferenceHelper:
         """Put a REF field in place of ``paragraph.text[start:end]``, splitting the runs at both ends.
 
         Returns:
-            False, with the paragraph unchanged, if the text is part of a link that leads elsewhere
+            False, with the paragraph unchanged, if the text is part of a link that leads elsewhere, or is
+            the number of an item itself, such as the one behind an equation
         """
         runs = []  # (run, position of its text in the paragraph)
         position = 0
@@ -782,6 +783,10 @@ class ReferenceHelper:
                         return False
                     runs.append((run._r, position))
                 position += len(run.text)
+
+        edge = next(runs[0][0].itersiblings(qn("w:bookmarkStart"), qn("w:bookmarkEnd"), preceding=True), None)
+        if edge is not None and (edge.get(qn("w:name")) or "").startswith("_Ref"):
+            return False
 
         # A link to the item itself is replaced by the field, which is one.
         for link in {r.getparent() for r, _ in runs} - {paragraph._p}:
