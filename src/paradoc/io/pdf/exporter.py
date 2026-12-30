@@ -223,24 +223,50 @@ def table_filter(cfg: PdfExportConfig, out_dir: pathlib.Path) -> pathlib.Path:
 
 _TRIMMABLE = {".png", ".jpg", ".jpeg"}
 
+#: How ``trim_whitespace`` crops; part of a crop's name. Change it whenever the same picture and padding give
+#: another crop than before, so that those of an earlier version are not used again.
+_CROP_METHOD = "on-white"
+
+
+def _png_bit_depth(path: pathlib.Path) -> int:
+    with open(path, "rb") as file:
+        return file.read(25)[24]
+
 
 def trim_whitespace(src: pathlib.Path, dest: pathlib.Path, padding: float) -> bool:
     """Write ``src`` cropped to its content (plus ``padding``) to ``dest``; False if it can't be.
 
-    The background is the top-left pixel's colour; content is anything that differs from it.
+    The background is the top-left pixel's colour; content is anything that differs from it. Both are looked
+    for in the picture as a white page shows it: the colour stored under a transparent pixel is often black,
+    the colour of titles and axes, and counts for nothing. 16-bit greyscale is compared in its own values, as
+    Pillow's conversion makes every grey above 255 white.
     """
     try:
+        import numpy as np
         from PIL import Image, ImageChops
     except ImportError:
         return False
     with Image.open(src) as im:
-        rgb = im.convert("RGB")
-        bg = Image.new("RGB", rgb.size, rgb.getpixel((0, 0)))
-        bbox = ImageChops.difference(rgb, bg).getbbox()
+        key = im.info.get("transparency")
+        if im.mode == "RGB" and key is not None and _png_bit_depth(src) == 16:
+            return False  # Pillow reduces the pixels to 8 bits but not the transparent colour: it hits others
+        if im.mode.startswith("I"):  # 16-bit greyscale: "I;16", or "I" before Pillow 10.3
+            shown = np.array(im, dtype="int64")
+            if key is not None:
+                shown[shown == key] = 0xFFFF
+            bbox = Image.fromarray((shown != shown[0, 0]).astype("uint8")).getbbox()
+        else:
+            if im.mode in ("RGBA", "LA", "PA") or key is not None:
+                rgba = im.convert("RGBA")
+                rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert("RGB")
+            else:
+                rgb = im.convert("RGB")
+            bg = Image.new("RGB", rgb.size, rgb.getpixel((0, 0)))
+            bbox = ImageChops.difference(rgb, bg).getbbox()
         if bbox is None:
             return False
         pad = int(padding * max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
-        w, h = rgb.size
+        w, h = im.size
         box = (max(0, bbox[0] - pad), max(0, bbox[1] - pad), min(w, bbox[2] + pad), min(h, bbox[3] + pad))
         if box == (0, 0, w, h):
             return False
@@ -251,11 +277,11 @@ def trim_whitespace(src: pathlib.Path, dest: pathlib.Path, padding: float) -> bo
 def cropped_image(src: pathlib.Path, crop_dir: pathlib.Path, padding: float) -> pathlib.Path:
     """The copy of ``src`` in ``crop_dir`` cropped to its content, or ``src`` itself if there is nothing to crop.
 
-    Named by the image's content and the padding, so a copy that exists is the right one. Written under
-    another name first: an interrupted crop leaves no copy to reuse.
+    Named by the image's content, the padding and the way of cropping, so a copy that exists is the right one.
+    Written under another name first: an interrupted crop leaves no copy to reuse.
     """
     crop_dir.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(f"{padding}|".encode() + src.read_bytes()).hexdigest()[:16]
+    digest = hashlib.sha256(f"{_CROP_METHOD}|{padding}|".encode() + src.read_bytes()).hexdigest()[:16]
     cropped = crop_dir / f"{digest}{src.suffix.lower()}"
     if not cropped.is_file():
         partial = crop_dir / f"partial-{cropped.name}"

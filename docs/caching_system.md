@@ -80,7 +80,8 @@ time, so an existing file is always the right one:
   `OneDoc._plot_png`). The hash is of the finished Plotly figure, the plotly version and its export defaults.
   The picture of a custom plot function is rendered again in every build, once per build.
 - **Images cropped for a PDF** (`_pdf_images/{hash}.png` beside the PDF, from
-  `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes and the crop padding.
+  `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes, the crop padding and the
+  way of cropping, so a version that crops differently does not use the crops of an earlier one.
 
 They are written under a temporary name and moved into place when complete, and those the current build does
 not use are deleted.
