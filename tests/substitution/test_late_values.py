@@ -1,5 +1,6 @@
 """A value that is resolved late is a value like any other: its text is not searched, its labels are taken."""
 
+import contextlib
 import re
 
 import pandas as pd
@@ -7,6 +8,7 @@ import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+from paradoc.exceptions import BuildFailed
 from paradoc.filters import Filter, attr
 
 
@@ -34,7 +36,9 @@ def _prepare(tmp_path, text, late: dict, **variables) -> str:
     one.db_manager.add_table(dataframe_to_table_data(key="kept", df=df, caption="Kept"))
     ((name, value),) = late.items()
     one.add_filter(_Store(one, name, value))
-    one.compile("out", export_format="html")
+    unknown = pytest.raises(BuildFailed, match="1 part.*\n.*nothing") if "nothing" in text else contextlib.nullcontext()
+    with unknown:
+        one.compile("out", export_format="html")
     return one.md_files_main[0].read_built_file()
 
 
