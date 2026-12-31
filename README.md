@@ -97,6 +97,10 @@ builds that format too, `--host 0.0.0.0` opens the page to the network), `parado
 `paradoc publish` checks every file against it before it sends the first. A proxy in front of the server can have a
 lower limit of its own.
 
+A publish goes live in one step, when all its files have arrived; until then readers get the version before, which
+stays for another 24 hours. A document published this way doesn't open on an older server: to go back to one, publish
+it again with the older `paradoc publish`. [More on this](deploy/helm/paradoc-frontend/README.md#uploads).
+
 The `paradoc-serve` container image (`ghcr.io/krande/paradoc`) runs as uid and gid 10001. A folder mounted at
 `/data/bundle` must be readable for that user, and writable for uploads (`chown -R 10001:10001 <folder>`); the Helm
 chart in `deploy/helm` takes care of that. `docker run --user 0:0` runs it as root, as before.

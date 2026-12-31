@@ -22,7 +22,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Annotated, Any, Callable, Mapping, Optional
 
 from paradoc.docstore import DocStore
 from paradoc.docstore.base import (
@@ -43,12 +43,21 @@ from paradoc.docstore.transfer import (
     StoredFile,
     UploadEndedError,
 )
+from paradoc.docstore.versions import (
+    DocAtVersion,
+    PublishError,
+    VersionGoneError,
+    is_version_id,
+)
 
 from .auth import AuthConfig, User
 from .headers import DocumentFileHeaders, page_policy
 from .scope import Scope, ScopeParseError, can_access, parse_scope, resolve_project_slug
 
 logger = logging.getLogger(__name__)
+
+# Names the version that the answer with a document's manifest is of.
+VERSION_HEADER = "X-Paradoc-Version"
 
 
 def scope_from_path():
@@ -203,6 +212,7 @@ def create_app(
     # untouched.
     from . import auth as auth_module
     from .body import (
+        MAX_FILE_LIST_SIZE,
         MAX_JSON_SIZE,
         MB,
         Body,
@@ -225,7 +235,12 @@ def create_app(
     # process start, so caching at the closure level is safe and saves a
     # few µs per /api/info call.
     # `max_upload_bytes`: `paradoc publish` checks its files against it before it sends the first.
-    _info_snapshot = {**_build_info(), "max_upload_bytes": max_file_mb * MB}
+    # `publishes_versions`: whether it can send them as a version of their own, and then make that live.
+    _info_snapshot = {
+        **_build_info(),
+        "max_upload_bytes": max_file_mb * MB,
+        "publishes_versions": doc_store.keeps_versions,
+    }
 
     # ── Public discovery endpoints (no auth) ─────────────────────────
 
@@ -383,6 +398,35 @@ def create_app(
     # Both URL forms call the same helper. The helper takes a Scope and
     # the doc identifier; route handlers wire either Scope.shared() or
     # the Depends(scope_from_path()) dep result.
+    #
+    # Every one of them takes `?version=<id>`, the id that the manifest's
+    # answer has in VERSION_HEADER: the answer is of that version then, or a
+    # 410 when it is gone. Without it, it is of the version that is live. The
+    # helpers settle which one that is with `at_version`, once a request.
+
+    def _version_id(text: str) -> str:
+        if not is_version_id(text):
+            raise HTTPException(status_code=400, detail="a version id has 32 digits, 0-9 and a-f")
+        return text
+
+    async def _read_doc(doc_id: str, version: Optional[str] = None) -> str:
+        return doc_id if version is None else DocAtVersion(doc_id, _version_id(version), asked=True)
+
+    _ReadDoc = Annotated[str, Depends(_read_doc)]
+
+    @app.exception_handler(VersionGoneError)
+    async def _version_gone(request: Request, exc: VersionGoneError) -> JSONResponse:
+        return JSONResponse(status_code=410, content={"detail": f"{exc}: open the document again"})
+
+    def _missing(doc_id: str, scope: Scope, detail: str) -> HTTPException:
+        """The 404 for something the document doesn't have; raises the error for a version that is gone."""
+        doc_store.check_version(doc_id, scope=scope)
+        return HTTPException(status_code=404, detail=detail)
+
+    def _nothing(doc_id: str, scope: Scope) -> JSONResponse:
+        """The answer for a file that a bundle has only when there is something to put in it."""
+        doc_store.check_version(doc_id, scope=scope)
+        return JSONResponse(content={})
 
     def _cache_headers(without_sign_in: str) -> dict[str, str]:
         """The Cache-Control of a file, poster, FEA file or 3D blob, in any scope."""
@@ -400,10 +444,10 @@ def create_app(
         headers = _cache_headers("public, max-age=3600")
         return send_conditionally(open_file, request, media_type, lambda stored: (etag_of(stored), headers))
 
-    def _static_json(doc_id: str, rel: str, scope: Scope):
+    def _static_json(doc_id: str, rel: str, scope: Scope, headers: Optional[Mapping[str, str]] = None):
         """The answer with a JSON file of the static export, or None when there is no such file."""
         stored = doc_store.open_static_file(doc_id, rel, scope=scope)
-        return None if stored is None else send_file(stored, "application/json")
+        return None if stored is None else send_file(stored, "application/json", headers)
 
     def _list_docs(scope: Scope) -> dict[str, Any]:
         groups = doc_store.list_doc_groups()
@@ -413,19 +457,25 @@ def create_app(
         }
 
     def _get_manifest(doc_id: str, scope: Scope):
-        response = _static_json(doc_id, "manifest.json", scope)
+        doc_id = doc_store.at_version(doc_id, scope=scope)
+        version = doc_id.version if isinstance(doc_id, DocAtVersion) else ""
+        # The second one lets a page from another origin read the first.
+        headers = {VERSION_HEADER: version, "Access-Control-Expose-Headers": VERSION_HEADER} if version else None
+        response = _static_json(doc_id, "manifest.json", scope, headers)
         if response is None:
-            raise HTTPException(status_code=404, detail="manifest not found")
+            raise _missing(doc_id, scope, "manifest not found")
         return response
 
     def _get_section(doc_id: str, idx: int, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         response = _static_json(doc_id, f"sections/{idx}.json", scope) if idx >= 0 else None
         if response is None:
-            raise HTTPException(status_code=404, detail=f"section {idx} not found")
+            raise _missing(doc_id, scope, f"section {idx} not found")
         return response
 
     def _get_all_plots(doc_id: str, scope: Scope):
-        return _static_json(doc_id, "plots.json", scope) or JSONResponse(content={})
+        doc_id = doc_store.at_version(doc_id, scope=scope)
+        return _static_json(doc_id, "plots.json", scope) or _nothing(doc_id, scope)
 
     # Lazy plot loading. The reader fetches the small plot index at load and one plot's figure
     # when it goes interactive, instead of the whole `plots.json`. Bundles published before the
@@ -435,13 +485,13 @@ def create_app(
     # before it was read. So an upload or a delete, from any process and also during a read, never
     # leaves old plots behind. A large file is not parsed: that takes several times its size in memory.
     # Without an index the reader loads the whole file itself, as it did before the split.
-    _bulk_plot_cache: "OrderedDict[tuple[str, str], tuple[str, dict]]" = OrderedDict()
+    _bulk_plot_cache: "OrderedDict[tuple[str, str, str], tuple[str, dict]]" = OrderedDict()
     _bulk_plot_lock = threading.Lock()
     _BULK_PLOT_MAX = 4
     _BULK_PLOT_SIZE = 8 * MB
 
     def _bulk_plots(doc_id: str, scope: Scope) -> Optional[dict]:
-        ck = (scope.prefix(), doc_id)
+        ck = (scope.prefix(), str(doc_id), doc_id.version if isinstance(doc_id, DocAtVersion) else "")
         tag = doc_store.get_static_file_tag(doc_id, "plots.json", scope=scope)
         with _bulk_plot_lock:
             hit = _bulk_plot_cache.get(ck)
@@ -477,47 +527,55 @@ def create_app(
         return plots
 
     def _get_plot_index(doc_id: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         response = _static_json(doc_id, PLOT_INDEX_FILE, scope)
         if response is not None:
             return response
         plots = _bulk_plots(doc_id, scope)
-        return JSONResponse(content=index_from_bulk(plots or {}))
+        return JSONResponse(content=index_from_bulk(plots)) if plots else _nothing(doc_id, scope)
 
     def _get_plot_figure(doc_id: str, key: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         response = _static_json(doc_id, plot_file_name(key), scope)
         if response is not None:
             return response
         plots = _bulk_plots(doc_id, scope)
         if not plots or key not in plots:
-            raise HTTPException(status_code=404, detail=f"plot {key!r} not found")
+            raise _missing(doc_id, scope, f"plot {key!r} not found")
         return JSONResponse(content=plots[key])
 
     def _get_all_tables(doc_id: str, scope: Scope):
-        return _static_json(doc_id, "tables.json", scope) or JSONResponse(content={})
+        doc_id = doc_store.at_version(doc_id, scope=scope)
+        return _static_json(doc_id, "tables.json", scope) or _nothing(doc_id, scope)
 
     def _get_all_images(doc_id: str, scope: Scope):
-        return _static_json(doc_id, "images.json", scope) or JSONResponse(content={})
+        doc_id = doc_store.at_version(doc_id, scope=scope)
+        return _static_json(doc_id, "images.json", scope) or _nothing(doc_id, scope)
 
     def _get_table(doc_id: str, key: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         table = doc_store.get_table(doc_id, key, scope=scope)
         if table is None:
-            raise HTTPException(status_code=404, detail=f"table {key!r} not found")
+            raise _missing(doc_id, scope, f"table {key!r} not found")
         return JSONResponse(content=json.loads(table.model_dump_json()))
 
     def _get_plot(doc_id: str, key: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         plot = doc_store.get_plot(doc_id, key, scope=scope)
         if plot is None:
-            raise HTTPException(status_code=404, detail=f"plot {key!r} not found")
+            raise _missing(doc_id, scope, f"plot {key!r} not found")
         return JSONResponse(content=json.loads(plot.model_dump_json()))
 
     def _get_presets(doc_id: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         stored = doc_store.open_presets(doc_id, scope=scope)
-        return JSONResponse(content={}) if stored is None else send_file(stored, "application/json")
+        return _nothing(doc_id, scope) if stored is None else send_file(stored, "application/json")
 
     def _get_3d_meta(doc_id: str, key: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         meta = doc_store.get_three_d_meta(doc_id, key, scope=scope)
         if meta is None:
-            raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
+            raise _missing(doc_id, scope, f"3D asset {key!r} not found")
         body = json.loads(meta.model_dump_json())
         # Promote `metadata.image_path` (set by the figure-source
         # filters when a poster PNG sibling was baked) to a top-level
@@ -552,7 +610,10 @@ def create_app(
         return JSONResponse(content=body)
 
     def _list_bundle_files(doc_id: str, scope: Scope):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         entries = doc_store.list_bundle_files(doc_id, scope=scope)
+        if not entries:
+            doc_store.check_version(doc_id, scope=scope)
         return {
             "doc_id": doc_id,
             "files": [
@@ -574,23 +635,19 @@ def create_app(
             # back to octet-stream so browsers don't try to decode
             # them as text.
             media_type = "application/octet-stream"
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         open_file = partial(doc_store.open_three_d_fea_artefact, doc_id, key, filename, scope=scope)
         response = _file_response(open_file, media_type, request)
         if response is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"FEA artefact {filename!r} not found for 3D key {key!r}",
-            )
+            raise _missing(doc_id, scope, f"FEA artefact {filename!r} not found for 3D key {key!r}")
         return response
 
     def _get_3d_poster(doc_id: str, key: str, scope: Scope, request: Request):
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         open_file = partial(doc_store.open_three_d_poster, doc_id, key, scope=scope)
         response = _file_response(open_file, "image/png", request)
         if response is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"3D asset {key!r} has no poster (no metadata.image_path or file missing)",
-            )
+            raise _missing(doc_id, scope, f"3D asset {key!r} has no poster (no metadata.image_path or file missing)")
         return response
 
     def _get_file(doc_id: str, rel_path: str, scope: Scope, request: Request):
@@ -605,18 +662,21 @@ def create_app(
         # add or it falls back here and downloads instead of inlines.
         if media_type is None:
             media_type = "application/octet-stream"
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         response = _file_response(partial(doc_store.open_file, doc_id, rel_path, scope=scope), media_type, request)
         if response is None:
-            raise HTTPException(status_code=404, detail=f"file not found: {rel_path!r}")
+            raise _missing(doc_id, scope, f"file not found: {rel_path!r}")
         return response
 
     def _get_3d_blob(doc_id: str, key: str, scope: Scope, request: Request):
+        # The hash comes from the database and the content from a file: both of one version.
+        doc_id = doc_store.at_version(doc_id, scope=scope)
         try:
             meta = doc_store.get_three_d_meta(doc_id, key, scope=scope)
         except FileNotFoundError:
             meta = None
         if meta is None:
-            raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
+            raise _missing(doc_id, scope, f"3D asset {key!r} not found")
 
         # Honor If-None-Match for strong-etag short-circuit (sha256 is the etag).
         cache_headers = _cache_headers("public, max-age=31536000, immutable")
@@ -636,7 +696,7 @@ def create_app(
         try:
             return send_conditionally(open_file, request, "model/gltf-binary", describe)
         except (KeyError, FileNotFoundError, PermissionError):
-            raise HTTPException(status_code=404, detail=f"3D asset {key!r} not found")
+            raise _missing(doc_id, scope, f"3D asset {key!r} not found")
 
     # ── Legacy /api/docs/... routes (always shared scope) ────────────
 
@@ -657,52 +717,52 @@ def create_app(
         return _list_docs(_shared)
 
     @app.get("/api/docs/{doc_id}/manifest")
-    def get_manifest(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def get_manifest(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _get_manifest(doc_id, _shared)
 
     @app.get("/api/docs/{doc_id}/sections/{idx}")
-    def get_section(doc_id: str, idx: int, user: User = Depends(auth_module.current_user)):
+    def get_section(doc_id: _ReadDoc, idx: int, user: User = Depends(auth_module.current_user)):
         return _get_section(doc_id, idx, _shared)
 
     @app.get("/api/docs/{doc_id}/plots")
-    def get_all_plots(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def get_all_plots(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _get_all_plots(doc_id, _shared)
 
     @app.get("/api/docs/{doc_id}/plots-index")
-    def get_plot_index(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def get_plot_index(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _get_plot_index(doc_id, _shared)
 
     @app.get("/api/docs/{doc_id}/plots/{key}/figure")
-    def get_plot_figure(doc_id: str, key: str, user: User = Depends(auth_module.current_user)):
+    def get_plot_figure(doc_id: _ReadDoc, key: str, user: User = Depends(auth_module.current_user)):
         return _get_plot_figure(doc_id, key, _shared)
 
     @app.get("/api/docs/{doc_id}/tables")
-    def get_all_tables(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def get_all_tables(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _get_all_tables(doc_id, _shared)
 
     @app.get("/api/docs/{doc_id}/images")
-    def get_all_images(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def get_all_images(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _get_all_images(doc_id, _shared)
 
     @app.get("/api/docs/{doc_id}/tables/{key}")
-    def get_table(doc_id: str, key: str, user: User = Depends(auth_module.current_user)):
+    def get_table(doc_id: _ReadDoc, key: str, user: User = Depends(auth_module.current_user)):
         return _get_table(doc_id, key, _shared)
 
     @app.get("/api/docs/{doc_id}/plots/{key}")
-    def get_plot(doc_id: str, key: str, user: User = Depends(auth_module.current_user)):
+    def get_plot(doc_id: _ReadDoc, key: str, user: User = Depends(auth_module.current_user)):
         return _get_plot(doc_id, key, _shared)
 
     @app.get("/api/docs/{doc_id}/presets")
-    def get_presets(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def get_presets(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _get_presets(doc_id, _shared)
 
     @app.get("/api/docs/{doc_id}/3d/{key}/meta")
-    def get_3d_meta(doc_id: str, key: str, user: User = Depends(auth_module.current_user)):
+    def get_3d_meta(doc_id: _ReadDoc, key: str, user: User = Depends(auth_module.current_user)):
         return _get_3d_meta(doc_id, key, _shared)
 
     @app.get("/api/docs/{doc_id}/3d/{key}/blob")
     def get_3d_blob(
-        doc_id: str,
+        doc_id: _ReadDoc,
         key: str,
         request: Request,
         user: User = Depends(auth_module.current_user),
@@ -710,12 +770,12 @@ def create_app(
         return _get_3d_blob(doc_id, key, _shared, request)
 
     @app.get("/api/docs/{doc_id}/3d/{key}/poster")
-    def get_3d_poster(doc_id: str, key: str, request: Request, user: User = Depends(auth_module.current_user)):
+    def get_3d_poster(doc_id: _ReadDoc, key: str, request: Request, user: User = Depends(auth_module.current_user)):
         return _get_3d_poster(doc_id, key, _shared, request)
 
     @app.get("/api/docs/{doc_id}/3d/{key}/fea/{filename:path}")
     def get_3d_fea_artefact(
-        doc_id: str,
+        doc_id: _ReadDoc,
         key: str,
         filename: str,
         request: Request,
@@ -725,7 +785,7 @@ def create_app(
 
     @app.get("/api/docs/{doc_id}/files/{rel_path:path}")
     def get_doc_file(
-        doc_id: str,
+        doc_id: _ReadDoc,
         rel_path: str,
         request: Request,
         user: User = Depends(auth_module.current_user),
@@ -733,7 +793,7 @@ def create_app(
         return _get_file(doc_id, rel_path, _shared, request)
 
     @app.get("/api/docs/{doc_id}/manifest/files")
-    def list_doc_files(doc_id: str, user: User = Depends(auth_module.current_user)):
+    def list_doc_files(doc_id: _ReadDoc, user: User = Depends(auth_module.current_user)):
         return _list_bundle_files(doc_id, _shared)
 
     # ── Scope-aware /api/scopes/{scope}/docs/... routes ──────────────
@@ -745,52 +805,52 @@ def create_app(
         return _list_docs(scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/manifest")
-    def s_get_manifest(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_manifest(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _get_manifest(doc_id, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/sections/{idx}")
-    def s_get_section(doc_id: str, idx: int, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_section(doc_id: _ReadDoc, idx: int, scope_obj: Scope = Depends(_scope_dep)):
         return _get_section(doc_id, idx, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/plots")
-    def s_get_all_plots(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_all_plots(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _get_all_plots(doc_id, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/plots-index")
-    def s_get_plot_index(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_plot_index(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _get_plot_index(doc_id, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/plots/{key}/figure")
-    def s_get_plot_figure(doc_id: str, key: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_plot_figure(doc_id: _ReadDoc, key: str, scope_obj: Scope = Depends(_scope_dep)):
         return _get_plot_figure(doc_id, key, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/tables")
-    def s_get_all_tables(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_all_tables(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _get_all_tables(doc_id, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/images")
-    def s_get_all_images(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_all_images(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _get_all_images(doc_id, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/tables/{key}")
-    def s_get_table(doc_id: str, key: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_table(doc_id: _ReadDoc, key: str, scope_obj: Scope = Depends(_scope_dep)):
         return _get_table(doc_id, key, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/plots/{key}")
-    def s_get_plot(doc_id: str, key: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_plot(doc_id: _ReadDoc, key: str, scope_obj: Scope = Depends(_scope_dep)):
         return _get_plot(doc_id, key, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/presets")
-    def s_get_presets(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_presets(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _get_presets(doc_id, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/3d/{key}/meta")
-    def s_get_3d_meta(doc_id: str, key: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_3d_meta(doc_id: _ReadDoc, key: str, scope_obj: Scope = Depends(_scope_dep)):
         return _get_3d_meta(doc_id, key, scope_obj)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/3d/{key}/blob")
     def s_get_3d_blob(
-        doc_id: str,
+        doc_id: _ReadDoc,
         key: str,
         request: Request,
         scope_obj: Scope = Depends(_scope_dep),
@@ -798,12 +858,12 @@ def create_app(
         return _get_3d_blob(doc_id, key, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/3d/{key}/poster")
-    def s_get_3d_poster(doc_id: str, key: str, request: Request, scope_obj: Scope = Depends(_scope_dep)):
+    def s_get_3d_poster(doc_id: _ReadDoc, key: str, request: Request, scope_obj: Scope = Depends(_scope_dep)):
         return _get_3d_poster(doc_id, key, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/3d/{key}/fea/{filename:path}")
     def s_get_3d_fea_artefact(
-        doc_id: str,
+        doc_id: _ReadDoc,
         key: str,
         filename: str,
         request: Request,
@@ -813,7 +873,7 @@ def create_app(
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/files/{rel_path:path}")
     def s_get_doc_file(
-        doc_id: str,
+        doc_id: _ReadDoc,
         rel_path: str,
         request: Request,
         scope_obj: Scope = Depends(_scope_dep),
@@ -821,7 +881,7 @@ def create_app(
         return _get_file(doc_id, rel_path, scope_obj, request)
 
     @app.get("/api/scopes/{scope}/docs/{doc_id}/manifest/files")
-    def s_list_doc_files(doc_id: str, scope_obj: Scope = Depends(_scope_dep)):
+    def s_list_doc_files(doc_id: _ReadDoc, scope_obj: Scope = Depends(_scope_dep)):
         return _list_bundle_files(doc_id, scope_obj)
 
     # ── Bundle upload (paradoc publish CLI) ───────────────────────────
@@ -833,32 +893,42 @@ def create_app(
     # doc can't be undone, so there a non-admin can only add a new one,
     # and repeat or change that upload for an hour after it began, unless
     # an admin has written to the doc since.
+    #
+    # Such a file is live at once. With `?upload=<id>` it goes into a version
+    # that nobody reads yet, under an id the client makes, and the POST below
+    # makes that version live when all its files are there. Both need the same
+    # right, which is looked at again when the version goes live.
+
+    def _upload_refused(doc_id: str, exc: DocExistsError) -> HTTPException:
+        if isinstance(exc, DamagedClaimError):
+            detail = (
+                f"the record of who is uploading shared document {doc_id!r} is damaged, probably by an "
+                "interrupted upload. An admin can repair this by deleting the document or uploading it. "
+                "Ask an admin, or use another document id."
+            )
+        else:
+            detail = (
+                f"shared document {doc_id!r} already exists. Only its uploader can change it, within an "
+                "hour of starting the upload and until an admin changes it; after that only admins can. "
+                "Use another document id, or ask an admin."
+            )
+        return HTTPException(status_code=403, detail=detail)
 
     @app.put("/api/scopes/{scope}/docs/{doc_id}/bundle/{rel_path:path}")
     async def s_put_doc_bundle_file(
         doc_id: str,
         rel_path: str,
         request: Request,
+        upload: Optional[str] = None,
         scope_obj: Scope = Depends(_scope_dep),
         user: User = Depends(auth_module.current_user),
     ):
         shared = scope_obj.kind == "shared"
         own_only = shared and not user.is_admin
-
-        def exists(exc: DocExistsError) -> HTTPException:
-            if isinstance(exc, DamagedClaimError):
-                detail = (
-                    f"the record of who is uploading shared document {doc_id!r} is damaged, probably by an "
-                    "interrupted upload. An admin can repair this by deleting the document or uploading it. "
-                    "Ask an admin, or use another document id."
-                )
-            else:
-                detail = (
-                    f"shared document {doc_id!r} already exists. Only its uploader can change it, within an "
-                    "hour of starting the upload and until an admin changes it; after that only admins can. "
-                    "Use another document id, or ask an admin."
-                )
-            return HTTPException(status_code=403, detail=detail)
+        if upload is not None:
+            if not doc_store.keeps_versions:
+                raise HTTPException(status_code=501, detail="this docstore does not support versions")
+            doc_id = DocAtVersion(doc_id, _version_id(upload))
 
         limit = max_file_mb * MB
         too_large = (
@@ -876,6 +946,8 @@ def create_app(
         try:
             if own_only:
                 claim = await run_in_threadpool(doc_store.check_upload, doc_id, rel_path, user.id, scope=scope_obj)
+            if upload is not None:
+                await run_in_threadpool(doc_store.check_upload_version, doc_id, scope=scope_obj)
             stage = partial(doc_store.stage_file, doc_id, rel_path, scope=scope_obj)
             async with uploads.receive(body, limit, stage) as data:
                 # Storing blocks, for as long as the storage takes, so it runs in a worker thread.
@@ -883,18 +955,20 @@ def create_app(
                     await run_in_threadpool(
                         doc_store.put_own_file, doc_id, rel_path, data, user.id, scope=scope_obj, claim=claim
                     )
-                elif shared:
+                elif shared and upload is None:
                     await run_in_threadpool(doc_store.put_file_ending_claim, doc_id, rel_path, data, scope=scope_obj)
                 else:
                     await run_in_threadpool(doc_store.put_bundle_file, doc_id, rel_path, data, scope=scope_obj)
-            return {"status": "ok", "size": body.received}
+            return {"status": "ok", "size": body.received, **({} if upload is None else {"upload": upload})}
         except ClientDisconnect:
             # Nobody gets this answer.
             raise HTTPException(status_code=400, detail="the upload broke off")
         except StalledError:
             raise stalled()
         except DocExistsError as exc:
-            refusal = exists(exc)
+            refusal = _upload_refused(doc_id, exc)
+        except PublishError as exc:
+            refusal = HTTPException(status_code=409, detail=str(exc))
         except PermissionError as exc:
             refusal = HTTPException(status_code=400, detail=str(exc))
         except BodyTooLargeError:
@@ -909,6 +983,45 @@ def create_app(
             refusal = HTTPException(status_code=501, detail="this docstore does not support uploads")
         await body.drop()
         raise refusal
+
+    async def _announced(request: Request) -> tuple[str, dict[str, int]]:
+        """The upload id and the size of each of its files by path, from the JSON of a publish request."""
+        too_large = f"the list of files is too large: at most {MAX_FILE_LIST_SIZE // MB} MB"
+        try:
+            body = json.loads(await read_body(request, MAX_FILE_LIST_SIZE, too_large))
+            upload, files = body["upload"], body["files"]
+            valid = "manifest.json" in files and all(type(size) is int for size in files.values())
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            valid = False
+        if not valid:
+            raise HTTPException(
+                status_code=400,
+                detail='expected {"upload": <id>, "files": {<path>: <size>, ...}} with a manifest.json among the files',
+            )
+        return _version_id(upload), files
+
+    @app.post("/api/scopes/{scope}/docs/{doc_id}/publish")
+    def s_publish_doc(
+        doc_id: str,
+        scope_obj: Scope = Depends(_scope_dep),
+        user: User = Depends(auth_module.current_user),
+        announced: tuple = Depends(_announced),
+    ) -> dict[str, Any]:
+        upload, files = announced
+        owner = user.id if scope_obj.kind == "shared" and not user.is_admin else None
+        try:
+            doc_store.publish_version(doc_id, upload, files, scope=scope_obj, owner=owner)
+        except DocExistsError as exc:
+            raise _upload_refused(doc_id, exc)
+        except PublishError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except FileBusyError as exc:
+            raise HTTPException(status_code=503, detail=f"{exc}; publish again in a moment")
+        except NotImplementedError:
+            raise HTTPException(status_code=501, detail="this docstore does not support versions")
+        return {"status": "published", "version": upload, "files": len(files)}
 
     @app.delete("/api/scopes/{scope}/docs/{doc_id}")
     def s_delete_doc(
@@ -927,6 +1040,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         except NotImplementedError:
             raise HTTPException(status_code=501, detail="this docstore does not support deletes")
+        except FileBusyError as exc:
+            raise HTTPException(status_code=503, detail=f"{exc}; try again in a moment")
         if removed == 0:
             raise HTTPException(status_code=404, detail=f"document not found: {doc_id!r}")
         return {"status": "deleted", "doc_id": doc_id, "files": removed}

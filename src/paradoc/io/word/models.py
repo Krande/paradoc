@@ -21,6 +21,8 @@ def apply_table_format(tbl: DocxTable, tbl_format) -> None:
     Shared by captioned tables (via :meth:`DocXTableRef.format_table`) and the plain ones no caption
     ties to a paradoc table, so the two look alike.
     """
+    from .reference_helper import _is_numbered_link
+
     tbl.style = tbl_format.style
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     for i, row in enumerate(tbl.rows):
@@ -28,7 +30,9 @@ def apply_table_format(tbl: DocxTable, tbl_format) -> None:
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             for paragraph in cell.paragraphs:
                 paragraph.alignment = WD_PARAGRAPH_ALIGNMENT.RIGHT
-                for run in paragraph.runs:
+                # A reference becomes a field, which takes over the font; a link the author wrote keeps its own.
+                references = [link for link in paragraph.hyperlinks if _is_numbered_link(link._hyperlink)]
+                for run in [*paragraph.runs, *(run for link in references for run in link.runs)]:
                     font = run.font
                     font.name = tbl_format.font_style
                     font.size = Pt(tbl_format.font_size)

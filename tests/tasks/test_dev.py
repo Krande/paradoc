@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -503,14 +505,8 @@ def test_a_preview_takes_the_port_of_the_last_one_when_the_asked_one_is_in_use(t
     assert f"the last preview had the ports {first[0]} and {first[1]}" in caplog.text
 
 
-def test_a_page_that_is_not_complete_is_not_shown(doc: Path, tmp_path: Path, monkeypatch, caplog):
-    """The export itself fails: it enters that in the errors and returns."""
-    from paradoc.io.ast.exporter import ASTExporter
-
-    def fail(self, output_dir):
-        raise OSError("no space left")
-
-    monkeypatch.setattr(ASTExporter, "_copy_frontend_for_static", fail)
+def _built_here(doc: Path, tmp_path: Path, monkeypatch) -> dev._Built:
+    """What the child would report, built in this process so that a test can change what it uses."""
     sent = []
 
     class Connection:
@@ -527,7 +523,39 @@ def test_a_page_that_is_not_complete_is_not_shown(doc: Path, tmp_path: Path, mon
         root.handlers[:] = handlers
         root.setLevel(level)
     kind, result = sent[-1]
-    assert kind == "done" and result.folder is None
+    assert kind == "done"
+    return result
+
+
+def test_a_page_that_is_not_complete_is_not_shown(doc: Path, tmp_path: Path, monkeypatch, caplog):
+    """The export itself fails: it enters that in the errors and returns."""
+    from paradoc.io.ast.exporter import ASTExporter
+
+    def fail(self, output_dir):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(ASTExporter, "_copy_frontend_for_static", fail)
+    assert _built_here(doc, tmp_path, monkeypatch).folder is None
+
+
+@pytest.mark.parametrize("reader", ["missing", "cut_off", "damaged"])
+def test_a_page_without_its_reader_is_not_shown(doc: Path, tmp_path: Path, monkeypatch, caplog, reader):
+    from paradoc.io.ast import exporter
+
+    package = tmp_path / "package"
+    archive = package / "frontend" / "resources" / "frontend.zip"
+    archive.parent.mkdir(parents=True)
+    if reader != "missing":
+        data = bytearray((Path(exporter.__file__).parents[2] / archive.relative_to(package)).read_bytes())
+        middle = len(data) // 2
+        data[middle : middle + 100] = bytes(100)
+        archive.write_bytes(data if reader == "damaged" else data[:middle])
+    monkeypatch.setattr(exporter, "__file__", str(package / "io" / "ast" / "exporter.py"))
+    built = _built_here(doc, tmp_path, monkeypatch)
+    assert (tmp_path / "page" / "manifest_files.json").is_file()
+    assert (tmp_path / "page" / "index.html").exists() == (reader == "damaged")
+    assert built.folder is None
+    assert "not complete" in built.problem and "'frontend'" in built.problem
 
 
 def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits) -> list[int]:
@@ -741,7 +769,9 @@ class _Loop:
 
     def __init__(self, doc: Path, work: Path, caplog, **options) -> None:
         self.work, self.caplog = work, caplog
-        options = {"port": dev._free_port(), "work_dir": work, "debounce_ms": 100, **options}
+        self.ws_port = dev._free_port()
+        ports = {"port": dev._free_port(), "ws_port": self.ws_port}
+        options = {**ports, "work_dir": work, "debounce_ms": 100, **options}
         self.task = asyncio.create_task(dev.serve_and_watch(doc, **options))
 
     def builds(self) -> int:
@@ -883,3 +913,216 @@ def test_the_same_files_changed_during_builds_start_two_more(caplog):
 def test_a_declared_output_that_holds_the_text_does_not_hide_edits(tmp_path: Path):
     outputs = [tmp_path, tmp_path / "00-main", tmp_path / "00-main" / "made", tmp_path / "results"]
     assert dev._output_places(outputs, tmp_path, tmp_path) == {p.resolve() for p in outputs[2:]}
+
+
+LISTED_TASKS = "from paradoc.tasks import task\n\n\n@task\ndef number():\n    return 1\n"
+LISTED_FILTERS = """from paradoc.filters import Filter, attr
+
+
+class Word(Filter):
+    @attr
+    def shown(self):
+        return "{}"
+
+
+word = Word(name="word")
+"""
+
+
+def _listing_document(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """The document, and the folder of the package its settings list the modules of."""
+    doc, package = tmp_path / "doc", tmp_path / "lib" / "listed_in_dev"
+    (doc / "00-main").mkdir(parents=True)
+    package.mkdir(parents=True)
+    (doc / "00-main" / "a.md").write_text("# A\n\nIt is ${ word.shown }.\n")
+    (doc / "paradoc.toml").write_text(
+        '[tasks]\nmodules = ["listed_in_dev.numbers"]\n[filters]\nmodules = ["listed_in_dev.words"]\n'
+    )
+    (package / "__init__.py").write_text("")
+    (package / "numbers.py").write_text(LISTED_TASKS)
+    (package / "words.py").write_text(LISTED_FILTERS.format("text-0"))
+    monkeypatch.syspath_prepend(str(package.parent))
+    return doc, package
+
+
+async def _problem(loop: _Loop, text: str) -> None:
+    """Wait until an open page is told of a failed build with this text."""
+    import websocket
+
+    def told() -> dict:
+        connection = websocket.create_connection(f"ws://127.0.0.1:{loop.ws_port}", timeout=5)
+        try:
+            return json.loads(connection.recv())
+        finally:
+            connection.close()
+
+    await loop.until(lambda: "serving http" in loop.caplog.text)
+    end = time.monotonic() + 30
+    while True:
+        await asyncio.sleep(0.1)
+        status = await asyncio.to_thread(told)
+        if status["failed"] and text in status["problem"]:
+            return
+        assert time.monotonic() < end, status
+
+
+@pytest.mark.parametrize("name", ["numbers.py", "words.py"])
+def test_an_edit_of_a_listed_module_rebuilds(tmp_path: Path, monkeypatch, caplog, name):
+    pytest.importorskip("websocket")
+    pytest.importorskip("watchdog")
+    doc, package = _listing_document(tmp_path, monkeypatch)
+    good = (package / name).read_text()
+    caplog.set_level(logging.INFO)
+
+    async def scenario():
+        loop = _Loop(doc, tmp_path / "work", caplog)
+        try:
+            assert await loop.rest() == 0 and loop.shows("text-0")
+            (package / name).write_text(good.replace("text-0", "text-1").replace("return 1", "return 2"))
+            await loop.until(lambda: loop.builds() == 1)
+            assert await loop.rest() == 1 and loop.shows("text-1" if name == "words.py" else "text-0")
+            (package / name).write_text("def broken(:\n")
+            await _problem(loop, "SyntaxError")
+            (package / name).write_text(good.replace("text-0", "text-2"))
+            await loop.until(lambda: caplog.text.count("reloading clients") == 2)
+            assert loop.shows("text-2" if name == "words.py" else "text-0")
+        finally:
+            await loop.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing", ["numbers.py", "words.py", "package", "import"])
+def test_a_missing_module_can_be_made_while_the_preview_runs(tmp_path: Path, monkeypatch, caplog, missing):
+    """At the start; the listed one, the package it is in, or one that a listed one imports."""
+    pytest.importorskip("websocket")
+    pytest.importorskip("watchdog")
+    doc, package = _listing_document(tmp_path, monkeypatch)
+    away = tmp_path / "away"
+    gone, name = {
+        "package": (package, "listed_in_dev"),
+        "import": (package.parent / "imported_in_dev.py", "imported_in_dev"),
+    }.get(missing, (package / missing, f"listed_in_dev.{missing[:-3]}"))
+    if missing == "import":
+        gone.write_text("")
+        (package / "numbers.py").write_text("import imported_in_dev\n" + LISTED_TASKS)
+    os.replace(gone, away)
+    caplog.set_level(logging.INFO)
+
+    async def scenario():
+        loop = _Loop(doc, tmp_path / "work", caplog)
+        try:
+            await _problem(loop, f"No module named '{name}'")
+            os.replace(away, gone)
+            await loop.until(lambda: "reloading clients" in caplog.text)
+            assert loop.shows("text-0")
+        finally:
+            await loop.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for pixi is a shell script")
+def test_a_task_that_runs_in_an_env_works_and_its_outputs_start_no_rebuild(tmp_path: Path, monkeypatch, caplog):
+    """In a second process; only `pixi` is replaced, by a program that runs the rest of the command."""
+    pytest.importorskip("websocket")
+    pytest.importorskip("watchdog")
+    doc = _writing_document(tmp_path, "results", declared=True)
+    tasks = (doc / "tasks.py").read_text().replace("@task(", '@task(env="other", ')
+    tasks = tasks.replace("str(time.time_ns())", "str(time.time_ns()) + os.environ['IN_ENV']")
+    (doc / "tasks.py").write_text("import os\n" + tasks)
+    (doc / "pixi.toml").write_text("")
+    (doc / "paradoc.toml").write_text('[paradoc]\npixi_toml = "pixi.toml"\n[paradoc.envs]\nother = "other"\n')
+    program = tmp_path / "bin" / "pixi"
+    program.parent.mkdir()
+    # pixi run --manifest-path <toml> -e <env> python -m ...
+    program.write_text(f'#!/bin/sh\nshift 6\nexport IN_ENV=yes\nexec "{sys.executable}" "$@"\n')
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(program.parent), prepend=os.pathsep)
+    monkeypatch.setenv("PYTHONPATH", str(Path(paradoc.__file__).parents[1]))
+    caplog.set_level(logging.INFO)
+
+    async def scenario():
+        loop = _Loop(doc, tmp_path / "work", caplog, no_cache=True)
+        try:
+            assert await loop.rest() == 0 and loop.shows("0.")
+            first = (doc / "results" / "r.txt").read_text()
+            assert first.endswith("yes")
+            (doc / "00-main" / "a.md").write_text("# A\n\nThe text 1.\n")
+            await loop.until(lambda: loop.builds() == 1)
+            assert await loop.rest() == 1 and loop.shows("1.")
+            assert (doc / "results" / "r.txt").read_text() != first
+            (doc / "tasks.py").write_text((doc / "tasks.py").read_text().replace("return 1", "raise ValueError('no')"))
+            await _problem(loop, "ValueError: no")
+        finally:
+            await loop.stop()
+
+    asyncio.run(scenario())
+
+
+def test_the_two_servers_never_get_one_port(tmp_path: Path, monkeypatch):
+    first, second = dev._free_port(), dev._free_port()
+    (tmp_path / dev._LAST_PORTS).write_text(f"[{first}, {second}]")
+    port, ws_port = dev._choose_ports(tmp_path, "localhost", second, second)
+    assert port == second and ws_port not in (0, second)
+
+    listen, given = dev._listen, []
+
+    def give_the_taken_one_first(address, port):
+        given.append(port)
+        return listen(address, second if given == [0] else port)
+
+    monkeypatch.setattr(dev, "_listen", give_the_taken_one_first)
+    assert dev._free_port(taken=second) != second and given.count(0) == 2
+
+
+def test_a_source_directory_whose_parent_is_missing_is_seen_when_it_is_made(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path, "sub/report")
+    report = doc / "sub" / "report"
+
+    def make_all():
+        report.mkdir(parents=True)
+        (report / "a.md").write_text("# A\n")
+
+    edits = [
+        (doc / "sub").mkdir,
+        report.mkdir,
+        lambda: (report / "a.md").write_text("# A\n"),
+        lambda: shutil.rmtree(doc / "sub"),
+        make_all,
+        lambda: (report / "a.md").write_text("# B\n"),
+    ]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts[:3] == [1, 1, 1] and min(counts) > 0, counts
+    assert "are not seen" not in caplog.text
+
+
+def test_a_folder_that_cannot_be_watched_is_named_once(tmp_path: Path, monkeypatch, caplog):
+    observers = pytest.importorskip("watchdog.observers")
+    doc = _document(tmp_path)
+    schedule = observers.Observer.schedule
+
+    def fail(self, handler, path, *, recursive=False, **options):
+        if recursive:
+            raise OSError("too many watches")
+        return schedule(self, handler, path, recursive=recursive, **options)
+
+    monkeypatch.setattr(observers.Observer, "schedule", fail)
+    edits = [lambda: (doc / "tasks.py").write_text("# 1"), lambda: (doc / "tasks.py").write_text("# 22")]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1]
+    assert caplog.text.count("are not seen: too many watches") == 1
+
+
+def test_the_commands_load_without_pandas():
+    code = "import sys, paradoc.cli_app; sys.exit('pandas' in sys.modules)"
+    env = {**os.environ, "PYTHONPATH": str(Path(paradoc.__file__).parents[1])}
+    assert subprocess.run([sys.executable, "-c", code], env=env).returncode == 0
+
+
+def test_an_unknown_format_is_refused(tmp_path: Path):
+    from typer.testing import CliRunner
+
+    from paradoc.tasks.cli import app
+
+    result = CliRunner().invoke(app, ["dev", str(tmp_path), "--also", "docy"], env={"COLUMNS": "200", "TERM": "dumb"})
+    assert result.exit_code == 2 and "'docy' is not one of docx, pdf, odt, html" in result.output

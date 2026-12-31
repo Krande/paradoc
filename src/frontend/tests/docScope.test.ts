@@ -4,15 +4,21 @@ import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
 
 import {
+  atOpenVersion,
+  besideUrl,
   canDeleteInScope,
   clearDocScopes,
   docApiPath,
   getDocScope,
+  getDocVersion,
   isDocApiPath,
   landingScopeRef,
   normalizeScope,
   readDocSelection,
+  readVersion,
   setDocScope,
+  setDocVersion,
+  versionOf,
   writeDocSelection,
 } from '../src/transport/docScope.ts'
 
@@ -146,5 +152,80 @@ describe('canDeleteInScope', () => {
     assert.equal(canDeleteInScope('shared', false), false)
     assert.equal(canDeleteInScope(undefined, false), false)
     assert.equal(canDeleteInScope('shared', true), true)
+  })
+})
+
+describe('the open version of a doc', () => {
+  const V1 = '1'.repeat(32)
+  const V2 = '2'.repeat(32)
+
+  it('is in every address of the doc, after a query that is there already', () => {
+    setDocVersion('demo-doc', V1)
+    assert.equal(docApiPath('demo-doc', '/sections/0'), `/api/docs/demo-doc/sections/0?version=${V1}`)
+    assert.equal(docApiPath('demo-doc'), `/api/docs/demo-doc?version=${V1}`)
+    assert.equal(docApiPath('demo-doc', '/3d/fig/blob?v=abc'), `/api/docs/demo-doc/3d/fig/blob?v=abc&version=${V1}`)
+    // The `?` of a file's name is encoded, so it starts no query.
+    assert.equal(docApiPath('demo-doc', '/files/a.png%3Fv%3D1'), `/api/docs/demo-doc/files/a.png%3Fv%3D1?version=${V1}`)
+  })
+
+  it('changes no address of a doc without one', () => {
+    setDocVersion('demo-doc', V1)
+    assert.equal(docApiPath('other-doc', '/3d/fig/blob?v=abc'), '/api/docs/other-doc/3d/fig/blob?v=abc')
+    setDocVersion('demo-doc', undefined)
+    assert.equal(getDocVersion('demo-doc'), undefined)
+    assert.equal(docApiPath('demo-doc', '/sections/0'), '/api/docs/demo-doc/sections/0')
+  })
+
+  it('belongs to one scope', () => {
+    setDocVersion('demo-doc', V1)
+    setDocScope('demo-doc', 'user:me')
+    assert.equal(docApiPath('demo-doc', '/tables'), '/api/scopes/user%3Ame/docs/demo-doc/tables')
+    setDocVersion('demo-doc', V2)
+    assert.equal(docApiPath('demo-doc', '/tables'), `/api/scopes/user%3Ame/docs/demo-doc/tables?version=${V2}`)
+    assert.equal(docApiPath('demo-doc', '/tables', 'shared'), `/api/docs/demo-doc/tables?version=${V1}`)
+  })
+
+  it('gives way to an explicit one, and to none for the live version', () => {
+    setDocVersion('demo-doc', V1)
+    assert.equal(docApiPath('demo-doc', '/tables', undefined, V2), `/api/docs/demo-doc/tables?version=${V2}`)
+    assert.equal(docApiPath('demo-doc', '/manifest', undefined, null), '/api/docs/demo-doc/manifest')
+  })
+
+  it('is read from the header only in the form of a version id', () => {
+    assert.equal(readVersion(V1), V1)
+    for (const header of [null, '', 'v1', `${V1}, ${V1}`, V1 + '0', 'A'.repeat(32)]) assert.equal(readVersion(header), undefined)
+  })
+
+  it('can be read from an address', () => {
+    assert.equal(versionOf(`/api/docs/d/files/a?v=1&version=${V1}#top`), V1)
+    assert.equal(versionOf('/api/docs/d/files/a?v=1'), undefined)
+    assert.equal(versionOf('/api/docs/d/files/a'), undefined)
+  })
+
+  it('stays with the files beside another one', () => {
+    const manifest = `/api/docs/d/3d/k/fea/fea.manifest.json?version=${V1}`
+    assert.equal(besideUrl(manifest, 'fields/u.bin'), `/api/docs/d/3d/k/fea/fields/u.bin?version=${V1}`)
+    assert.equal(besideUrl(manifest, 'u.bin?v=2'), `/api/docs/d/3d/k/fea/u.bin?v=2&version=${V1}`)
+    assert.equal(besideUrl('./assets/3d/k/fea.manifest.json', 'u.bin'), './assets/3d/k/u.bin')
+  })
+
+  it("goes into an API address in the doc's own text, and into no other", () => {
+    setDocVersion('demo-doc', V1)
+    setDocVersion('other-doc', V2)
+    const at = (url: string, base?: string) => atOpenVersion('demo-doc', url, base)
+    assert.equal(at('/api/docs/demo-doc/files/a.csv#row=2'), `/api/docs/demo-doc/files/a.csv?version=${V1}#row=2`)
+    assert.equal(at('/api/scopes/shared/docs/demo-doc/files/a'), `/api/scopes/shared/docs/demo-doc/files/a?version=${V1}`)
+    assert.equal(at('https://h.example/api/docs/demo-doc/files/a', 'https://h.example/'), `https://h.example/api/docs/demo-doc/files/a?version=${V1}`)
+    for (const url of [
+      `/api/docs/demo-doc/files/a?version=${V2}`,
+      '/api/docs/other-doc/files/a',
+      '/api/scopes/user:me/docs/demo-doc/files/a',
+      '/api/docs/%zz/files/a',
+      'https://h.example/api/docs/demo-doc/files/a',
+      'files/a.csv',
+      '#part',
+      '',
+    ]) assert.equal(at(url), url)
+    assert.equal(atOpenVersion(undefined, '/api/docs/demo-doc/files/a'), '/api/docs/demo-doc/files/a')
   })
 })

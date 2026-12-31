@@ -72,6 +72,7 @@ from paradoc.frontend.local_access import LocalRequestHandler, host_allowed, own
 from paradoc.own_output import OwnOutput, default_work_dir
 
 from .config import TaskConfig, load_task_config
+from .executors import _own_search_path
 from .orchestrator import build_document, generated_dirs
 
 logger = logging.getLogger(__name__)
@@ -254,9 +255,11 @@ def _answers(address: str, port: int) -> bool:
         return False
 
 
-def _free_port(preferred: Optional[int] = None, host: str = "localhost", last: Optional[int] = None) -> int:
+def _free_port(
+    preferred: Optional[int] = None, host: str = "localhost", last: Optional[int] = None, taken: Optional[int] = None
+) -> int:
     """Return `preferred` if it is free on every address of `host`, or else `last` if that is, or else an
-    OS-assigned port that is."""
+    OS-assigned port that is. Never `taken`, which another server is about to get."""
     addresses = _addresses(host)
     for attempt in [port for port in (preferred, last) if port] + [0] * 20:
         port = attempt
@@ -267,6 +270,8 @@ def _free_port(preferred: Optional[int] = None, host: str = "localhost", last: O
                     raise OSError(errno.EADDRINUSE, f"port {port} is in use")
                 socks.append(_listen(address, port))
                 port = socks[0].getsockname()[1]
+                if port == taken:
+                    raise OSError(errno.EADDRINUSE, f"port {port} is taken")
             return port
         except OSError as exc:
             error = exc
@@ -335,7 +340,7 @@ def _choose_ports(preview_dir: Path, host: str, port: int, ws_port: int) -> tupl
     """The asked ones if they are free, or else those of the last preview, which open pages still ask."""
     last = _last_ports(preview_dir)
     chosen = _free_port(port, host, last[0])
-    ports = chosen, _free_port(ws_port if ws_port != chosen else None, host, last[1])
+    ports = chosen, _free_port(ws_port, host, last[1], taken=chosen)
     if port and chosen != port:
         logger.warning(f"port {port} is in use, the preview gets port {chosen}")
     if last[0] and ports != last and not _answers(_addresses(host)[0], last[0]):
@@ -569,7 +574,7 @@ class _Built(NamedTuple):
     folder: Optional[Path]
     """None when the build failed."""
     files: set[Path]
-    """What it imported."""
+    """What it imported, and where a module it did not find would be."""
     problem: str
     """Why it failed, or what it lost of the content."""
     outputs: set[Path] = frozenset()
@@ -597,16 +602,21 @@ def _build_child(connection, log_level: int, doc_root: Path, build_kwargs: dict)
     logging.getLogger().setLevel(log_level)
     bundle_dir = None
     files = set()
+    missing = set()
     problem = ""
+    has_reader = True
     runners = []
     try:
         try:
             build_document(doc_root, runner_hooks={"after_expand": runners.append}, **build_kwargs)
         except BuildFailed as exc:  # after every output is written
             problem = str(exc)
-        if not (build_kwargs["preview_dir"] / "manifest_files.json").is_file():  # the export writes it last
+            has_reader = all(error.name != "frontend" for error in exc.errors)  # else half of it can be there
+        page = build_kwargs["preview_dir"]
+        # The export writes the list last, but also when the reader could not be unpacked.
+        if not has_reader or not all((page / name).is_file() for name in ("index.html", "manifest_files.json")):
             raise RuntimeError(f"the web page is not complete. {problem}")
-        bundle_dir = build_kwargs["preview_dir"]
+        bundle_dir = page
     except KeyboardInterrupt:
         return  # Ctrl-C reaches both processes; the parent ends the loop
     except Exception as exc:  # noqa: BLE001
@@ -615,8 +625,10 @@ def _build_child(connection, log_level: int, doc_root: Path, build_kwargs: dict)
         # A module that fails is not among the loaded ones, but is the one to be edited next.
         files = {frame.f_code.co_filename for frame, _ in traceback.walk_tb(exc.__traceback__)}
         files.add(getattr(exc, "filename", None))  # of a syntax error
+        if isinstance(exc, ModuleNotFoundError) and exc.name:
+            missing = _where_it_would_be(exc.name)
     outputs = set().union(*(runner.declared_outputs() for runner in runners))
-    to_parent.finish(_Built(bundle_dir, _user_files(files), problem, outputs))
+    to_parent.finish(_Built(bundle_dir, _user_files(files) | missing, problem, outputs))
 
 
 def _user_files(more: set) -> set[Path]:
@@ -637,6 +649,18 @@ def _user_files(more: set) -> set[Path]:
             if not is_installed(path):
                 files.add(path)
     return files
+
+
+def _where_it_would_be(module: str) -> set[Path]:
+    """The files and folders that would be this module, which no import finds yet."""
+    parent, _, name = module.rpartition(".")
+    if parent:
+        folders = list(getattr(sys.modules.get(parent), "__path__", ()))
+    else:
+        before, after = _own_search_path()
+        folders = before + after
+    places = [Path(folder).absolute() / name for folder in folders if Path(folder).is_dir()]
+    return {_without_dots(path) for place in places for path in (place, place.with_name(f"{name}.py"))}
 
 
 def _without_dots(path: Path) -> Path:
@@ -854,6 +878,30 @@ async def serve_and_watch(
     file_handler = _Handler(only=single_files)
     file_folders: set[Path] = set()
     source_watches: dict[Path, object] = {}
+    warned: set[Path] = set()
+
+    def watch(handler, folder: Path, recursive: bool):
+        """None, with one warning, for a folder that cannot be watched."""
+        try:
+            return observer.schedule(handler, str(folder), recursive=recursive)
+        except OSError as exc:
+            if folder not in warned:
+                logger.warning(f"changes in {folder} are not seen: {exc}")
+            warned.add(folder)
+            return None
+
+    def watch_place(place: Path) -> None:
+        """Watch its folder or, until there is one, for the first missing folder on the way to it."""
+        while True:
+            first = place
+            while not first.parent.is_dir():
+                first = first.parent
+            single_files.add(first)
+            folder = first.parent
+            if folder not in file_folders and watch(file_handler, folder, recursive=False) is not None:
+                file_folders.add(folder)
+            if first == place or not first.exists():
+                return  # else it was made just before it was watched for
 
     def watch_files(files: set[Path]) -> set[Path]:
         """Watch their folders: an editor may replace a file, which ends a watch on the file itself,
@@ -861,12 +909,9 @@ async def serve_and_watch(
         places = set().union(*map(_places, files))
         new_files = places - single_files
         single_files.update(places)
-        for folder in {file.parent for file in places} - file_folders:
-            try:
-                observer.schedule(file_handler, str(folder), recursive=False)
-            except OSError as exc:
-                logger.warning(f"changes in {folder} are not seen: {exc}")
-            file_folders.add(folder)
+        file_folders.intersection_update([folder for folder in file_folders if folder.is_dir()])
+        for place in places:
+            watch_place(place)
         return new_files
 
     def watch_sources() -> None:
@@ -879,10 +924,9 @@ async def serve_and_watch(
         for folder in source_watches.keys() - sources.folders:
             observer.unschedule(source_watches.pop(folder))
         for folder in sources.folders - source_watches.keys():
-            try:
-                source_watches[folder] = observer.schedule(_Handler(folder), str(folder), recursive=True)
-            except OSError as exc:
-                logger.warning(f"changes in {folder} are not seen: {exc}")
+            source_watch = watch(_Handler(folder), folder, recursive=True)
+            if source_watch is not None:
+                source_watches[folder] = source_watch
         # Files that are not there yet too: they count from when they are.
         files = {doc_root / name for name in ("tasks.py", "filters.py", "paradoc.toml")} | sources.links
         if not source_dir.is_dir():

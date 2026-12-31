@@ -165,7 +165,7 @@ def build_document(
         own_folders.append(Path(preview_dir))
 
     registry = TaskRegistry()
-    discover_tasks(doc_root=doc_root, registry=registry)
+    discover_tasks(doc_root=doc_root, registry=registry, explicit_modules=config.task_modules)
     if not registry.all_tasks():
         raise RuntimeError(
             f"no tasks discovered under {doc_root}; expected `tasks.py` "
@@ -234,7 +234,7 @@ def build_document(
         # True` short-circuits OneDoc's lazy lookup against
         # `source_dir/filters.py` which would otherwise re-fire and
         # either find nothing or collide on duplicate names.
-        discover_filters(doc_root=doc_root, registry=one._filter_registry)
+        discover_filters(doc_root=doc_root, registry=one._filter_registry, explicit_modules=config.filter_modules)
         n_outcomes = dispatch_outcomes(runner, one)
         if n_outcomes:
             logger.info(f"registered {n_outcomes} task-produced outcome(s) on OneDoc")

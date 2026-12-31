@@ -102,6 +102,7 @@ def test_the_page_shows_the_document_and_follows_an_edit(doc, page, script_error
     (doc / "00-main" / "main.md").write_text("# A heading\n\nThe second text.\n")
     _shows(page, "The second text.")
     assert page.get_by_text("The first text.").count() == 0
+    assert page.get_by_test_id("version-gone").count() == 0  # the notice of a server that keeps versions
     assert script_errors == []
 
     # What the preview writes is no edit.

@@ -38,17 +38,22 @@ remote-dispatch cases, where the worker pickles the exception back).
 
 from __future__ import annotations
 
+import json
 import logging
+import mmap
 import os
 import pickle
 import shutil
 import subprocess
+import sys
+import sysconfig
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 from .cells import Cell
+from .discovery import path_modules
 from .environments import Environment, UnknownEnvironmentError, pixi_environment
 
 logger = logging.getLogger(__name__)
@@ -125,7 +130,8 @@ class PixiSubprocessExecutor:
 
     Each cell runs in its own subprocess, inside a pixi env selected
     from `task.env` via `env_map`. Marshaling uses temp files
-    (input.pkl / output.pkl / error.pkl) so the cell's stdout/stderr
+    (input.pkl / output.pkl / error.pkl, and setup.json for what the
+    worker needs before it can read the first) so the cell's stdout/stderr
     stay free for solver / print output.
 
     The Future-returning interface is backed by a ThreadPoolExecutor so
@@ -227,6 +233,7 @@ class PixiSubprocessExecutor:
                     fh,
                     protocol=pickle.HIGHEST_PROTOCOL,
                 )
+            (tmpdir / "setup.json").write_text(json.dumps(_worker_setup(input_path)), encoding="utf-8")
 
             cmd = [
                 self.pixi_executable,
@@ -260,6 +267,47 @@ class PixiSubprocessExecutor:
                 return pickle.load(fh)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _worker_setup(input_path: Path) -> dict[str, Any]:
+    """What the worker needs before it can unpickle this input. See `run_cell`.
+
+    Only the task files the pickle names: another document of this process may not load in that env."""
+    with input_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        task_files = {
+            name: str(path)
+            for name, path in path_modules().items()
+            if data.find(name.encode("utf-8", "surrogatepass")) >= 0
+        }
+    before, after = _own_search_path()
+    return {"task_files": task_files, "search_before": before, "search_after": after}
+
+
+def _own_search_path() -> tuple[list[str], list[str]]:
+    """The folders in `sys.path` that are not of this Python installation, as the worker has one of its own:
+    those in front of the standard library, and those behind it."""
+    names = ("stdlib", "platstdlib", "purelib", "platlib", "scripts")
+    installed = {Path(sysconfig.get_path(name)).resolve() for name in names}
+    prefixes = {Path(prefix).resolve() for prefix in (sys.prefix, sys.base_prefix)}
+    installed |= {prefix / "DLLs" for prefix in prefixes}  # Windows, which has the prefix itself there as well
+    stdlib_zip = f"python{sys.version_info[0]}{sys.version_info[1]}.zip"
+    before: list[str] = []
+    after: list[str] = []
+    found = before
+    for entry in sys.path:
+        path = Path(entry).absolute()
+        real = path.resolve()
+        if real == Path(os.__file__).resolve().parent:
+            found = after
+        if (
+            real in prefixes
+            or path.name == stdlib_zip
+            or not {"site-packages", "dist-packages"}.isdisjoint(path.parts)
+            or not installed.isdisjoint((real, *real.parents))
+        ):
+            continue
+        found.append(str(path))
+    return before, after
 
 
 class HybridExecutor:
