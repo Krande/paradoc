@@ -50,24 +50,30 @@ class Composer(object):
         self.anum_id_mapping = {}
         self._numbering_restarted = set()
 
-    def append(self, doc, remove_property_fields=True, renumber=True):
-        """Append the given document. See :meth:`insert` for ``renumber``."""
+    def append(self, doc, remove_property_fields=True, renumber=True, keep_fields=()):
+        """Append the given document. See :meth:`insert` for ``renumber`` and ``keep_fields``."""
         index = self.append_index()
-        self.insert(index, doc, remove_property_fields=remove_property_fields, renumber=renumber)
+        self.insert(
+            index, doc, remove_property_fields=remove_property_fields, renumber=renumber, keep_fields=keep_fields
+        )
 
-    def insert(self, index, doc, remove_property_fields=True, renumber=True):
+    def insert(self, index, doc, remove_property_fields=True, renumber=True, keep_fields=()):
         """Insert the given document at the given index.
 
         ``renumber=False`` leaves the ids of bookmarks and drawings as they are. They are numbered over the whole
         composed document, so a caller that adds many documents calls :meth:`renumber_ids` once, after the last.
+
+        ``keep_fields``: names of properties the composed document gets, whose fields therefore stay fields.
         """
         self.reset_reference_mapping()
 
         # Remove custom property fields but keep the values
         if remove_property_fields:
             cprops = CustomProperties(doc)
+            kept = {name.lower() for name in keep_fields}
             for name in cprops.keys():
-                cprops.dissolve_fields(name)
+                if name.lower() not in kept:
+                    cprops.dissolve_fields(name)
 
         self._create_style_id_mapping(doc)
 
@@ -183,27 +189,33 @@ class Composer(object):
                 new_rid = self.doc.part.relate_to(dm_part, rt_type)
                 dgm_rel.set("{%s}%s" % (NS["r"], item), new_rid)
 
-    def add_images(self, doc, element):
-        """Add images from the given document used in the given element."""
+    def add_images(self, doc, element, src_part=None, dst_part=None):
+        """Add images from the given document used in the given element.
+
+        ``src_part`` and ``dst_part``: the parts the element comes from and goes to, if not the main ones.
+        """
+        src_part = src_part or doc.part
+        dst_part = dst_part or self.doc.part
         blips = xpath(element, "(.//a:blip|.//asvg:svgBlip)[@r:embed]")
         for blip in blips:
             rid = blip.get("{%s}embed" % NS["r"])
-            img_part = doc.part.rels[rid].target_part
+            # pandoc lists the images of footnotes with the main part only
+            img_part = (src_part if rid in src_part.rels else doc.part).rels[rid].target_part
 
             new_img_part = self.pkg.image_parts._get_by_sha1(img_part.sha1)
             if new_img_part is None:
                 image = ImageWrapper(img_part)
                 new_img_part = self.pkg.image_parts._add_image_part(image)
 
-            new_rid = self.doc.part.relate_to(new_img_part, RT.IMAGE)
+            new_rid = dst_part.relate_to(new_img_part, RT.IMAGE)
             blip.set("{%s}embed" % NS["r"], new_rid)
 
             # handle external reference as images can be embedded and have an
             # external reference
             rid = blip.get("{%s}link" % NS["r"])
             if rid:
-                rel = doc.part.rels[rid]
-                new_rel = self.add_relationship(None, self.doc.part, rel)
+                rel = (src_part if rid in src_part.rels else doc.part).rels[rid]
+                new_rel = self.add_relationship(None, dst_part, rel)
                 blip.set("{%s}link" % NS["r"], new_rel.rId)
 
     def add_shapes(self, doc, element):
@@ -232,18 +244,18 @@ class Composer(object):
         my_footnote_part = self.footnote_part()
 
         footnotes = parse_xml(my_footnote_part.blob)
+        source = parse_xml(footnote_part.blob)
         next_id = len(footnotes) + 1
 
         for ref in footnotes_refs:
             id_ = ref.get("{%s}id" % NS["w"])
-            element = parse_xml(footnote_part.blob)
-            footnote = deepcopy(element.find('.//w:footnote[@w:id="%s"]' % id_, NS))
+            footnote = deepcopy(source.find('.//w:footnote[@w:id="%s"]' % id_, NS))
             footnotes.append(footnote)
             footnote.set("{%s}id" % NS["w"], str(next_id))
             ref.set("{%s}id" % NS["w"], str(next_id))
             next_id += 1
-
-        self.add_referenced_parts(footnote_part, my_footnote_part, element)
+            self.add_referenced_parts(footnote_part, my_footnote_part, footnote)
+            self.add_images(doc, footnote, footnote_part, my_footnote_part)
 
         my_footnote_part._blob = serialize_part_xml(footnotes)
 
@@ -596,6 +608,44 @@ class Composer(object):
         self.renumber_bookmarks()
         self.renumber_docpr_ids()
         self.renumber_nvpicpr_ids()
+        self.renumber_footnote_ids()
+
+    def renumber_footnote_ids(self):
+        """Continue the ids of the text's bookmarks and drawings in the footnotes."""
+        try:
+            part = self.doc.part.rels.part_with_reltype(RT.FOOTNOTES)
+        except KeyError:
+            return
+        footnotes = parse_xml(part.blob)
+        w = "{%s}" % NS["w"]
+        roots = [self.doc.element.body]
+        roots += [r.target_part.element for r in self.doc.part.rels.values() if r.reltype in (RT.HEADER, RT.FOOTER)]
+
+        def next_id(path):
+            return max((int(id_) for root in roots for id_ in xpath(root, path)), default=0) + 1
+
+        changed = False
+        for path in (".//wp:docPr", ".//pic:cNvPr"):
+            elements = xpath(footnotes, path)
+            for id_, element in enumerate(elements, next_id(path + "/@id") if elements else 0):
+                element.set("id", str(id_))
+                changed = True
+
+        bookmarks = xpath(footnotes, ".//w:bookmarkStart")
+        if bookmarks:
+            id_ = next_id(".//w:bookmarkStart/@w:id")
+            for footnote in footnotes:
+                new_ids = {}  # a bookmark ends in the note it starts in
+                for bookmark in footnote.iter(w + "bookmarkStart", w + "bookmarkEnd"):
+                    old_id = bookmark.get(w + "id")
+                    if old_id not in new_ids:
+                        new_ids[old_id] = str(id_)
+                        id_ += 1
+                    bookmark.set(w + "id", new_ids[old_id])
+            changed = True
+
+        if changed:
+            part._blob = serialize_part_xml(footnotes)
 
     def renumber_bookmarks(self):
         """Renumber bookmark IDs while maintaining start/end pairing.

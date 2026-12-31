@@ -1,7 +1,7 @@
 """Tests for `paradoc dev` helpers.
 
-The pure helpers (`_inject_reload_script`, `_is_ignored`,
-`_resolve_bundle_dir`, `_watch_paths`), and the loop itself on a small
+The pure helpers (`_with_reload_script`, `_is_ignored`,
+`_own_output`, `_watch_paths`), and the loop itself on a small
 document: real builds in child processes, real file events.
 """
 
@@ -18,55 +18,33 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 import paradoc
 from paradoc.tasks import dev
 from paradoc.tasks.dev import (
-    _INJECTION_MARKER,
-    _inject_reload_script,
     _is_ignored,
-    _resolve_bundle_dir,
+    _own_output,
     _watch_paths,
+    _with_reload_script,
 )
 
 # ---------------- reload script injection ----------------
 
 
-def test_inject_reload_script_inserts_before_body(tmp_path: Path):
-    html = tmp_path / "index.html"
-    html.write_text("<html><body>hi</body></html>")
-    _inject_reload_script(html, ws_port=12345)
-    out = html.read_text()
-    assert _INJECTION_MARKER in out
-    assert "ws://" in out
-    assert "12345" in out
-    # script lands before </body>
-    assert out.index("paradoc dev") < out.index("</body>")
+def test_reload_script_comes_first_in_the_head():
+    """Tags in the strings of the page's own scripts are left alone."""
+    head = b'<!doctype html>\n<html><head lang="en">'
+    rest = b"<script>const page = '<head></head><body></body>'</script></head><body>hi</body></html>"
+    page = _with_reload_script(head + rest, ws_port=12345)
+    assert page.startswith(head + b"<!-- paradoc dev") and page.endswith(b"</script>" + rest)
+    assert b"':12345'" in page
 
 
-def test_inject_reload_script_is_idempotent(tmp_path: Path):
-    html = tmp_path / "index.html"
-    html.write_text("<html><body>hi</body></html>")
-    _inject_reload_script(html, ws_port=12345)
-    first = html.read_text()
-    _inject_reload_script(html, ws_port=12345)
-    assert html.read_text() == first  # no duplicate inject
-
-
-def test_inject_reload_script_no_body_tag_appends(tmp_path: Path):
-    """Robust to malformed HTML — append at the end."""
-    html = tmp_path / "index.html"
-    html.write_text("<html>no body tag here</html>")
-    _inject_reload_script(html, ws_port=9000)
-    assert _INJECTION_MARKER in html.read_text()
-
-
-def test_inject_reload_script_missing_file_is_warning_not_error(tmp_path: Path):
-    """A missing index.html shouldn't raise — log + carry on."""
-    _inject_reload_script(tmp_path / "absent.html", ws_port=8000)
+def test_reload_script_in_a_page_without_a_head():
+    page = _with_reload_script(b"<header>text</header>", ws_port=9000)
+    assert b"':9000'" in page and page.endswith(b"</script><header>text</header>")
 
 
 # ---------------- ignored paths ----------------
@@ -124,24 +102,14 @@ def test_watch_paths_skips_missing_files(tmp_path: Path):
     assert (doc / "paradoc.toml") not in paths
 
 
-# ---------------- bundle dir resolution ----------------
+# ---------------- the preview's own folder ----------------
 
 
-def test_resolve_bundle_dir_finds_static_subdir(tmp_path: Path):
-    work_dir = tmp_path / "work"
-    static = work_dir / "_build" / "static"
-    static.mkdir(parents=True)
-    (static / "index.html").write_text("")
-    one = SimpleNamespace(work_dir=str(work_dir))
-    assert _resolve_bundle_dir(one) == static
-
-
-def test_resolve_bundle_dir_falls_back_to_work_dir(tmp_path: Path):
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    one = SimpleNamespace(work_dir=str(work_dir))
-    # No index.html anywhere -> falls back to work_dir.
-    assert _resolve_bundle_dir(one) == work_dir
+def test_preview_in_a_work_directory_that_holds_the_source_is_output(tmp_path: Path):
+    (tmp_path / "paradoc.toml").write_text("")
+    own = _own_output(tmp_path, "default", tmp_path)
+    assert own.covers(tmp_path / ".paradoc-preview" / "sections" / "0.json")
+    assert not own.covers(tmp_path / "00-main" / "main.md")
 
 
 # ---------------- the loop ----------------
@@ -186,7 +154,7 @@ def doc(tmp_path: Path, monkeypatch) -> Path:
 
 
 def _bundle_text(tmp_path: Path) -> str:
-    return "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "work" / "static").rglob("*.json"))
+    return "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "work" / ".paradoc-preview").rglob("*.json"))
 
 
 def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp_path: Path, monkeypatch, caplog):
@@ -219,6 +187,7 @@ def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp
         )
         await until(lambda: "serving http" in caplog.text or loop.done())
         assert "111-before" in _bundle_text(tmp_path)
+        assert not (tmp_path / "work" / "static").exists()  # the target of the static output
 
         (lib / "dev_task_helper.py").write_text("def number():\n    return 222\n")
         await until(lambda: shows("222-before"))
@@ -451,6 +420,7 @@ async def _served(tmp_path: Path, monkeypatch, caplog, check, **options) -> None
     doc.mkdir()
     bundle.mkdir()
     (bundle / "index.html").write_text("<body>built</body>")
+    (bundle / "other.txt").write_text("other")
 
     async def build(doc_root, **kwargs):
         return bundle, set()
@@ -471,9 +441,9 @@ async def _served(tmp_path: Path, monkeypatch, caplog, check, **options) -> None
             await loop
 
 
-def _page(address: str, port: int, **headers) -> tuple[int, str]:
+def _page(address: str, port: int, path: str = "/", **headers) -> tuple[int, str]:
     connection = http.client.HTTPConnection(address, port, timeout=5)
-    connection.request("GET", "/", headers=headers)
+    connection.request("GET", path, headers=headers)
     response = connection.getresponse()
     text = response.read().decode()
     connection.close()
@@ -495,6 +465,8 @@ def test_only_this_computer_reaches_the_page_and_its_reload_channel(tmp_path: Pa
         for address in dev._addresses("localhost"):
             status, text = _page(address, port)
             assert status == 200 and f"':{ws_port}'" in text
+            assert _page(address, port, path="/index.html?a=1") == (200, text)
+            assert _page(address, port, path="/other.txt") == (200, "other")
             websocket.create_connection(_url(address, ws_port), timeout=5).close()
         for address in set(addresses) - {"127.0.0.1", "::1"}:
             for closed in (port, ws_port):
@@ -508,6 +480,7 @@ def test_only_this_computer_reaches_the_page_and_its_reload_channel(tmp_path: Pa
     with caplog.at_level(logging.INFO):
         asyncio.run(_served(tmp_path, monkeypatch, caplog, check))
     assert "serving http://localhost:" in caplog.text
+    assert (tmp_path / "bundle" / "index.html").read_text() == "<body>built</body>"
 
 
 def test_host_option_opens_the_page_to_the_network(tmp_path: Path, monkeypatch, caplog):

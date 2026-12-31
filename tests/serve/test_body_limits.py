@@ -55,6 +55,7 @@ def app(root, monkeypatch):
     """The app with sign-in off, so that everyone is an admin."""
     monkeypatch.delenv("PARADOC_AUTH_ENABLED", raising=False)
     monkeypatch.delenv("PARADOC_DATABASE_URL", raising=False)
+    monkeypatch.setenv("PARADOC_MAX_UPLOAD_MB", "8")
     return create_app(doc_store=LocalDocStore(root))
 
 
@@ -160,8 +161,7 @@ def test_stated_size_over_the_limit_is_not_collected(app, root):
 def test_size_is_counted_whatever_is_stated(app, root, stated):
     res = _send(app, "PUT", FILE, 40 * MB, stated=stated)
     _assert_file_refused(res)
-    # The limit, and the room BytesIO keeps for growing.
-    assert res.peak < 1.5 * LIMIT
+    assert res.peak < 4 * MB
     assert res.taken == 40 * MB
     assert list(root.iterdir()) == []
 
@@ -299,6 +299,7 @@ def server(root, tmp_path):
     """A server in a process of its own. Its port listens before it is printed, so there is nothing to wait for."""
     pytest.importorskip("uvicorn")
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARADOC_")}
+    env["PARADOC_MAX_UPLOAD_MB"] = "8"
     env["PYTHONPATH"] = os.pathsep.join([str(Path(paradoc.__file__).parents[1]), env.get("PYTHONPATH", "")])
     log = tmp_path / "server.log"
     with (
@@ -351,12 +352,14 @@ def test_server_does_not_grow_with_a_refused_body(server, stated):
     assert peak() - before < 30 * MB
 
 
-def test_publish_shows_the_file_and_the_reason(server, root, capsys):
+def test_publish_shows_the_file_and_the_reason(server, root, tmp_path, capsys):
     typer = pytest.importorskip("typer")
     from paradoc.cli.publish import _put
 
+    path = tmp_path / "big.bin"
+    path.write_bytes(bytes(30 * MB))
     with pytest.raises(typer.Exit):
-        _put(f"http://127.0.0.1:{server.port}{FILE}", "paradoc_x", bytes(30 * MB))
+        _put(f"http://127.0.0.1:{server.port}{FILE}", "paradoc_x", path, "assets/big.bin")
     message = capsys.readouterr().err
     assert "HTTP 413" in message
     assert "assets/big.bin" in message

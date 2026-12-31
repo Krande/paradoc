@@ -3,7 +3,8 @@
 Discovery convention
 --------------------
 - If `paradoc.toml` has `[filters] modules = ["pkg.module", ...]` we
-  import each in order.
+  import each in order. They have to be importable, as in any Python program,
+  and a `filters.py` is not loaded.
 - Otherwise, if `<doc_root>/filters.py` exists, we import it via a path
   loader (no requirement that it sit on `sys.path`).
 

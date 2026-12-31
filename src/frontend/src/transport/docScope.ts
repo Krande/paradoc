@@ -37,22 +37,86 @@ export function getDocScope(docId: string): string | undefined {
   return _docScopes.get(docId)
 }
 
-/** Test helper: forget every registered scope. */
+/** Test helper: forget every registered scope and version. */
 export function clearDocScopes(): void {
   _docScopes.clear()
+  _docVersions.clear()
+}
+
+// The version of each doc the reader has open, or had: a newer one can go live at any time, and the page
+// must not mix the two. The answer with the manifest names it (VERSION_HEADER), and `docApiPath` puts it
+// into every address, for which the server then answers from that version, or 410 when it is gone.
+
+export const VERSION_HEADER = 'X-Paradoc-Version'
+
+const _docVersions = new Map<string, string>()
+
+const versionKey = (docId: string, scope: string | undefined) => `${scope || SHARED_SCOPE}|${docId}`
+
+/** The version a header names; undefined for none, or for anything that is not a version id. */
+export function readVersion(header: string | null): string | undefined {
+  return header && /^[0-9a-f]{32}$/.test(header) ? header : undefined
+}
+
+/** Record which version of a doc, in its registered scope, is open. None clears it. */
+export function setDocVersion(docId: string, version?: string): void {
+  const key = versionKey(docId, getDocScope(docId))
+  if (version) _docVersions.set(key, version)
+  else _docVersions.delete(key)
+}
+
+/** The version of a doc that is open, or undefined when the server named none. */
+export function getDocVersion(docId: string): string | undefined {
+  return _docVersions.get(versionKey(docId, getDocScope(docId)))
+}
+
+/** The version an address names. */
+export function versionOf(url: string): string | undefined {
+  return new URLSearchParams(url.split('#')[0].split('?')[1]).get('version') || undefined
+}
+
+function addQuery(url: string, query: string): string {
+  if (!query) return url
+  const [address, ...hash] = url.split('#')
+  return [address + (address.includes('?') ? '&' : '?') + query, ...hash].join('#')
 }
 
 /**
  * API path for a doc resource. `suffix` is appended verbatim (it should
  * start with `/` and already be encoded), e.g. `/manifest` or
  * `/3d/<key>/blob`. Uses the scope registered for `docId` unless an
- * explicit `scope` is passed.
+ * explicit `scope` is passed. The path names the version that is open,
+ * or `version` when that is passed; `null` asks for the live one.
  */
-export function docApiPath(docId: string, suffix = '', scope?: string | null): string {
+export function docApiPath(docId: string, suffix = '', scope?: string | null, version?: string | null): string {
   const s = scope === undefined ? getDocScope(docId) : normalizeScope(scope)
+  const v = version === undefined ? _docVersions.get(versionKey(docId, s)) : version
   const id = encodeURIComponent(docId)
-  if (s) return `/api/scopes/${encodeURIComponent(s)}/docs/${id}${suffix}`
-  return `/api/docs/${id}${suffix}`
+  const path = s ? `/api/scopes/${encodeURIComponent(s)}/docs/${id}${suffix}` : `/api/docs/${id}${suffix}`
+  return addQuery(path, v ? `version=${v}` : '')
+}
+
+/** The address of a file beside the one at `url`, with the same query, and so of the same version. */
+export function besideUrl(url: string, name: string): string {
+  const [path, query] = url.split('?')
+  return addQuery(path.replace(/[^/]+$/, '') + name, query || '')
+}
+
+/**
+ * An address that a doc's own text has. One of the API that belongs to the same doc gets the version that
+ * is open; any other stays as it is.
+ */
+export function atOpenVersion(docId: string | undefined, url: string, apiBase = ''): string {
+  const version = docId && getDocVersion(docId)
+  const base = apiBase.replace(/\/$/, '')
+  if (!version || !url.startsWith(`${base}/api/`) || versionOf(url)) return url
+  const m = /^\/api\/(?:scopes\/([^/?#]+)\/)?docs\/([^/?#]+)\//.exec(url.slice(base.length))
+  try {
+    const own = m && decodeURIComponent(m[2]) === docId && normalizeScope(decodeURIComponent(m[1] || '')) === getDocScope(docId)
+    return own ? addQuery(url, `version=${version}`) : url
+  } catch {
+    return url // not percent-encoded properly
+  }
 }
 
 /** True for a path produced by `docApiPath` (scoped or not). */

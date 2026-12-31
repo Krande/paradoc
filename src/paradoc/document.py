@@ -44,6 +44,7 @@ from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
 from .own_output import OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
+from .plot_drawing import draw
 from .substitution.legacy import (
     LegacyReference,
     blank_unprinted,
@@ -305,12 +306,13 @@ class OneDoc:
         cache_dir = self.work_dir / ".paradoc_cache"
         self.plot_renderer = PlotRenderer(cache_dir=cache_dir)
 
-        # Filter registry — discovers `<source_dir>/filters.py` lazily during compile.
+        # Filter registry — discovers the document's filters lazily during compile.
         from paradoc.filters import FilterRegistry
 
         self._filter_registry = FilterRegistry()
         self._filters_discovered = False
-        self._filters_error: str | None = None  # why filters.py could not be loaded
+        self._filters_error: str | None = None  # why they could not be loaded
+        self._filters_from = "filters.py"
 
         # Track table key usage to ensure unique keys when tables are reused with different filters/sorts
         self._table_key_usage_count: Dict[str, int] = {}
@@ -465,7 +467,12 @@ class OneDoc:
         """The DOCX exporter. ``main_tmpl`` / ``app_tmpl``: the templates the main part and the
         appendix are composed into. ``document_properties``: ``{name: value}`` set as the document's
         custom properties, and shown by every DOCPROPERTY field of the document -- e.g. a template's
-        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``."""
+        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
+        shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
+        with English names of days and months (Word uses the text's language when it updates the
+        field), and as ``MM/dd/yyyy`` when the field has none. The text switches Upper, Lower, FirstCap
+        and Caps are followed too. A field with another switch, or on a name that isn't given, keeps its
+        text, and a warning names it."""
         from paradoc.io.word.exporter import WordExporter
 
         return WordExporter(
@@ -972,16 +979,16 @@ class OneDoc:
             if batch:
                 sizes = {"width": widths, "height": heights}
                 try:
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
                 except Exception:
                     # Fallback to ensure chrome is installed
                     from plotly.io._kaleido import get_chrome
 
                     get_chrome()
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
             else:
                 for fig, file, width, height in zip(figs, files, widths, heights):
-                    fig.write_image(file, format="png", width=width, height=height)
+                    draw(fig.write_image, file, format="png", width=width, height=height)
             for (plot_data, width, height, png, _), file in zip(plots, files):
                 os.replace(file, png)
                 self._build_plots[self._plot_id(plot_data, width, height)] = png
@@ -1192,12 +1199,12 @@ class OneDoc:
         self._without_value.clear()
         self._forget_generated()
 
-        # Discover filter instances from <source_dir>/filters.py, once for all builds.
+        # Discover the filter instances, once for all builds.
         self._discover_filters_once()
         if self._filters_error is not None:
             self._add_build_error(
                 "filters",
-                "filters.py",
+                self._filters_from,
                 f"could not be loaded, so no reference to its filters is resolved: {self._filters_error}; "
                 "correct the file",
             )
@@ -1816,13 +1823,40 @@ class OneDoc:
         except Exception as exc:
             logger.warning(f"failed to scrub <bundle>/static/assets/: {exc}")
 
+    def _discover_filters(self) -> None:
+        """Register the filters of `[filters] modules`, or else of the filters.py in the doc root and of the one
+        beside the markdown, which wins where both have a filter of one name."""
+        from paradoc.filters import FilterRegistry, discover_filters
+        from paradoc.tasks.config import load_filter_modules, tomllib
+
+        separate = self.source_dir.resolve() != self.doc_root.resolve()
+        self._filters_from = "[filters] modules"
+        try:
+            modules = load_filter_modules(self.doc_root / "paradoc.toml")
+        except tomllib.TOMLDecodeError:
+            if separate:
+                raise
+            modules = []  # the web bundle reads the same file for its camera presets, and reports it
+        if modules:
+            discover_filters(doc_root=self.doc_root, registry=self._filter_registry, explicit_modules=modules)
+            return
+        self._filters_from = "filters.py"
+        folders = [self.doc_root]
+        if separate:
+            folders.append(self.source_dir)
+        found = {}
+        for folder in folders:
+            registry = FilterRegistry()
+            discover_filters(doc_root=folder, registry=registry)
+            found.update({name: registry.get(name) for name in registry.known_names()})
+        for instance in found.values():
+            self._filter_registry.register(instance)
+
     def _discover_filters_once(self) -> None:
         if self._filters_discovered:
             return
-        from paradoc.filters import discover_filters
-
         try:
-            discover_filters(doc_root=self.source_dir, registry=self._filter_registry)
+            self._discover_filters()
         except Exception as exc:  # the build goes on, and fails at its end
             logger.error(f"filter discovery failed: {exc}")
             self._filters_error = f"{type(exc).__name__}: {exc}"

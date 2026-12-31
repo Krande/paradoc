@@ -150,6 +150,52 @@ export async function dbGet<T>(store: StoreName, key: string): Promise<T | undef
   }))
 }
 
+/** How long a model that only another version of its document used stays: as long as a server keeps that version. */
+const MODEL_KEPT_MS = 24 * 3600 * 1000
+
+/**
+ * Store a 3D model under its content hash, or without `bytes` note that the stored one was used. In the same
+ * step the ones that nothing refers to any more go, or each new version of a document would leave its models
+ * behind: a record per figure (`three_d_meta`) names the last model it had, and the version that was open.
+ *
+ * What another tab with another version still wants may go too. It downloads that again: a model is only
+ * ever looked up by its hash, so it never gets the wrong one.
+ */
+export async function storeModel(
+  docId: string,
+  key: string,
+  version: string | undefined,
+  meta: { sha256: string },
+  bytes?: ArrayBuffer,
+): Promise<void> {
+  return withDb<void>((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction(['three_d_meta', 'three_d_blob'], 'readwrite')
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+    tx.onabort = () => reject(tx.error)
+    const metas = tx.objectStore('three_d_meta')
+    const blobs = tx.objectStore('three_d_blob')
+    metas.put({ ...meta, version, used: Date.now() }, `${docId}:${key}`)
+    if (bytes) blobs.put(bytes, meta.sha256)
+
+    const wanted = new Set<IDBValidKey>()
+    const records = metas.openCursor()
+    records.onsuccess = () => {
+      const cur = records.result
+      if (cur) {
+        const { sha256, version: v, used = 0 } = cur.value
+        const ofDoc = String(cur.key).startsWith(`${docId}:`)
+        if (ofDoc && v !== version && Date.now() - used > MODEL_KEPT_MS) cur.delete()
+        else wanted.add(sha256)
+        cur.continue()
+        return
+      }
+      const stored = blobs.getAllKeys()
+      stored.onsuccess = () => stored.result.filter((sha) => !wanted.has(sha)).forEach((sha) => blobs.delete(sha))
+    }
+  }))
+}
+
 export interface SectionState {
   manifest: DocManifest | null
   sections: Record<string, SectionBundle>

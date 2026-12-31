@@ -5,6 +5,7 @@ Any other existing document is overwritten by admins only.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
@@ -81,6 +82,7 @@ def app(store, monkeypatch):
     provider = {"name": "test", "issuer": "https://issuer.invalid", "client_id": "test"}
     monkeypatch.setenv("PARADOC_AUTH_ENABLED", "true")
     monkeypatch.setenv("PARADOC_OIDC_PROVIDERS_JSON", json.dumps([provider]))
+    monkeypatch.setenv("PARADOC_MAX_UPLOAD_MB", "8")
 
     async def resolve(request, token):
         return USERS.get(token)
@@ -462,9 +464,11 @@ def test_a_claim_that_could_not_be_written_is_not_left_empty(app, store, monkeyp
 
     with monkeypatch.context() as patch:
         patch.setattr(pathlib.Path, "open", opened)
-        with pytest.raises(OSError, match="No space"):
-            _put(_client(app, "one"), "doc", "manifest.json")
+        res = _put(_client(app, "one"), "doc", "manifest.json")
+    assert res.status_code == 507
+    assert "manifest.json" in res.json()["detail"]
     assert _claim(store) is None
+    assert [p for p in store.root.rglob("*") if p.is_file()] == []
     _publish(_client(app, "two"))
 
 
@@ -591,7 +595,7 @@ def test_an_upload_during_a_delete_waits_for_its_end(app, store, monkeypatch):
     delete, has_files = store.delete_doc, store._has_files
 
     def slow_delete(doc_id, *, scope):
-        with base._upload_lock(doc_id):
+        with store._alone(doc_id, scope):
             if isinstance(store, LocalDocStore):
                 (store.root / "shared" / doc_id / CLAIM).unlink()
             else:
@@ -1001,7 +1005,7 @@ def server_url(app):
         thread.join(timeout=20)
 
 
-def test_publish_command_shows_why_an_overwrite_is_refused(app, store, server_url, monkeypatch, tmp_path):
+def test_publish_command_shows_why_an_overwrite_is_refused(app, store, server_url, monkeypatch, tmp_path, capsys):
     typer = pytest.importorskip("typer")
     from typer.testing import CliRunner
 
@@ -1032,10 +1036,13 @@ def test_publish_command_shows_why_an_overwrite_is_refused(app, store, server_ur
     first = run("one")
     assert first.exit_code == 0, first.output
     before = _files(store, "doc")
+    version = store.at_version("doc").version
+    assert version
 
     # The uploader may repeat the command.
     again = run("one")
     assert again.exit_code == 0, again.output
+    assert store.at_version("doc").version not in ("", version)
 
     # A file that is new in the bundle must not reach the stored document before the refusal.
     (tmp_path / "bundle" / "assets" / "a-new-file.bin").write_bytes(b"new")
@@ -1046,7 +1053,110 @@ def test_publish_command_shows_why_an_overwrite_is_refused(app, store, server_ur
     assert _files(store, "doc") == before
 
     # The refusal arrives also when the refused file is a large one, and over the size limit.
+    large = tmp_path / "large.bin"
+    large.write_bytes(b"y" * 30_000_000)
     with pytest.raises(typer.Exit):
         publish_module._put(
-            f"{server_url}/api/scopes/shared/docs/doc/bundle/assets/big.bin", "paradoc_two", b"y" * 30_000_000
+            f"{server_url}/api/scopes/shared/docs/doc/bundle/assets/big.bin", "paradoc_two", large, "assets/big.bin"
         )
+    assert "another document id" in capsys.readouterr().err
+
+
+# ── Files that are too large to be held in memory ────────────────────
+
+LARGE = b"0123456789abcdef" * 160_000  # 2.5 MB
+
+
+def _assert_nothing_under_way(store):
+    if isinstance(store, LocalDocStore):
+        assert not (store.root / ".uploads").exists()
+
+
+def test_a_large_file_has_the_same_rights(app, store):
+    one, two, admin = (_client(app, name) for name in ("one", "two", "admin"))
+    assert _put(one, "doc", "files/a.bin", LARGE).status_code == 200
+    claim = _claim(store)
+    assert claim is not None
+    assert _put(two, "doc", "files/a.bin", LARGE[::-1]).status_code == 403
+    assert _put(two, "doc", CLAIM, LARGE).status_code == 400
+    assert _put(one, "doc", CLAIM, LARGE).status_code == 400
+    assert _put(admin, "doc", CLAIM, LARGE).status_code == 400
+    assert one.get("/api/docs/doc/files/a.bin").content == LARGE
+    assert _claim(store) == claim
+    assert _put(admin, "doc", "files/a.bin", LARGE[::-1]).status_code == 200
+    assert _put(one, "doc", "files/a.bin", LARGE).status_code == 403
+    assert one.get("/api/docs/doc/files/a.bin").content == LARGE[::-1]
+    _assert_nothing_under_way(store)
+
+
+def test_a_large_first_file_that_fails_to_be_stored_leaves_the_id_free(app, store, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "put_bundle_file", fail)
+        with pytest.raises(OSError, match="no space"):
+            _put(_client(app, "one"), "doc", "files/a.bin", LARGE)
+    assert _claim(store) is None and _files(store, "doc") == []
+    _assert_nothing_under_way(store)
+    assert _put(_client(app, "two"), "doc", "files/a.bin", LARGE).status_code == 200
+
+
+def test_a_claim_that_ends_while_a_large_file_arrives_refuses_it(app, store, monkeypatch):
+    _publish(_client(app, "one"))
+    stage = store.stage_file
+
+    def stage_then_admin_writes(*args, **kwargs):
+        monkeypatch.setattr(store, "stage_file", stage)
+        assert _put(_client(app, "admin"), "doc", "static/manifest.json", b'{"v": 1}').status_code == 200
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(store, "stage_file", stage_then_admin_writes)
+    assert _put(_client(app, "one"), "doc", "files/a.bin", LARGE).status_code == 403
+    _assert_untouched(app, store)
+    _assert_nothing_under_way(store)
+
+
+@local_only
+@pytest.mark.parametrize("name", ["one", "admin"])
+@pytest.mark.parametrize("body", [b"1234", LARGE], ids=["small", "large"])
+@pytest.mark.parametrize("full", ["part", "copy"])
+def test_a_full_disk_is_told_and_leaves_nothing(app, store, monkeypatch, full, body, name):
+    """The part file has no room, or its copy when the document is on another file system."""
+    from paradoc.serve import body as body_module
+
+    no_space = OSError(errno.ENOSPC, "No space left on device")
+    dropped = []
+    drop = body_module.Body.drop
+
+    async def seen_drop(self):
+        dropped.append(self.received)
+        await drop(self)
+
+    def write_half(path, data):
+        with open(path, "wb") as fh:
+            fh.write(data[: len(data) // 2])
+        raise no_space
+
+    def other_file_system(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(body_module.Body, "drop", seen_drop)
+        if full == "copy":
+            patch.setattr(os, "replace", other_file_system)
+            patch.setattr(shutil, "copyfile", lambda source, target: write_half(target, body))
+        elif body is LARGE:
+            from paradoc.docstore import local
+
+            patch.setattr(local._PartFile, "_write", lambda self, data: write_half(self.path, data))
+        else:
+            patch.setattr(pathlib.Path, "write_bytes", write_half)
+        res = _put(_client(app, name), "doc", "files/a.bin", body)
+    assert res.status_code == 507
+    assert "files/a.bin" in res.json()["detail"]
+    assert len(dropped) == 1
+    assert [p for p in store.root.rglob("*") if p.is_file()] == []
+    _assert_nothing_under_way(store)
+    # The id is free.
+    assert _put(_client(app, "two"), "doc", "files/a.bin", body).status_code == 200

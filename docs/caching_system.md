@@ -80,7 +80,8 @@ time, so an existing file is always the right one:
   `OneDoc._plot_png`). The hash is of the finished Plotly figure, the plotly version and its export defaults.
   The picture of a custom plot function is rendered again in every build, once per build.
 - **Images cropped for a PDF** (`_pdf_images/{hash}.png` beside the PDF, from
-  `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes and the crop padding.
+  `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes, the crop padding and the
+  way of cropping, so a version that crops differently does not use the crops of an earlier one.
 
 They are written under a temporary name and moved into place when complete, and those the current build does
 not use are deleted.
@@ -199,10 +200,30 @@ only when all of this is unchanged:
 - the source of the task and of the functions and classes it uses (comments and whitespace are free), with
   their defaults, annotations and decorators, and everything a class holds;
 - the values of the module-level and closure variables that code reads, also as `module.NAME`;
+- the modules imported inside those functions, also in `try` and `if`: the whole file of a module of yours,
+  with what it imports in turn. They are found and read, not run;
+- for a task with `env`, the pixi environment its alias stands for: the name, the environment's part of
+  `pixi.lock` and its part of `pixi.toml`. The whole lock file counts when its part cannot be told, and the
+  whole `pixi.toml` when there is no lock file;
+- its declared `outputs`: each file must be what the cell left there, by its content. A folder counts with all
+  that is in it;
 - its fanout values, by type and value (`1`, `"1"`, `1.0` and `True` differ; the order of a dict
   counts), its `version_probe`, its `depends_on`, and the cells upstream of it.
 
-Of installed packages, the source of the functions used and `module@version` count, not their settings.
+Of installed packages, the source of the functions used and `module@version` count, not their settings; of
+those imported inside a function, name and version.
+
+A module that only the task's environment has is known by the lock file, which pins it. When it is not (a
+package installed from a folder, a file on a path that only the environment sets), the cells that import it are
+rebuilt every time, and a warning names the module once. Return its version from `version_probe`, which is then
+trusted for all such modules of the task, or load it where the tasks are defined and list its functions in
+`depends_on`. The cells are also rebuilt when the environment cannot be told, or when its files change while a
+cell runs: so a first build without a lock file, which pixi then writes, is followed by one more.
+
+A cell whose output file was overwritten, by another profile for example, runs again; a line in the log names
+the file. Cells that declare the same folder vouch for it together: when a file in it changes, or one of them
+writes over what another left, all of them run again. Declare the files of each cell with a callable instead.
+Two tasks that write the same file one after the other run in every build.
 
 A value without a stable hash (an open file, a generator, a connection) or a `version_probe` that raises
 means the cell and those downstream of it are rebuilt every time. A warning names the task and the variable:
@@ -218,8 +239,8 @@ Several processes may build one document at the same time. When a result cannot 
 Windows a file that another process reads), a warning says so and the build goes on with it. A stored result
 that cannot be read counts as missing: the cell runs again and replaces it.
 
-Not seen: `getattr(obj, name)()`, names imported inside a function, environment variables, and the content of
-files. Return what identifies them from `version_probe`, or list the functions in `depends_on`.
+Not seen: `getattr(obj, name)()`, `importlib.import_module(name)`, environment variables from outside pixi,
+what was installed into an environment by hand, and the content of files the task reads. Return what identifies them from `version_probe`, or list the functions in `depends_on`.
 
 ## Performance Benefits
 

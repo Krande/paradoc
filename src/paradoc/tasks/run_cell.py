@@ -4,6 +4,10 @@ Invoked by the controlling Runner as:
 
     pixi run --manifest-path <pixi.toml> -e <env> python -m paradoc.tasks.run_cell <tmpdir>
 
+`<tmpdir>/setup.json`, if there is one, says what this process needs before it can
+unpickle anything: the folders to find modules in, and the task files that cannot be
+imported by name, which are loaded by their path.
+
 Reads `(cell, parent_result)` from `<tmpdir>/input.pkl`, executes the
 cell, writes either `<tmpdir>/output.pkl` (success) or
 `<tmpdir>/error.pkl` (exception). Exit code mirrors success/failure so
@@ -18,10 +22,24 @@ the streams orthogonal.
 
 from __future__ import annotations
 
+import json
 import pickle
 import sys
 import traceback
 from pathlib import Path
+
+from .discovery import _load_path_module
+
+
+def _set_up(setup_path: Path) -> None:
+    if not setup_path.exists():
+        return
+    setup = json.loads(setup_path.read_text(encoding="utf-8"))
+    before, after = setup["search_before"], setup["search_after"]
+    sys.path[:] = before + [entry for entry in sys.path if entry not in before]
+    sys.path += [entry for entry in after if entry not in sys.path]
+    for name, path in setup["task_files"].items():
+        _load_path_module(Path(path), name=name)
 
 
 def main(tmpdir: Path) -> int:
@@ -29,6 +47,7 @@ def main(tmpdir: Path) -> int:
     output_path = tmpdir / "output.pkl"
     error_path = tmpdir / "error.pkl"
 
+    _set_up(tmpdir / "setup.json")
     with input_path.open("rb") as fh:
         payload = pickle.load(fh)
     cell = payload["cell"]

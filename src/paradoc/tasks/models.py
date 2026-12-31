@@ -95,10 +95,12 @@ class TaskFn:
       the same arguments the task body receives (parent_result or
       upstream_list as first positional, then **cell.kwargs).
 
-    Used by the runner as a pre-flight check on cache hits: if the
-    cache key matches but any declared output is missing on disk, the
-    cell is re-executed. Solves the "task wrote a file last build, then
-    user deleted the file, now the cache lies" failure mode.
+    The hash of each is stored with the result. When the cache key
+    matches but a declared output is missing, or is not what the cell
+    left there (another build or a user wrote it), the cell is
+    re-executed. A folder counts with all that is in it. Cells that share
+    a folder vouch for it together: when a file of one changes, all run
+    again. Declare each cell's own files (with a callable) to avoid that.
 
     None means "no file outputs declared" — the cache is purely the
     pickled return value.

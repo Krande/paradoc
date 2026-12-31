@@ -24,33 +24,42 @@ implicitly serves ``Scope.shared()``; non-shared scopes return
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import logging
 import os
 import re
+import shutil
 import stat
 import time
 import uuid
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Iterator, Optional, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeVar, Union
 
 from paradoc.db import DbManager
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from ._databases import FileVersion, OpenDatabases, read_attempts
+from ._locks import DocLocks
 from .base import (
     UPLOAD_CLAIM_FILE,
     DocExistsError,
-    DocStore,
-    ThreadedChunks,
     _default_shared_scope,
-    _upload_lock,
     check_doc_id,
-    is_claim_path,
+    is_manifest_path,
+    is_reserved_path,
 )
-from .manifest import UnreadableManifests, read_manifest
+from .manifest import MAX_MANIFEST_SIZE, UnreadableManifests, read_manifest
+from .transfer import FileBusyError, OpenFile, StagedFile, StoredFile
+from .versioned import RootChangedError, VersionedStore
+from .versions import (
+    VERSIONS_FOLDER,
+    DocAtVersion,
+    Root,
+    StoredEntry,
+    is_version_id,
+    plain_manifest,
+)
 
 if TYPE_CHECKING:
     from .manifest import BundleManifest
@@ -124,22 +133,98 @@ def _when_allowed(action: Callable[[], _T]) -> _T:
     return action()
 
 
-def _read_file(path: Path) -> Optional[bytes]:
-    """The content of the file, or None when there is none, also when it is deleted just before the read."""
+def _open_file(path: Path) -> Optional[StoredFile]:
+    """The file, open for reading, or None when there is none, also when it is deleted just before that."""
     try:
-        return _when_allowed(path.read_bytes) if _when_allowed(path.is_file) else None
+        if not _when_allowed(path.is_file):
+            return None
+        return OpenFile.on_disk(_when_allowed(lambda: path.open("rb")))
     except (FileNotFoundError, NotADirectoryError):
         return None
 
 
-class LocalDocStore(DocStore):
+# Uploads under way, below the root of the store: on the same file system as the documents, in almost every
+# setup, and outside every document, so that no reader finds them.
+_PARTS_FOLDER = ".uploads"
+# A part file nobody has written to for this long was left behind by a process that ended. An upload under
+# way is written to much more often, as the server ends one that stalls.
+_ABANDONED_AFTER_S = 3600
+
+
+class _PartFile(StagedFile):
+    def __init__(self, parts: "_Parts") -> None:
+        super().__init__()
+        self._parts = parts
+        self.path, self._fh = parts.create(lambda path: path.open("xb"))
+
+    def _write(self, data: Union[bytes, bytearray]) -> None:
+        self._fh.write(data)
+
+    def _finish(self) -> StagedFile:
+        self._fh.close()
+        return self
+
+    def _abort(self) -> None:
+        try:
+            self._fh.close()
+        finally:
+            self._parts.remove(self.path)
+
+
+class _Parts:
+    """The folder of the part files. It exists only while there is one."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self._next_look = 0.0
+
+    def create(self, make: Callable[[Path], _T]) -> tuple[Path, _T]:
+        """Call ``make`` with the path of a new part file; returns the path and the result."""
+        if time.monotonic() >= self._next_look:
+            self._next_look = time.monotonic() + 60
+            self.remove_abandoned()
+        path = self.folder / f"{uuid.uuid4().hex}.part"
+        for attempt in range(20):
+            try:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                return path, make(path)
+            except (FileNotFoundError, FileExistsError):
+                if attempt == 19:
+                    raise  # else: another change has just removed the empty folder
+            except BaseException:
+                self.remove(path)
+                raise
+        raise AssertionError("unreachable")
+
+    def remove(self, path: Path) -> None:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        with suppress(OSError):
+            self.folder.rmdir()  # fails while there are others
+
+    def remove_abandoned(self) -> None:
+        try:
+            paths = list(self.folder.iterdir())
+        except OSError:
+            return
+        for path in paths:
+            with suppress(OSError):
+                if path.suffix == ".part" and time.time() - path.stat().st_mtime > _ABANDONED_AFTER_S:
+                    self.remove(path)
+
+
+class LocalDocStore(VersionedStore):
     """Filesystem-backed doc store. Scope-aware in multi-doc mode."""
+
+    _alone_everywhere = True
 
     def __init__(self, root: Path, *, db_filename: str = "paradoc.sqlite") -> None:
         self.root = _resolve(Path(root))
         self.db_filename = db_filename
         self._databases = OpenDatabases()
         self._unreadable = UnreadableManifests()
+        self._parts = _Parts(self.root / _PARTS_FOLDER)
+        self._locks = DocLocks(self._parts.folder)
 
     # ---------------- doc layout helpers ----------------
 
@@ -167,8 +252,25 @@ class LocalDocStore(DocStore):
             raise PermissionError(f"scope {scope!r} escapes the doc root")
         return out
 
+    def _alone(self, doc_id: str, scope: "Scope") -> AbstractContextManager[None]:
+        return self._locks.alone(str(self._upload_dir(doc_id, scope)))
+
     def _bundle_dir(self, doc_id: str, scope: "Scope") -> Path:
-        """Resolve to a bundle directory, with traversal protection."""
+        """Resolve to the directory of a bundle, the live one if ``doc_id`` names no version."""
+        folder = self._doc_dir(doc_id, scope)
+        version = doc_id.version if isinstance(doc_id, DocAtVersion) else self._root_in(folder).version
+        if not version:
+            return folder
+        bundle = _resolve(folder / VERSIONS_FOLDER / version)
+        if not bundle.is_relative_to(folder):
+            _log_refused(bundle, folder)
+            raise PermissionError(f"version {version} of {doc_id!r} escapes the document")
+        if not _when_allowed(bundle.exists):
+            raise FileNotFoundError(f"unknown version of {doc_id!r}: {version}")
+        return bundle
+
+    def _doc_dir(self, doc_id: str, scope: "Scope") -> Path:
+        """Resolve to the directory of a document, with traversal protection."""
         if self._is_single_doc():
             # Single-doc deployment: the root IS the bundle. Only shared
             # scope makes sense here; non-shared requests will miss when
@@ -182,6 +284,9 @@ class LocalDocStore(DocStore):
         if not candidate.is_relative_to(scope_root):
             _log_refused(candidate, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes the scope root")
+        # A backslash in the id, on Windows, or a link leads into the folder of a document.
+        if VERSIONS_FOLDER in candidate.relative_to(scope_root).parts:
+            raise FileNotFoundError(f"unknown doc_id: {doc_id!r}")
         if candidate == scope_root or not _when_allowed(candidate.exists):
             raise FileNotFoundError(f"unknown doc_id: {doc_id!r}")
         return candidate
@@ -259,13 +364,7 @@ class LocalDocStore(DocStore):
         self._unreadable.report(str(scope_root), errors)
         return out
 
-    def get_file_bytes(
-        self,
-        doc_id: str,
-        rel_path: str,
-        *,
-        scope: Optional["Scope"] = None,
-    ) -> Optional[bytes]:
+    def open_file(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
         try:
             bundle = self._bundle_dir(doc_id, s)
@@ -281,9 +380,9 @@ class LocalDocStore(DocStore):
             if not candidate.is_relative_to(root):
                 _log_refused(candidate, root)
                 continue
-            data = _read_file(candidate)
-            if data is not None:
-                return data
+            stored = _open_file(candidate)
+            if stored is not None:
+                return stored
         return None
 
     def _upload_dir(self, doc_id: str, scope: "Scope") -> Path:
@@ -303,26 +402,41 @@ class LocalDocStore(DocStore):
         return bundle_root
 
     @staticmethod
-    def _is_claim(bundle: Path, path: Path) -> bool:
-        """Whether a resolved path inside the bundle is its claim file, under whatever name."""
-        if is_claim_path(path.relative_to(bundle).as_posix()):
+    def _is_reserved(bundle: Path, path: Path) -> bool:
+        """Whether a resolved path inside the bundle is the document's claim file, under whatever name, or a version's."""
+        if is_reserved_path(path.relative_to(bundle).as_posix()):
             return True
+        in_version = bundle.parent.name == VERSIONS_FOLDER
         try:
-            return _when_allowed(lambda: path.samefile(bundle / UPLOAD_CLAIM_FILE))
+            claim = (bundle.parents[1] if in_version else bundle) / UPLOAD_CLAIM_FILE
+            return _when_allowed(lambda: path.samefile(claim))
         except PermissionError:
             return True  # nothing says that it is another file
         except OSError:
             return False
 
     def _upload_target(self, doc_id: str, rel_path: str, scope: "Scope") -> Path:
-        bundle_root = self._upload_dir(doc_id, scope)
+        return self._target_in(self._version_dir(doc_id, scope), rel_path)
+
+    def _version_dir(self, doc_id: str, scope: "Scope") -> Path:
+        """Where the files of the version that ``doc_id`` names are stored; of none, the document's folder."""
+        folder = self._upload_dir(doc_id, scope)
+        if not isinstance(doc_id, DocAtVersion) or not doc_id.version:
+            return folder
+        bundle = _resolve(folder / VERSIONS_FOLDER / doc_id.version)
+        if not bundle.is_relative_to(folder):
+            _log_refused(bundle, folder)
+            raise PermissionError(f"version {doc_id.version} of {doc_id!r} escapes the document")
+        return bundle
+
+    def _target_in(self, bundle_root: Path, rel_path: str) -> Path:
         if "\0" in rel_path:
             raise PermissionError(f"rel_path {rel_path!r} has a NUL character")
         target = _resolve(bundle_root / rel_path)
         if not target.is_relative_to(bundle_root):
             _log_refused(target, bundle_root)
             raise PermissionError(f"rel_path {rel_path!r} escapes bundle root")
-        if self._is_claim(bundle_root, target):
+        if self._is_reserved(bundle_root, target):
             raise PermissionError(f"rel_path {rel_path!r} is reserved")
         problem = _when_allowed(lambda: self._why_not_a_file(bundle_root, target))
         if problem is not None:
@@ -384,7 +498,7 @@ class LocalDocStore(DocStore):
             if not data:
                 # Opened but not written yet: wait for the request that holds the lock. It stays empty when
                 # the process that created it ended before the write.
-                with _upload_lock(doc_id):
+                with self._alone(doc_id, scope):
                     data = _when_allowed(path.read_bytes)
         except (FileNotFoundError, NotADirectoryError):
             return None
@@ -416,7 +530,7 @@ class LocalDocStore(DocStore):
 
     def _undo_first_upload(self, doc_id: str, rel_path: str, scope: "Scope") -> None:
         bundle_root = self._upload_dir(doc_id, scope)
-        own = (_resolve(bundle_root / rel_path), bundle_root / UPLOAD_CLAIM_FILE)
+        own = (self._upload_target(doc_id, rel_path, scope), bundle_root / UPLOAD_CLAIM_FILE)
         if _when_allowed(lambda: any(path not in own for path in self._files_in(bundle_root))):
             return
         for path in own:
@@ -425,32 +539,71 @@ class LocalDocStore(DocStore):
         for folder in (*sorted(bundle_root.rglob("*"), reverse=True), bundle_root):
             _when_allowed(folder.rmdir)
 
+    def stage_file(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> StagedFile:
+        self._upload_target(doc_id, rel_path, scope if scope is not None else _default_shared_scope())
+        return _PartFile(self._parts)
+
+    def remove_abandoned_uploads(self) -> None:
+        self._parts.remove_abandoned()
+
     def put_bundle_file(
         self,
         doc_id: str,
         rel_path: str,
-        data: bytes,
+        data: Union[bytes, StagedFile],
         *,
         scope: Optional["Scope"] = None,
     ) -> None:
         s = scope if scope is not None else _default_shared_scope()
-        bundle_root = self._upload_dir(doc_id, s)
-        target = self._upload_target(doc_id, rel_path, s)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target == _resolve(bundle_root / self.db_filename):
-            # In one step, so that no reader opens a half-written database.
-            part = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+        with self._alone(doc_id, s):
+            doc = self.at_version(doc_id, scope=s)
+            bundle_root = self._version_dir(doc, s)
+            target = self._target_in(bundle_root, rel_path)
+            manifest = None
+            if not isinstance(doc_id, DocAtVersion) and isinstance(data, bytes) and is_manifest_path(rel_path):
+                data = plain_manifest(data)
+                if doc.version:
+                    manifest = self._live_manifest(data)
+            is_database = target == _resolve(bundle_root / self.db_filename)
+            if isinstance(data, _PartFile):
+                staged = data
+                staged.commit(lambda: self._move_in(staged.path, target, is_database))
+            else:
+                part, _ = self._parts.create(lambda path: path.write_bytes(data))
+                self._move_in(part, target, is_database)
+            if manifest is not None:
+                self._replace_live_manifest(doc, manifest, s)
+
+    def _move_in(self, part: Path, target: Path, is_database: bool) -> None:
+        """Give a complete part file its place in the bundle, in one step for every reader; it is gone then."""
+        beside = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             try:
-                part.write_bytes(data)
+                self._replace(part, target, is_database)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # The document is on another file system than the root of the store.
+                beside = target.with_name(f".{uuid.uuid4().hex}.part")
+                shutil.copyfile(part, beside)
+                self._replace(beside, target, is_database)
+        finally:
+            if beside is not None:
+                beside.unlink(missing_ok=True)
+            self._parts.remove(part)
+
+    def _replace(self, part: Path, target: Path, is_database: bool) -> None:
+        try:
+            if is_database:
                 self._change_db_file(target, lambda: os.replace(part, target))
-            finally:
-                part.unlink(missing_ok=True)
-            return
-        target.write_bytes(data)
+            else:
+                _when_allowed(lambda: os.replace(part, target))
+        except PermissionError as exc:
+            # Windows refuses this while the file is open, which a download can keep up for long.
+            raise FileBusyError(f"{target.name!r} can't be replaced now, probably because it is being read") from exc
 
     def delete_doc(self, doc_id: str, *, scope: Optional["Scope"] = None) -> int:
-        import shutil
-
         s = scope if scope is not None else _default_shared_scope()
         if self._is_single_doc():
             raise PermissionError("deletes not supported on single-doc deployments")
@@ -460,19 +613,89 @@ class LocalDocStore(DocStore):
         if bundle_root == scope_root or not bundle_root.is_relative_to(scope_root):
             _log_refused(bundle_root, scope_root)
             raise PermissionError(f"doc_id {doc_id!r} escapes scope root")
-        with _upload_lock(doc_id):
+        with self._alone(doc_id, s):
             if not bundle_root.is_dir():
                 return 0
             files = [p for p in bundle_root.rglob("*") if p.is_file()]
-            database = bundle_root / self.db_filename
-
-            def remove() -> None:
-                # The database first: when it can't be removed, the document stays whole.
-                database.unlink(missing_ok=True)
-                shutil.rmtree(bundle_root)
-
-            self._change_db_file(database, remove)
+            live = self._version_dir(self.at_version(doc_id, scope=s), s)
+            versions = [path for path in (bundle_root / VERSIONS_FOLDER).glob("*") if path.is_dir()]
+            # The databases first, that of the live version last: when one can't be removed, the live version stays
+            # whole. Then the manifests, which say that a version is there.
+            for folder in sorted({bundle_root, *versions}, key=lambda path: path == live):
+                self._remove_file(folder / self.db_filename)
+            for folder in versions:
+                self._remove_file(folder / "manifest.json")
+            shutil.rmtree(bundle_root)
             return len([p for p in files if p != bundle_root / UPLOAD_CLAIM_FILE] or files)
+
+    def _remove_file(self, path: Path) -> None:
+        def remove() -> None:
+            path.unlink(missing_ok=True)
+
+        if path.name == self.db_filename:
+            self._change_db_file(path, remove)
+        else:
+            _when_allowed(remove)
+
+    # ---------------- versions ----------------
+
+    def _read_root(self, doc_id: str, scope: "Scope") -> Root:
+        try:
+            folder = self._doc_dir(doc_id, scope)
+        except (FileNotFoundError, PermissionError):
+            return Root(None)
+        return self._root_in(folder)
+
+    @staticmethod
+    def _root_in(folder: Path) -> Root:
+        stored = _open_file(folder / "manifest.json")
+        if stored is None:
+            return Root(None)
+        if stored.size > MAX_MANIFEST_SIZE:
+            stored.close()
+            return Root(b"", stored.tag)
+        return Root(stored.read_all(), stored.tag)
+
+    def _write_root(self, doc_id: str, scope: "Scope", data: bytes, expected: Root) -> Root:
+        # The caller has the document alone, but a file may be placed in the folder without that.
+        if self._read_root(doc_id, scope).raw != expected.raw:
+            raise RootChangedError(doc_id)
+        part, _ = self._parts.create(lambda path: path.write_bytes(data))
+        self._move_in(part, self._upload_dir(doc_id, scope) / "manifest.json", False)
+        return Root(data)
+
+    def _open_manifest(self, doc_id: DocAtVersion, scope: "Scope") -> Optional[StoredFile]:
+        return _open_file(self._version_dir(doc_id, scope) / "manifest.json")
+
+    def _has_version(self, doc_id: DocAtVersion, scope: "Scope") -> bool:
+        try:
+            return _when_allowed((self._bundle_dir(doc_id, scope) / "manifest.json").is_file)
+        except (FileNotFoundError, PermissionError):
+            return False
+
+    def _stored_entries(self, doc_id: str, scope: "Scope", version: Optional[str] = None) -> Iterator[StoredEntry]:
+        folder = self._upload_dir(doc_id, scope)
+        for path in self._files_in(folder if version is None else folder / VERSIONS_FOLDER / version):
+            parts = path.relative_to(folder).parts
+            of_version = parts[0] == VERSIONS_FOLDER
+            if parts in ((UPLOAD_CLAIM_FILE,), ("manifest.json",)):
+                continue
+            if of_version and (len(parts) < 3 or not is_version_id(parts[1])):
+                continue
+            with suppress(FileNotFoundError):
+                found = path.stat()
+                rel_path = "/".join(parts[2:] if of_version else parts)
+                yield StoredEntry(parts[1] if of_version else "", rel_path, found.st_size, found.st_mtime)
+
+    def _remove_version(self, doc_id: str, scope: "Scope", version: str, rel_paths: list[str]) -> None:
+        folder = self._version_dir(DocAtVersion(doc_id, version), scope)
+        for rel_path in sorted(rel_paths, key=lambda rel: (rel != "manifest.json", rel != self.db_filename)):
+            self._remove_file(folder / rel_path)
+        for path, _, _ in os.walk(folder, topdown=False):
+            with suppress(OSError):
+                os.rmdir(path)  # fails for one that has other files
+        with suppress(OSError):
+            (self._upload_dir(doc_id, scope) / VERSIONS_FOLDER).rmdir()
 
     def get_bundle_manifest(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional["BundleManifest"]:
         s = scope if scope is not None else _default_shared_scope()
@@ -520,7 +743,7 @@ class LocalDocStore(DocStore):
         # `os.walk` passes over a folder that is deleted meanwhile; `rglob` of Python 3.10 raises an error.
         for path in sorted(Path(folder, name) for folder, _, names in os.walk(bundle) for name in names):
             rel = path.relative_to(bundle).as_posix()
-            if rel == UPLOAD_CLAIM_FILE:
+            if is_reserved_path(rel):
                 continue
             try:
                 if not path.is_file():
@@ -532,14 +755,9 @@ class LocalDocStore(DocStore):
             out.append(BundleFileEntry(rel_path=rel, size=size, content_type=ctype or ""))
         return out
 
-    def get_three_d_fea_artefact(
-        self,
-        doc_id: str,
-        key: str,
-        filename: str,
-        *,
-        scope: Optional["Scope"] = None,
-    ) -> Optional[bytes]:
+    def open_three_d_fea_artefact(
+        self, doc_id: str, key: str, filename: str, *, scope: Optional["Scope"] = None
+    ) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
         try:
             bundle = _resolve(self._bundle_dir(doc_id, s))
@@ -555,10 +773,11 @@ class LocalDocStore(DocStore):
         if not candidate.is_relative_to(artefact_root):
             _log_refused(candidate, artefact_root)
             return None
-        return _read_file(candidate)
+        return _open_file(candidate)
 
-    def get_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+    def open_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
+        doc_id = self.at_version(doc_id, scope=s)
         meta = self.get_three_d_meta(doc_id, key, scope=s)
         if meta is None or not isinstance(meta.metadata, dict):
             return None
@@ -577,29 +796,13 @@ class LocalDocStore(DocStore):
         if not candidate.is_relative_to(bundle):
             _log_refused(candidate, bundle)
             return None
-        if self._is_claim(bundle, candidate):
+        if self._is_reserved(bundle, candidate):
             return None
-        return _read_file(candidate)
+        return _open_file(candidate)
 
-    def get_static_manifest_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        return self._read_static(doc_id, "manifest.json", scope)
-
-    def get_static_section_bytes(self, doc_id: str, idx: int, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        if idx < 0:
-            return None
-        return self._read_static(doc_id, f"sections/{idx}.json", scope)
-
-    def get_static_plots_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        return self._read_static(doc_id, "plots.json", scope)
-
-    def get_static_tables_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        return self._read_static(doc_id, "tables.json", scope)
-
-    def get_static_file_bytes(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        try:
-            return self._read_static(doc_id, rel, scope)
-        except PermissionError:
-            return None
+    def open_static_file(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
+        path = self._static_path(doc_id, rel, scope)
+        return None if path is None else _open_file(path)
 
     def get_static_file_tag(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[str]:
         try:
@@ -609,10 +812,7 @@ class LocalDocStore(DocStore):
             return None
         return None if version is None else str(version)
 
-    def get_static_images_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
-        return self._read_static(doc_id, "images.json", scope)
-
-    def get_presets_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+    def open_presets(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
         s = scope if scope is not None else _default_shared_scope()
         try:
             bundle = self._bundle_dir(doc_id, s)
@@ -622,11 +822,7 @@ class LocalDocStore(DocStore):
         if not path.is_relative_to(bundle):
             _log_refused(path, bundle)
             raise PermissionError("presets path escapes bundle")
-        return _read_file(path)
-
-    def _read_static(self, doc_id: str, rel: str, scope: Optional["Scope"]) -> Optional[bytes]:
-        path = self._static_path(doc_id, rel, scope)
-        return None if path is None else _read_file(path)
+        return _open_file(path)
 
     def _static_path(self, doc_id: str, rel: str, scope: Optional["Scope"]) -> Optional[Path]:
         s = scope if scope is not None else _default_shared_scope()
@@ -640,32 +836,22 @@ class LocalDocStore(DocStore):
             raise PermissionError(f"static path escapes bundle: {rel!r}")
         return path if _when_allowed(path.is_file) else None
 
-    async def open_binary(
-        self,
-        doc_id: str,
-        key: str,
-        *,
-        scope: Optional["Scope"] = None,
-        chunk_size: int = 1024 * 1024,
-    ) -> AsyncIterator[bytes]:
+    def open_three_d(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> StoredFile:
         s = scope if scope is not None else _default_shared_scope()
+        doc_id = self.at_version(doc_id, scope=s)
+        meta = self.get_three_d_meta(doc_id, key, scope=s)
+        if meta is None:
+            raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
 
-        def _open():
-            meta = self.get_three_d_meta(doc_id, key, scope=s)
-            if meta is None:
-                raise KeyError(f"3D asset not found: doc_id={doc_id!r} key={key!r}")
-
-            bundle = self._bundle_dir(doc_id, s)
-            # `glb_path` is bundle-relative — enforce that here too.
-            full_path = _resolve(bundle / meta.glb_path)
-            if not full_path.is_relative_to(bundle):
-                _log_refused(full_path, bundle)
-                raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
-            if self._is_claim(bundle, full_path):
-                raise PermissionError(f"3D asset path is not a bundle file: {meta.glb_path!r}")
-            if not _when_allowed(full_path.exists):
-                raise FileNotFoundError(f"3D asset file missing on disk: {full_path}")
-            return _when_allowed(lambda: full_path.open("rb"))
-
-        fh = await asyncio.to_thread(_open)
-        return ThreadedChunks(lambda: fh.read(chunk_size), fh.close)
+        bundle = self._bundle_dir(doc_id, s)
+        # `glb_path` is bundle-relative — enforce that here too.
+        full_path = _resolve(bundle / meta.glb_path)
+        if not full_path.is_relative_to(bundle):
+            _log_refused(full_path, bundle)
+            raise PermissionError(f"3D asset path escapes bundle: {meta.glb_path!r}")
+        if self._is_reserved(bundle, full_path):
+            raise PermissionError(f"3D asset path is not a bundle file: {meta.glb_path!r}")
+        stored = _open_file(full_path)
+        if stored is None:
+            raise FileNotFoundError(f"3D asset file missing on disk: {full_path}")
+        return stored

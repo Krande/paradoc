@@ -16,17 +16,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import posixpath
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional, Sequence, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    AsyncIterator,
+    Callable,
+    Mapping,
+    Optional,
+    Sequence,
+    TypeVar,
+    Union,
+)
 
 from paradoc.db.models import PlotData, TableData, ThreeDData
 
 from .scope import Scope
+from .transfer import OpenFile, StagedFile, StagedInMemory, StoredFile
+from .versions import VERSIONS_FOLDER, DocAtVersion, VersionGoneError
 
 if TYPE_CHECKING:
     from .manifest import BundleManifest
@@ -83,6 +96,8 @@ def check_doc_id(doc_id: str) -> None:
     """Refuse a doc id that is not one plain path segment (empty, ``.``/``..``, or with a separator)."""
     if not doc_id or doc_id in (".", "..") or "/" in doc_id or "\\" in doc_id:
         raise PermissionError(f"doc_id {doc_id!r} is not a single path segment")
+    if _name_anywhere(doc_id) == VERSIONS_FOLDER:
+        raise PermissionError(f"doc_id {doc_id!r} is reserved")
 
 
 class ThreadedChunks:
@@ -123,11 +138,7 @@ UPLOAD_CLAIM_FILE = ".upload-claim.json"
 UPLOAD_CLAIM_TTL_S = 3600.0
 # What a claim is replaced with when an admin writes to the document: nobody's.
 _ENDED_CLAIM = b'{"owner": null}'
-# Held while a file of a shared document is stored and while a document is deleted, chosen by document id. Some
-# S3-compatible servers ignore the condition of an exclusive write; the lock still gives one winner there, but only
-# among the requests of this process.
-# Order: such a change takes this lock first and then waits for the reads of the document's database. So nothing that
-# reads from a database may take it.
+# For a store without locks of its own, chosen by document id.
 _upload_locks = tuple(threading.RLock() for _ in range(64))
 
 
@@ -135,13 +146,29 @@ def _upload_lock(doc_id: str) -> threading.RLock:
     return _upload_locks[hash(doc_id.casefold()) % len(_upload_locks)]
 
 
-def is_claim_path(rel_path: str) -> bool:
-    """Whether a bundle-relative path is the claim file, or below it, on any file system.
+def _name_anywhere(part: str) -> str:
+    """The one spelling for all names of a path segment that some file system takes for the same file.
 
     Some ignore case, trailing dots and spaces, or take a part after a colon as a stream of the file.
     """
+    return part.casefold().split(":")[0].rstrip(". ")
+
+
+def is_manifest_path(rel_path: str) -> bool:
+    """Whether a bundle-relative path is the ``manifest.json`` of the bundle, on any file system."""
+    return _name_anywhere(posixpath.normpath(rel_path.replace("\\", "/")).strip("/")) == "manifest.json"
+
+
+def is_claim_path(rel_path: str) -> bool:
+    """Whether a bundle-relative path is the claim file, or below it, on any file system."""
     parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
-    return bool(parts) and parts[0].casefold().split(":")[0].rstrip(". ") == UPLOAD_CLAIM_FILE
+    return bool(parts) and _name_anywhere(parts[0]) == UPLOAD_CLAIM_FILE
+
+
+def is_reserved_path(rel_path: str) -> bool:
+    """Whether a bundle-relative path is, or is below, what the store keeps beside the files of a bundle."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
+    return bool(parts) and _name_anywhere(parts[0]) in (UPLOAD_CLAIM_FILE, VERSIONS_FOLDER)
 
 
 class DocExistsError(Exception):
@@ -162,6 +189,45 @@ class DocStore(ABC):
     ``<root>/<scope.prefix()>/<doc_id>/...``. When no scope is passed,
     they default to ``Scope.shared()`` for backwards-compat.
     """
+
+    # Whether the store has the versions that `publish_version` makes live, see `versions.py`. One that has them takes
+    # a :class:`DocAtVersion` as the ``doc_id`` of every read, and of `stage_file` and the methods that store a file.
+    keeps_versions = False
+
+    def at_version(self, doc_id: str, *, scope: Optional["Scope"] = None) -> str:
+        """``doc_id`` at the version that is live now, so that several reads give files of one version.
+
+        One that names a version stays as it is. Raises :class:`VersionGoneError` when that can't be had.
+        """
+        if isinstance(doc_id, DocAtVersion):
+            raise VersionGoneError(f"this store has no versions of {str(doc_id)!r}")
+        return doc_id
+
+    def check_version(self, doc_id: str, *, scope: Optional["Scope"] = None) -> None:
+        """After a file was not found: raise :class:`VersionGoneError` if the reader's version itself is gone."""
+
+    def check_upload_version(self, doc_id: DocAtVersion, *, scope: "Scope") -> None:
+        """Raise :class:`PublishError` for a version that is live or was: it takes no files any more."""
+
+    def publish_version(
+        self, doc_id: str, version: str, files: Mapping[str, int], *, scope: "Scope", owner: Optional[str] = None
+    ) -> None:
+        """Make an uploaded version live, in one step for every reader, and remove what is no longer needed.
+
+        ``files`` has the size of every file by its path. Raises :class:`PublishError` when one is not there with that
+        size, or the version can't be made live otherwise. With ``owner``, a user who may only change a document
+        they are uploading, it raises :class:`DocExistsError` as :meth:`check_upload` does; without, it ends the claim
+        of the document's uploader. A repeated call does nothing.
+        """
+        raise NotImplementedError
+
+    def _alone(self, doc_id: str, scope: "Scope") -> AbstractContextManager[None]:
+        """Held while the document is changed. The thread that holds it may take it again.
+
+        Order: a change takes this first and then waits for the reads of the document's database. So nothing that
+        reads from a database may take it.
+        """
+        return _upload_lock(doc_id)
 
     @abstractmethod
     def list_doc_ids(self, scope: Optional["Scope"] = None) -> list[str]:
@@ -206,21 +272,34 @@ class DocStore(ABC):
         """
         raise NotImplementedError
 
+    def stage_file(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> StagedFile:
+        """Begin the upload of a file that is too large to hold in memory, without changing the doc.
+
+        What its ``finish()`` returns goes to :meth:`put_bundle_file` or a method that calls it. Whoever
+        stages a file calls its ``abort()`` in the end. Raises ``PermissionError`` for an id or path that no
+        file can be stored under. The default collects the file in memory; backends override.
+        """
+        self._upload_target(doc_id, rel_path, scope if scope is not None else _default_shared_scope())
+        return StagedInMemory()
+
+    def remove_abandoned_uploads(self) -> None:
+        """Remove what uploads of a server that was killed have left, if the store can tell."""
+
     def put_bundle_file(
         self,
         doc_id: str,
         rel_path: str,
-        data: bytes,
+        data: Union[bytes, StagedFile],
         *,
         scope: Optional["Scope"] = None,
     ) -> None:
-        """Write ``data`` to ``<bundle>/<rel_path>`` within the doc.
+        """Store ``data`` as ``<bundle>/<rel_path>`` within the doc, in one step for every reader.
 
-        Used by the upload route the ``paradoc publish`` CLI hits.
-        Implementations must reject path-traversal and overwrite-safe
-        the destination atomically when possible. The upload claim is not
-        a bundle file: writing it raises ``PermissionError``. Read-only
-        stores raise ``NotImplementedError``.
+        Used by the upload route the ``paradoc publish`` CLI hits. ``data`` is the content, or what the
+        ``finish()`` of a file from :meth:`stage_file` of the same doc and path returned. Implementations
+        must reject path-traversal. The upload claim is not a bundle file: writing it raises
+        ``PermissionError``. :class:`~paradoc.docstore.transfer.FileBusyError` says that the file is there
+        and can't be replaced now. Read-only stores raise ``NotImplementedError``.
         """
         raise NotImplementedError
 
@@ -264,7 +343,7 @@ class DocStore(ABC):
                 return None
             # A parallel request may have stored the claim and the first file since the look above, or be deleting
             # the document, claim first: look again when it is done.
-            with _upload_lock(doc_id):
+            with self._alone(doc_id, scope):
                 raw = self._read_upload_claim(doc_id, scope)
                 if raw is None:
                     if not self._has_files(doc_id, scope):
@@ -280,7 +359,14 @@ class DocStore(ABC):
         return raw
 
     def put_own_file(
-        self, doc_id: str, rel_path: str, data: bytes, owner: str, *, scope: "Scope", claim: Optional[bytes]
+        self,
+        doc_id: str,
+        rel_path: str,
+        data: Union[bytes, StagedFile],
+        owner: str,
+        *,
+        scope: "Scope",
+        claim: Optional[bytes],
     ) -> None:
         """Store a file of the doc ``owner`` is uploading; ``claim`` is what :meth:`check_upload` returned.
 
@@ -288,32 +374,96 @@ class DocStore(ABC):
         others get :class:`DocExistsError`, as does an upload whose claim has ended since the check. When the
         first file can't be stored, the id is free again.
         """
-        with _upload_lock(doc_id):
-            new = None
-            if claim is None:
-                # Look again: another request may have claimed the id since.
-                if self.check_upload(doc_id, rel_path, owner, scope=scope) is None:
-                    new = json.dumps({"owner": owner, "started_at": time.time()}).encode("utf-8")
-                    self._write_upload_claim(doc_id, new, scope, create=True)
-            elif self._read_upload_claim(doc_id, scope) != claim:
-                raise DocExistsError(doc_id)
+        with self._alone(doc_id, scope):
+            new = self._take_claim(doc_id, rel_path, owner, scope, claim)[1]
             try:
                 self.put_bundle_file(doc_id, rel_path, data, scope=scope)
             except Exception:
                 if new is not None:
-                    # The error to report is why the file was not stored, not that the storage fails here too.
-                    with suppress(Exception):
-                        if self._read_upload_claim(doc_id, scope) == new:
-                            self._undo_first_upload(doc_id, rel_path, scope)
+                    self._give_up_claim(doc_id, rel_path, scope, new)
                 raise
 
-    def put_file_ending_claim(self, doc_id: str, rel_path: str, data: bytes, *, scope: "Scope") -> None:
+    def _take_claim(
+        self, doc_id: str, rel_path: str, owner: str, scope: "Scope", claim: Optional[bytes]
+    ) -> tuple[bytes, Optional[bytes]]:
+        """The claim that ``owner`` has now, and again if it is a new one; ``claim`` is an earlier look's."""
+        if claim is None:
+            # Look again: another request may have claimed the id since.
+            claim = self.check_upload(doc_id, rel_path, owner, scope=scope)
+            if claim is None:
+                new = json.dumps({"owner": owner, "started_at": time.time()}).encode("utf-8")
+                self._write_upload_claim(doc_id, new, scope, create=True)
+                return new, new
+        elif self._read_upload_claim(doc_id, scope) != claim:
+            raise DocExistsError(doc_id)
+        return claim, None
+
+    def _give_up_claim(self, doc_id: str, rel_path: str, scope: "Scope", new: bytes) -> None:
+        """After the first file could not be stored."""
+        # The error to report is why the file was not stored, not that the storage fails here too.
+        with suppress(Exception):
+            if self._read_upload_claim(doc_id, scope) == new:
+                self._undo_first_upload(doc_id, rel_path, scope)
+
+    def put_file_ending_claim(
+        self, doc_id: str, rel_path: str, data: Union[bytes, StagedFile], *, scope: "Scope"
+    ) -> None:
         """Store a file as :meth:`put_bundle_file` does, after ending the claim of the doc's uploader, if any."""
         self._upload_target(doc_id, rel_path, scope)
-        with _upload_lock(doc_id):
-            if self._read_upload_claim(doc_id, scope) not in (None, _ENDED_CLAIM):
-                self._write_upload_claim(doc_id, _ENDED_CLAIM, scope, create=False)
+        with self._alone(doc_id, scope):
+            self._end_claim(doc_id, scope)
             self.put_bundle_file(doc_id, rel_path, data, scope=scope)
+
+    def _end_claim(self, doc_id: str, scope: "Scope") -> bool:
+        """End the claim of the doc's uploader; False when there is none."""
+        if self._read_upload_claim(doc_id, scope) in (None, _ENDED_CLAIM):
+            return False
+        self._write_upload_claim(doc_id, _ENDED_CLAIM, scope, create=False)
+        return True
+
+    # What the server sends goes through the `open_*` methods, so that a large file is not held in memory. Their
+    # defaults read it whole, for a store that has only the `get_*_bytes` methods. `FileStore` is the reverse.
+
+    def open_file(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
+        """Open what :meth:`get_file_bytes` returns; None when the file is missing."""
+        return OpenFile.of_bytes(self.get_file_bytes(doc_id, rel_path, scope=scope))
+
+    def open_three_d_fea_artefact(
+        self, doc_id: str, key: str, filename: str, *, scope: Optional["Scope"] = None
+    ) -> Optional[StoredFile]:
+        """Open what :meth:`get_three_d_fea_artefact` returns; None when the file is missing."""
+        return OpenFile.of_bytes(self.get_three_d_fea_artefact(doc_id, key, filename, scope=scope))
+
+    def open_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
+        """Open what :meth:`get_three_d_poster` returns; None when there is no poster."""
+        return OpenFile.of_bytes(self.get_three_d_poster(doc_id, key, scope=scope))
+
+    def open_static_file(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
+        """Open what :meth:`get_static_file_bytes` returns; None when the file is missing.
+
+        A path that leads outside may raise ``PermissionError`` here. The files that have a method of their own
+        come from that one first: a store may have no other.
+        """
+        section = re.fullmatch(r"sections/(0|[1-9][0-9]*)\.json", rel)
+        if section is not None:
+            data = self.get_static_section_bytes(doc_id, int(section[1]), scope=scope)
+        elif rel == "manifest.json":
+            data = self.get_static_manifest_bytes(doc_id, scope=scope)
+        elif rel == "plots.json":
+            data = self.get_static_plots_bytes(doc_id, scope=scope)
+        elif rel == "tables.json":
+            data = self.get_static_tables_bytes(doc_id, scope=scope)
+        elif rel == "images.json":
+            data = self.get_static_images_bytes(doc_id, scope=scope)
+        else:
+            data = None
+        if data is None:
+            data = self.get_static_file_bytes(doc_id, rel, scope=scope)
+        return OpenFile.of_bytes(data)
+
+    def open_presets(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
+        """Open what :meth:`get_presets_bytes` returns; None when the file is missing."""
+        return OpenFile.of_bytes(self.get_presets_bytes(doc_id, scope=scope))
 
     def get_file_bytes(
         self,
@@ -368,6 +518,13 @@ class DocStore(ABC):
     def get_three_d_meta(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[ThreeDData]: ...
 
     @abstractmethod
+    def open_three_d(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> StoredFile:
+        """Open the binary payload (currently glb) of a 3D asset.
+
+        A missing asset raises ``KeyError`` or ``FileNotFoundError``, a path that leads outside the bundle
+        ``PermissionError``.
+        """
+
     async def open_binary(
         self,
         doc_id: str,
@@ -376,13 +533,14 @@ class DocStore(ABC):
         scope: Optional["Scope"] = None,
         chunk_size: int = 1024 * 1024,
     ) -> AsyncIterator[bytes]:
-        """Open the binary payload (currently glb) and return its chunks of `chunk_size` bytes.
+        """:meth:`open_three_d` for the event loop: the chunks of `chunk_size` bytes, read in worker threads.
 
         The default size keeps the cost of one thread switch per chunk small beside the reading itself.
-        Awaited on the event loop, so implementations must not block it (see :class:`ThreadedChunks`).
-        A missing asset raises ``KeyError`` or ``FileNotFoundError`` here, not at the first chunk. The
-        result has ``aclose()``, as an async generator has; a caller that stops early must await it.
+        A missing asset raises its error here, not at the first chunk. The result has ``aclose()``, as an
+        async generator has; a caller that stops early must await it.
         """
+        stored = await asyncio.to_thread(self.open_three_d, doc_id, key, scope=scope)
+        return ThreadedChunks(lambda: stored.piece(chunk_size), stored.close)
 
     def get_three_d_fea_artefact(
         self,
@@ -472,3 +630,50 @@ class DocStore(ABC):
         aren't enough; the viewer needs `distance`, `target`, etc.).
         """
         return None
+
+
+def _content(stored: Optional[StoredFile]) -> Optional[bytes]:
+    return None if stored is None else stored.read_all()
+
+
+class FileStore(DocStore):
+    """A store that opens its files: whoever wants the content at once gets it from the `open_*` methods."""
+
+    @abstractmethod
+    def open_static_file(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[StoredFile]:
+        """As in :class:`DocStore`, whose default would call the methods below, and they this one."""
+
+    def get_file_bytes(self, doc_id: str, rel_path: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_file(doc_id, rel_path, scope=scope))
+
+    def get_three_d_fea_artefact(
+        self, doc_id: str, key: str, filename: str, *, scope: Optional["Scope"] = None
+    ) -> Optional[bytes]:
+        return _content(self.open_three_d_fea_artefact(doc_id, key, filename, scope=scope))
+
+    def get_three_d_poster(self, doc_id: str, key: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_three_d_poster(doc_id, key, scope=scope))
+
+    def get_presets_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_presets(doc_id, scope=scope))
+
+    def get_static_file_bytes(self, doc_id: str, rel: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        try:
+            return _content(self.open_static_file(doc_id, rel, scope=scope))
+        except PermissionError:
+            return None
+
+    def get_static_manifest_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_static_file(doc_id, "manifest.json", scope=scope))
+
+    def get_static_section_bytes(self, doc_id: str, idx: int, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return None if idx < 0 else _content(self.open_static_file(doc_id, f"sections/{idx}.json", scope=scope))
+
+    def get_static_plots_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_static_file(doc_id, "plots.json", scope=scope))
+
+    def get_static_tables_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_static_file(doc_id, "tables.json", scope=scope))
+
+    def get_static_images_bytes(self, doc_id: str, *, scope: Optional["Scope"] = None) -> Optional[bytes]:
+        return _content(self.open_static_file(doc_id, "images.json", scope=scope))
