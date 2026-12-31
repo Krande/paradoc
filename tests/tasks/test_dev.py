@@ -857,7 +857,9 @@ def test_an_edit_during_a_build_is_shown_also_when_a_task_writes(tmp_path: Path,
 
 
 def test_the_same_files_changed_during_builds_start_two_more(caplog):
-    files = {Path("/a"): 1, Path("/r"): 1}
+    # Without a separator, so that the message has the same names on every system.
+    written, edited = "written_by_a_task.txt", "edited_by_hand.txt"
+    files = {Path(written): 1, Path(edited): 1}
     changes = dev._Changes(lambda: dict(files))
 
     def build(*names):
@@ -867,14 +869,14 @@ def test_the_same_files_changed_during_builds_start_two_more(caplog):
         return changes.build_ended(set(), ())
 
     assert not build() and not changes.need_a_build()
-    assert build("/r") and changes.need_a_build()
-    assert build("/r") and changes.need_a_build()
-    assert build("/r", "/a") and changes.need_a_build()  # another file: it counts from the start
-    assert build("/r") and changes.need_a_build()
-    assert build("/r") and not changes.need_a_build()
-    assert "/r" in caplog.text and "/a" not in caplog.text
+    assert build(written) and changes.need_a_build()
+    assert build(written) and changes.need_a_build()
+    assert build(written, edited) and changes.need_a_build()  # another file: it counts from the start
+    assert build(written) and changes.need_a_build()
+    assert build(written) and not changes.need_a_build()
+    assert written in caplog.text and edited not in caplog.text
     assert not changes.need_a_build() and caplog.text.count("not building again") == 1
-    files[Path("/r")] += 1  # after the build
+    files[Path(written)] += 1  # after the build
     assert changes.need_a_build()
 
 
