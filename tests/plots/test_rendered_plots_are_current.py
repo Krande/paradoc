@@ -77,7 +77,7 @@ def test_a_changed_plot_is_rendered_again_whatever_its_time(tmp_path, rendered, 
     _store(one, "green", updated_at)
     one.get_ast()
     assert _pixel(one) == GREEN
-    assert len(_cached(one)) == 1  # the picture no longer used is gone
+    assert len(_cached(one)) == 2  # the picture no longer used stays for a while
 
 
 def test_a_changed_plot_is_rendered_again_by_the_browser(tmp_path):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -42,8 +43,15 @@ from .db.plot_renderer import PlotRenderer
 from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
-from .own_output import OwnOutput, default_work_dir
+from .own_output import PLOT_CACHE, PLOT_PICTURES, OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
+from .plot_cache import (
+    drawn_by,
+    is_whole_png,
+    loads_from_outside,
+    note_use,
+    remove_unused,
+)
 from .plot_drawing import draw
 from .substitution.legacy import (
     LegacyReference,
@@ -327,6 +335,7 @@ class OneDoc:
 
         # The pictures the current build has rendered or found valid, by _plot_id. See _plot_png.
         self._build_plots: Dict[str, pathlib.Path] = {}
+        self._plots_drawn_by: Optional[tuple[Optional[str]]] = None  # (plot_cache.drawn_by(),), once per build
 
         # The source files the current preparation has copied, with their time and size. See _copy_source_files.
         self._copied_files: Dict[pathlib.Path, tuple[int, int]] = {}
@@ -931,7 +940,12 @@ class OneDoc:
 
     @property
     def _plot_cache_dir(self) -> pathlib.Path:
-        return self.work_dir / ".paradoc_cache" / "rendered_plots"
+        return self.work_dir / PLOT_CACHE / PLOT_PICTURES
+
+    @property
+    def _last_plots_file(self) -> pathlib.Path:
+        """The names of the pictures the last build used. Cleared when the source database changes."""
+        return self.work_dir / PLOT_CACHE / "last_plots.json"
 
     @staticmethod
     def _plot_id(plot_data, width: int, height: int) -> str:
@@ -944,64 +958,100 @@ class OneDoc:
         """The cache file of a plot's picture, and the figure to render into it: None when the file is valid.
 
         The file is named by a hash of the finished figure, so by everything that decides the picture (data,
-        template, how the figure is made), and of the plotly version and its export defaults. A custom
-        function's picture is reused only within the build that rendered it.
+        template, how the figure is made), and of what draws it: the versions of plotly, its export defaults,
+        kaleido and the browser, and the fonts. Where that doesn't tell all, only a picture the last build used is
+        reused. A custom function's picture is reused only within the build that rendered it.
         """
         import plotly
 
-        cached = self._build_plots.get(self._plot_id(plot_data, width, height))
+        plot_id = self._plot_id(plot_data, width, height)
+        cached = self._build_plots.get(plot_id)
         if cached is not None and cached.is_file():
             return cached, None
 
-        fig = self.plot_renderer._create_figure(plot_data)
+        if self._plots_drawn_by is None:
+            self._plots_drawn_by = (drawn_by(),)
+        (drawer,) = self._plots_drawn_by
+
+        # Of a copy: making a figure changes the data it is made from, and so the plot's _plot_id.
+        own = plot_data.model_copy(update={"data": copy.deepcopy(plot_data.data)})
+        fig = self.plot_renderer._create_figure(own)
         fig.update_layout(width=width, height=height)
-        decides = [fig.to_json(), plotly.__version__, repr(vars(plotly.io.defaults))]
+        text = fig.to_json()
+        decides = [text, plotly.__version__, repr(vars(plotly.io.defaults)), drawer or ""]
         digest = hashlib.sha256("\n".join(decides).encode("utf-8")).hexdigest()[:16]
         png = self._plot_cache_dir / f"{plot_data.key}_{width}x{height}_{digest}.png"
-        if plot_data.plot_type != "custom" and png.is_file():
-            self._build_plots[self._plot_id(plot_data, width, height)] = png
-            return png, None
-        return png, fig
+        if plot_data.plot_type == "custom" or not png.is_file():
+            return png, fig
+        if (drawer is None or loads_from_outside(fig, text)) and png.name not in self._last_plots():
+            return png, fig
+        note_use(png)  # before it is read: from here on no other build deletes it
+        if not is_whole_png(png):
+            return png, fig
+        self._build_plots[plot_id] = png
+        return png, None
+
+    def _last_plots(self) -> list:
+        try:
+            names = json.loads(self._last_plots_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return names if isinstance(names, list) else []
 
     def _render_plots(self, plots: list[tuple], batch: bool = True) -> None:
         """Render ``(plot_data, width, height, png, fig)`` entries into their cache files.
 
         Rendered in a temporary directory and moved when complete: an interrupted render leaves no cache file.
+        The finished pictures are kept when others fail, which raises.
         """
         import plotly.io as pio
 
         with tempfile.TemporaryDirectory(dir=self._plot_cache_dir) as tmp:
             files = [str(pathlib.Path(tmp) / f"{i}.png") for i in range(len(plots))]
-            _, widths, heights, _, figs = map(list, zip(*plots))
+            entries = list(zip(plots, files))
 
             # kaleido 1.x ignores the layout size on export: pass it explicitly as well.
-            if batch:
-                sizes = {"width": widths, "height": heights}
-                try:
-                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
-                except Exception:
-                    # Fallback to ensure chrome is installed
-                    from plotly.io._kaleido import get_chrome
+            def draw_batch(batch_entries: list[tuple]) -> None:
+                batch_plots, batch_files = map(list, zip(*batch_entries))
+                _, widths, heights, _, figs = map(list, zip(*batch_plots))
+                draw(pio.write_images, fig=figs, file=batch_files, format="png", width=widths, height=heights)
 
-                    get_chrome()
-                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
-            else:
-                for fig, file, width, height in zip(figs, files, widths, heights):
-                    draw(fig.write_image, file, format="png", width=width, height=height)
-            for (plot_data, width, height, png, _), file in zip(plots, files):
+            error = None
+            try:
+                if batch:
+                    try:
+                        draw_batch(entries)
+                    except Exception:
+                        # Fallback to ensure chrome is installed
+                        from plotly.io._kaleido import get_chrome
+
+                        get_chrome()
+                        if left := [entry for entry in entries if not is_whole_png(entry[1])]:
+                            draw_batch(left)
+                else:
+                    for (_, width, height, _, fig), file in entries:
+                        draw(fig.write_image, file, format="png", width=width, height=height)
+            except Exception as e:
+                error = e
+
+            missing = []
+            for (plot_data, width, height, png, _), file in entries:
+                if not is_whole_png(file):
+                    missing.append(plot_data.key)
+                    continue
                 os.replace(file, png)
                 self._build_plots[self._plot_id(plot_data, width, height)] = png
                 logger.info(f'Rendered and cached plot "{plot_data.key}" ({width}x{height})')
+            if error is not None:
+                raise error
+            if missing:  # kaleido leaves out what it can't draw in a batch, without an error
+                raise RuntimeError(f"no picture was made of: {', '.join(missing)}")
 
     def _remove_unused_plots(self) -> None:
-        """Delete the cached pictures (and the .timestamp files of earlier versions) this build does not use."""
+        """Note the pictures this build uses, and delete others that are too old or too many."""
         used = set(self._build_plots.values())
-        for file in list(self._plot_cache_dir.iterdir()):
-            if file.suffix in (".png", ".timestamp") and file not in used:
-                try:
-                    file.unlink(missing_ok=True)
-                except OSError as e:  # e.g. open in a viewer on Windows; never used again either way
-                    logger.debug(f'Could not remove "{file}": {e}')
+        self._last_plots_file.write_text(json.dumps(sorted(png.name for png in used)), encoding="utf-8")
+        remove_unused(self._plot_cache_dir, used)
 
     def _get_plot_markdown_from_db(self, full_reference: str, key_clean: str, mdf, commented: bool = False) -> str:
         """
@@ -1167,7 +1217,9 @@ class OneDoc:
         except Exception as e:
             logger.error(f"Batch rendering failed: {e}")
             logger.info("Falling back to individual plot rendering")
-            for plot in plots_to_render.values():
+            for plot_id, plot in plots_to_render.items():
+                if plot_id in self._build_plots:
+                    continue  # drawn in the batch
                 try:
                     self._render_plots([plot], batch=False)
                 except Exception as e_individual:
@@ -1187,6 +1239,7 @@ class OneDoc:
         """
         logger.info("Performing variable substitution")
         self._build_plots.clear()
+        self._plots_drawn_by = None
         self._filter_registry.clear_cache()
         self._plot_cache_dir.mkdir(parents=True, exist_ok=True)
 

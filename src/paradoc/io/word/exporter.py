@@ -25,6 +25,7 @@ from .utils import (
     get_from_doc_by_index,
     iter_block_items,
     request_field_update_on_open,
+    set_field_update_on_open,
 )
 
 
@@ -348,17 +349,23 @@ class WordExporter:
             from paradoc.io.word.compose.properties import CustomProperties
 
             CustomProperties(composer.doc).set_properties(self.document_properties)
+
+        # Nothing has evaluated the SEQ / REF / TOC fields, so every caption still reads its placeholder
+        # ("Table 1.1") and the TOC is empty. Unless Word does it here, ask it to update them on open.
+        # Set before the only save: opening and saving a file with large images again takes as long as saving it.
+        names = [part.partname for part in composer.doc.part.package.iter_parts()]
+        # Of parts with the same name, which make a file invalid, opening and saving it again leaves one.
+        save_once = not self.enable_word_com_automation and len(names) == len(set(names))
+        if save_once:
+            set_field_update_on_open(composer.doc)
         print(f'Saving Composed Document to "{dest_file}"')
         composer.save(dest_file)
+        if save_once:
+            return
 
         # Only attempt Word COM automation if explicitly enabled
         # This is disabled by default to avoid fatal COM errors in test/CI environments
-        updated = False
-        if self.enable_word_com_automation:
-            updated = docx_update(str(dest_file))
-        if not updated:
-            # Nothing has evaluated the SEQ / REF / TOC fields, so every caption still reads its
-            # placeholder ("Table 1.1") and the TOC is empty. Ask Word to update them on open.
+        if not (self.enable_word_com_automation and docx_update(str(dest_file))):
             request_field_update_on_open(dest_file)
 
     def format_tables(self, composer_doc: Document, is_appendix, reference_helper=None):
