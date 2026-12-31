@@ -537,6 +537,10 @@ class _Bookmarks:
         for start in document.element.body.iter(qn("w:bookmarkStart")):
             self._starts.setdefault(start.get(qn("w:name")), start)
             self._next_id = max(self._next_id, int(start.get(qn("w:id"))) + 1)
+        for rel in document.part.rels.values():
+            if rel.reltype == RT.FOOTNOTES:  # an id counts for the whole file
+                for start in parse_xml(rel.target_part.blob).iter(qn("w:bookmarkStart")):
+                    self._next_id = max(self._next_id, int(start.get(qn("w:id"))) + 1)
         self._headings: dict[str, Any] = {}
         for instruction in list(document.element.body.iter(qn("w:instrText"))):
             keyword, _, label = (instruction.text or "").strip().partition(" ")
