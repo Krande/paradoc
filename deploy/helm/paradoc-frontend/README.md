@@ -58,7 +58,8 @@ yet, and then asks the server to make it live. Until then, and when it breaks of
 - Each version is a folder in the document, `.versions/<id>/`, on the volume and in the bucket alike. The
   document's own `manifest.json` names the live one. It is the one file that a publish replaces.
 - A reader who asks with `?version=<id>`, the id from the `X-Paradoc-Version` header of the document's manifest, gets
-  that version until it is removed, and then the status 410. Without it, the answer is from the live version.
+  that version until it is removed, and then the status 410. Without it, the answer is from the live version. The web
+  reader does so: an open page stays on the version it opened, and offers to load the live one when its own is gone.
 - **A replaced version stays for 24 hours**, and so does an upload that was never finished, after its last file. The
   next publish of that document after this time removes them, so plan space for the versions of a day. A bucket needs
   no lifecycle rule for them, and must not have one: it can't tell which version is live.

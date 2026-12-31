@@ -2,8 +2,8 @@ import React from 'react'
 import type { Plain, Para, Header, BulletList, OrderedList, CodeBlock, BlockQuote, RawBlock, PandocInline } from './types'
 import type { HeadingNumbering } from './headingNumbers'
 import { attrs } from './utils'
-import { isHtmlFormat, safeHtml } from './safeHtml'
-import { renderInlines } from './inlineRenderers'
+import { isHtmlFormat } from './safeHtml'
+import { RawHtml, renderInlines } from './inlineRenderers'
 import { PlotRenderer } from '../components/PlotRenderer'
 import { TableRenderer } from '../components/TableRenderer'
 import { useDocId } from './context'
@@ -130,5 +130,5 @@ export function renderHorizontalRule(key?: React.Key, sourceInfo?: { source_file
 export function renderRawBlock(b: RawBlock, key?: React.Key, sourceInfo?: { source_file?: string; source_dir?: string }): React.ReactElement | null {
   const [format, html] = b.c
   if (!isHtmlFormat(format)) return null
-    return <SourceBadge key={key} sourceInfo={sourceInfo}><div dangerouslySetInnerHTML={{ __html: safeHtml(html) }} /></SourceBadge>
+    return <SourceBadge key={key} sourceInfo={sourceInfo}><RawHtml as="div" html={html} /></SourceBadge>
 }

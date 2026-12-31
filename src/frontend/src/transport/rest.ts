@@ -4,10 +4,10 @@
 // frontend does not know S3 exists — the server abstracts it via the
 // REST API mirroring `DocStore`.
 
-import { dbGet, dbPut } from '../sections/store'
+import { dbGet, storeModel } from '../sections/store'
 import type { PlotData, TableData } from '../sections/store'
-import { authedFetch } from '../services/auth/oidc'
-import { docApiPath } from './docScope'
+import { docFetch } from './docFetch'
+import { docApiPath, getDocVersion } from './docScope'
 import type {
   AssetTransport,
   BinaryFetchProgress,
@@ -30,21 +30,21 @@ export class RESTTransport implements AssetTransport {
   }
 
   async getTableData(docId: string, key: string): Promise<TableData | undefined> {
-    const res = await authedFetch(this.url(docApiPath(docId, `/tables/${encodeURIComponent(key)}`)))
+    const res = await docFetch(this.url(docApiPath(docId, `/tables/${encodeURIComponent(key)}`)))
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`table fetch failed: ${res.status}`)
     return (await res.json()) as TableData
   }
 
   async getPlotData(docId: string, key: string): Promise<PlotData | undefined> {
-    const res = await authedFetch(this.url(docApiPath(docId, `/plots/${encodeURIComponent(key)}`)))
+    const res = await docFetch(this.url(docApiPath(docId, `/plots/${encodeURIComponent(key)}`)))
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`plot fetch failed: ${res.status}`)
     return (await res.json()) as PlotData
   }
 
   async getThreeDMeta(docId: string, key: string): Promise<ThreeDMeta | undefined> {
-    const res = await authedFetch(this.url(docApiPath(docId, `/3d/${encodeURIComponent(key)}/meta`)))
+    const res = await docFetch(this.url(docApiPath(docId, `/3d/${encodeURIComponent(key)}/meta`)))
     if (res.status === 404) return undefined
     if (!res.ok) throw new Error(`3d meta fetch failed: ${res.status}`)
     const body = await res.json()
@@ -102,7 +102,7 @@ export class RESTTransport implements AssetTransport {
   ): Promise<ThreeDPayload> {
     const requestId = `rest_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const onProgress = options?.onProgress
-    const cacheKey = `${docId}:${key}`
+    const version = getDocVersion(docId)
 
     let knownSha = options?.sha256Hint
     if (!knownSha) {
@@ -126,7 +126,7 @@ export class RESTTransport implements AssetTransport {
       : undefined
     if (knownSha && cachedBlob) headers['If-None-Match'] = `"${knownSha}"`
 
-    const res = await authedFetch(url, { headers })
+    const res = await docFetch(url, { headers })
 
     if (res.status === 304) {
       // We only sent the header when cachedBlob was present, so this
@@ -135,6 +135,7 @@ export class RESTTransport implements AssetTransport {
       if (!cachedBlob || !meta) {
         throw new Error('server reported cache hit but local cache is missing')
       }
+      await storeModel(docId, key, version, { ...meta, sha256: knownSha! })
       return { ...meta, bytes: new Uint8Array(cachedBlob) }
     }
 
@@ -158,8 +159,7 @@ export class RESTTransport implements AssetTransport {
         sha256,
         size: bytes.byteLength,
       }
-      await dbPut('three_d_blob' as any, sha256, ab)
-      await dbPut('three_d_meta' as any, cacheKey, out)
+      if (sha256) await storeModel(docId, key, version, { ...out, sha256 }, ab)
       return { ...out, bytes }
     }
 
@@ -191,8 +191,7 @@ export class RESTTransport implements AssetTransport {
       sha256,
       size: received,
     }
-    await dbPut('three_d_blob' as any, sha256 || cacheKey, merged.buffer)
-    await dbPut('three_d_meta' as any, cacheKey, out)
+    if (sha256) await storeModel(docId, key, version, { ...out, sha256 }, merged.buffer)
     window.dispatchEvent(
       new CustomEvent('paradoc:3d-data-stored', { detail: { docId, key, sha256 } }),
     )

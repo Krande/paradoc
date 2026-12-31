@@ -171,16 +171,23 @@ function attributeValue(tag: string, name: string, value: string): string | unde
 
 type Purifier = Pick<typeof DOMPurify, 'sanitize' | 'addHook'>
 
-/** A filter for raw HTML on the given DOMPurify; the reader's own is `safeHtml`. */
-export function createHtmlFilter(purifier: Purifier): (html: string) => string {
+const same = (url: string) => url
+
+/**
+ * A filter for raw HTML on the given DOMPurify; the reader's own is `safeHtml`. Each address that stays goes
+ * through `address`.
+ */
+export function createHtmlFilter(purifier: Purifier): (html: string, address?: (url: string) => string) => string {
+  let current = same
   purifier.addHook('uponSanitizeAttribute', (node, data) => {
     if (!data.keepAttr) return
     const value = attributeValue(node.nodeName.toLowerCase(), data.attrName, data.attrValue)
     if (value === undefined) data.keepAttr = false
-    else data.attrValue = value
+    else data.attrValue = ['href', 'xlink:href', 'src', 'poster'].includes(data.attrName) ? current(value) : value
   })
-  return (html) =>
-    purifier.sanitize(html, {
+  return (html, address = same) => {
+    current = address
+    return purifier.sanitize(html, {
       ALLOWED_TAGS: [...HTML_TAGS, ...SVG_TAGS, '#text'],
       ALLOWED_ATTR: [...HTML_ATTRS, ...SVG_ATTRS],
       ALLOW_DATA_ATTR: true,
@@ -190,14 +197,15 @@ export function createHtmlFilter(purifier: Purifier): (html: string) => string {
       // keeps out the ones that matter.
       SANITIZE_DOM: false,
     })
+  }
 }
 
-let filter: ((html: string) => string) | undefined
+let filter: ReturnType<typeof createHtmlFilter> | undefined
 
 /** Raw HTML of a document with only the listed tags, attributes and addresses. */
-export function safeHtml(html: string): string {
+export function safeHtml(html: string, address?: (url: string) => string): string {
   filter ??= createHtmlFilter(DOMPurify)
-  return filter(html)
+  return filter(html, address)
 }
 
 /** Whether raw content of this format is for the web page. Others (LaTeX, OpenXML, ...) are for other exports. */

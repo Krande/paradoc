@@ -277,6 +277,8 @@ def test_a_publish_is_live_after_its_last_request_and_not_before(servers, bundle
     assert _seen(client) == {"2"}
     assert client.get("manifest").headers[VERSION] == upload
     assert client.get("manifest", first).headers[VERSION] == first
+    # A page from another origin can read it, too.
+    assert client.get("manifest").headers["Access-Control-Expose-Headers"] == VERSION
     assert _seen(client, first) == {"1"}
 
 

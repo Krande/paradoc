@@ -459,7 +459,9 @@ def create_app(
     def _get_manifest(doc_id: str, scope: Scope):
         doc_id = doc_store.at_version(doc_id, scope=scope)
         version = doc_id.version if isinstance(doc_id, DocAtVersion) else ""
-        response = _static_json(doc_id, "manifest.json", scope, {VERSION_HEADER: version} if version else None)
+        # The second one lets a page from another origin read the first.
+        headers = {VERSION_HEADER: version, "Access-Control-Expose-Headers": VERSION_HEADER} if version else None
+        response = _static_json(doc_id, "manifest.json", scope, headers)
         if response is None:
             raise _missing(doc_id, scope, "manifest not found")
         return response

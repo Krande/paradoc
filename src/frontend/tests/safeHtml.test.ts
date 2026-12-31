@@ -147,3 +147,12 @@ describe('attributes of Pandoc elements', () => {
 it('only HTML formats are for the page', () => {
   assert.deepEqual(['html', 'html4', 'html5', 'tex', 'latex', 'openxml', 'HTML', ''].filter(isHtmlFormat), ['html', 'html4', 'html5'])
 })
+
+describe('the addresses that stay', () => {
+  it('go through the function given for them, in this call only', () => {
+    const html = '<a href="/x" title="/x">l</a><img src="/y"><a href="javascript:alert(1)">n</a>'
+    const marked = '<a href="/x!" title="/x">l</a><img src="/y!"><a>n</a>'
+    assert.equal(filter(html, (url) => `${url}!`), marked)
+    assert.equal(filter(html), marked.replaceAll('!', ''))
+  })
+})

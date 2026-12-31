@@ -4,6 +4,8 @@ import type { DocManifest, SectionBundle, Header } from '../ast/types'
 import { renderBlock, renderBlocks, RenderWithDocId } from '../ast/render'
 import { firstNoteNumbers, notesOf } from '../ast/notes'
 import { NoteList, NotesProvider } from '../ast/noteRenderers'
+import { useVersionGone } from '../transport/docFetch'
+import { VersionGoneText } from '../ast/inlineRenderers'
 import { predictivePrefetch } from '../sections/store'
 import { contentSections } from '../ast/contentSections'
 import { calculateHeadingNumbers } from '../ast/headingNumbers'
@@ -63,6 +65,9 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
     headings.forEach((el) => obs.observe(el))
     return () => obs.disconnect()
   }, [items])
+
+  // A chapter without content won't come any more once the open version is gone.
+  const versionGone = useVersionGone(docId)
 
   // Page view: sheets per section, numbered straight through the document.
   const pageView = usePageViewStore((s) => s.enabled)
@@ -284,6 +289,8 @@ export function VirtualReader({ docId, manifest, sections }: Props) {
               <NotesProvider sectionId={s.id} blocks={bundle.doc.blocks} first={firstNotes[i]}>
                 <Section blockKey={s.id} bundle={bundle} headingNumbers={headingNumbers} />
               </NotesProvider>
+            ) : versionGone ? (
+              <VersionGoneText what={s.title} />
             ) : (
               <Skeleton title={s.title} />
             )
