@@ -3,7 +3,8 @@
 Discovery convention (Q6 of the design discussion):
 
 - If `paradoc.toml` has `[tasks] modules = ["pkg.module", ...]` we import
-  each in order.
+  each in order. They have to be importable, as in any Python program, and
+  a `tasks.py` beside them is not loaded.
 - Otherwise, if `<doc_root>/tasks.py` exists, we import it via a path
   loader (no requirement that it sit on `sys.path`).
 
@@ -25,6 +26,9 @@ from pathlib import Path
 
 from .models import TaskFn
 from .registry import TaskRegistry, get_default_registry
+
+# Made-up module name -> the file it was loaded from. No other process can import it by that name.
+_path_modules: dict[str, Path] = {}
 
 
 def discover_tasks(
@@ -61,10 +65,17 @@ def _load_path_module(path: Path, *, name: str):
         raise ImportError(f"could not load task module from {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
+    _path_modules[name] = path.absolute()
     # Not from a .pyc: that one counts as current for an edit of the same size within the same second.
     source = spec.loader.get_data(str(path))
     exec(spec.loader.source_to_code(source, str(path)), module.__dict__)
     return module
+
+
+def path_modules() -> dict[str, Path]:
+    """The modules this process loaded by their path, with that path: another process has to do the same
+    before it can unpickle their tasks and classes."""
+    return dict(_path_modules)
 
 
 def _collect_module_tasks(module, registry: TaskRegistry) -> None:

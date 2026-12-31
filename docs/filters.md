@@ -34,6 +34,12 @@ this in `paradoc.toml`:
 modules = ["my_project.filters", "my_project.more_filters"]
 ```
 
+The modules have to be importable (installed, or in a folder of `PYTHONPATH`), and no `filters.py` is loaded then.
+
+`<doc_root>` is the folder of `paradoc.toml`. When the markdown is in another one, as in
+`OneDoc("doc/report", doc_root="doc")`, `OneDoc` also loads a `filters.py` beside the markdown. That one wins where
+both have a filter of the same name.
+
 Every module-level `Filter` instance is registered. We do not auto-
 register `Filter` *classes* — only instances. This forces the named-
 instance pattern so multiple analyses (e.g. `eig_main` and `eig_alt`)
