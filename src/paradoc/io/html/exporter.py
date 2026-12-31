@@ -167,6 +167,7 @@ class HTMLExporter:
 
         styled_html = f"""<html>
         <head>
+        <meta charset=\"utf-8\">
         <meta name=\"data-appendix-start\" content=\"{app_head_text}\">
         <link rel=\"stylesheet\" type=\"text/css\" href=\"style.css\">
         <script type=\"text/javascript\" async
