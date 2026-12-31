@@ -1,7 +1,7 @@
 """Tests for `paradoc dev` helpers.
 
 The pure helpers (`_with_reload_script`, `_is_ignored`,
-`_own_output`, `_watch_paths`), and the loop itself on a small
+`_own_output`), and the loop itself on a small
 document: real builds in child processes, real file events.
 """
 
@@ -23,12 +23,8 @@ import pytest
 
 import paradoc
 from paradoc.tasks import dev
-from paradoc.tasks.dev import (
-    _is_ignored,
-    _own_output,
-    _watch_paths,
-    _with_reload_script,
-)
+from paradoc.tasks.config import load_task_config
+from paradoc.tasks.dev import _is_ignored, _own_output, _with_reload_script
 
 # ---------------- reload script injection ----------------
 
@@ -53,53 +49,14 @@ def test_reload_script_in_a_page_without_a_head():
 def test_is_ignored_filters_cache(tmp_path: Path):
     assert _is_ignored(tmp_path / ".paradoc-cache" / "x.pkl", tmp_path) is True
     assert _is_ignored(tmp_path / "__pycache__" / "tasks.cpython-312.pyc", tmp_path) is True
-    assert _is_ignored(tmp_path / "temp" / "x.txt", tmp_path) is True
-    assert _is_ignored(tmp_path / ".cache" / "y.json", tmp_path) is True
-    assert _is_ignored(tmp_path / "static_output" / "manifest.json", tmp_path) is True
+    assert _is_ignored(tmp_path / ".paradoc-preview" / "ports.json", tmp_path) is True
 
 
 def test_is_ignored_lets_real_sources_through(tmp_path: Path):
     assert _is_ignored(tmp_path / "tasks.py", tmp_path) is False
     assert _is_ignored(tmp_path / "report" / "00-main" / "intro.md", tmp_path) is False
     assert _is_ignored(tmp_path / "filters.py", tmp_path) is False
-
-
-# ---------------- watch path resolution ----------------
-
-
-def test_watch_paths_includes_report_when_present(tmp_path: Path):
-    doc = tmp_path / "doc"
-    doc.mkdir()
-    (doc / "tasks.py").write_text("")
-    (doc / "filters.py").write_text("")
-    (doc / "paradoc.toml").write_text("")
-    (doc / "report").mkdir()
-    (doc / "report" / "intro.md").write_text("")
-
-    paths = _watch_paths(doc)
-    assert (doc / "tasks.py") in paths
-    assert (doc / "filters.py") in paths
-    assert (doc / "paradoc.toml") in paths
-    assert (doc / "report") in paths
-
-
-def test_watch_paths_falls_back_to_doc_root_without_report(tmp_path: Path):
-    doc = tmp_path / "doc"
-    doc.mkdir()
-    (doc / "tasks.py").write_text("")
-    paths = _watch_paths(doc)
-    assert doc in paths
-
-
-def test_watch_paths_skips_missing_files(tmp_path: Path):
-    doc = tmp_path / "doc"
-    doc.mkdir()
-    # only tasks.py exists; filters.py + paradoc.toml don't
-    (doc / "tasks.py").write_text("")
-    paths = _watch_paths(doc)
-    assert (doc / "tasks.py") in paths
-    assert (doc / "filters.py") not in paths
-    assert (doc / "paradoc.toml") not in paths
+    assert _is_ignored(tmp_path / "temp" / "x.md", tmp_path) is False
 
 
 # ---------------- the preview's own folder ----------------
@@ -107,7 +64,7 @@ def test_watch_paths_skips_missing_files(tmp_path: Path):
 
 def test_preview_in_a_work_directory_that_holds_the_source_is_output(tmp_path: Path):
     (tmp_path / "paradoc.toml").write_text("")
-    own = _own_output(tmp_path, "default", tmp_path)
+    own = _own_output(tmp_path, load_task_config(tmp_path / "paradoc.toml"), tmp_path)
     assert own.covers(tmp_path / ".paradoc-preview" / "sections" / "0.json")
     assert not own.covers(tmp_path / "00-main" / "main.md")
 
@@ -178,8 +135,7 @@ def test_loop_shows_an_edited_helper_and_survives_a_failing_build(doc: Path, tmp
         """Read the bundle only between builds: a file open here could not be replaced on Windows. No
         build can start while this runs, as the loop runs in the same thread."""
         builds = caplog.text.count("rebuilding...")
-        ended = len(reloads) + caplog.text.count("build failed")
-        return builds == ended and text in _bundle_text(tmp_path)
+        return builds == len(reloads) and text in _bundle_text(tmp_path)
 
     async def scenario():
         loop = asyncio.create_task(
@@ -295,7 +251,7 @@ def test_edit_behind_a_link_is_seen(tmp_path: Path, monkeypatch, caplog, way, ed
 
     async def build(doc_root, **kwargs):
         builds.append(1)
-        return tmp_path / "work", set(imported)
+        return dev._Built(tmp_path / "work", set(imported), "")
 
     monkeypatch.setattr(dev, "_build", build)
 
@@ -366,15 +322,6 @@ def test_dots_after_a_link_lead_to_the_file_the_system_opens(tmp_path: Path, mon
     assert os.path.samefile(found, opened)
 
 
-def test_failing_first_build_ends_the_loop_with_its_error_logged(doc: Path, tmp_path: Path, caplog):
-    pytest.importorskip("websockets")
-    pytest.importorskip("watchdog")
-    (doc / "tasks.py").write_text("raise ValueError('no such number')\n")
-    with pytest.raises(dev.BuildProcessError):
-        asyncio.run(dev.serve_and_watch(doc, port=dev._free_port(), work_dir=tmp_path / "work"))
-    assert "ValueError: no such number" in caplog.text
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT")
 def test_interrupt_ends_the_build_too(doc: Path, tmp_path: Path):
     pytest.importorskip("websockets")
@@ -423,7 +370,7 @@ async def _served(tmp_path: Path, monkeypatch, caplog, check, **options) -> None
     (bundle / "other.txt").write_text("other")
 
     async def build(doc_root, **kwargs):
-        return bundle, set()
+        return dev._Built(bundle, set(), "")
 
     monkeypatch.setattr(dev, "_build", build)
     host = options.get("host", "localhost")
@@ -472,6 +419,12 @@ def test_only_this_computer_reaches_the_page_and_its_reload_channel(tmp_path: Pa
             for closed in (port, ws_port):
                 with pytest.raises(OSError):
                     socket.create_connection((address, closed), timeout=2).close()
+        for page in ("http://localhost:1", "http://127.0.0.1:1", "http://[::1]:1"):
+            websocket.create_connection(_url("127.0.0.1", ws_port), timeout=5, origin=page).close()
+        for page in ("https://other.example.com", "http://other.example.com", "null", "file://"):
+            with pytest.raises(websocket.WebSocketBadStatusException, match="403"):
+                websocket.create_connection(_url("127.0.0.1", ws_port), timeout=5, origin=page)
+        websocket.create_connection(_url("127.0.0.1", ws_port), timeout=5, suppress_origin=True).close()
         # A name that somebody else pointed at this computer.
         assert _page("127.0.0.1", port, Host="rebound.example.com")[0] == 403
         with pytest.raises(websocket.WebSocketBadStatusException):
@@ -492,7 +445,11 @@ def test_host_option_opens_the_page_to_the_network(tmp_path: Path, monkeypatch, 
     def check(port, ws_port):
         for address in addresses:
             assert _page(address, port, Host="any-name")[0] == 200
-            websocket.create_connection(_url(address, ws_port), timeout=5, origin="http://any-name").close()
+            for name, page in ((address, f"http://{address}:{port}"), ("any-name", f"http://any-name:{port}")):
+                websocket.create_connection(_url(address, ws_port), timeout=5, host=name, origin=page).close()
+            for page in ("http://other.example.com", "null"):
+                with pytest.raises(websocket.WebSocketBadStatusException, match="403"):
+                    websocket.create_connection(_url(address, ws_port), timeout=5, host="any-name", origin=page)
 
     with caplog.at_level(logging.INFO):
         asyncio.run(_served(tmp_path, monkeypatch, caplog, check, host="0.0.0.0"))
@@ -512,3 +469,415 @@ def test_a_port_in_use_on_the_address_is_not_taken():
             taken.listen()
             port = taken.getsockname()[1]
             assert dev._free_port(port) == port
+
+
+@pytest.mark.parametrize("address", dev._addresses("localhost"))
+def test_the_port_of_a_server_that_has_just_ended_is_free(address):
+    server = dev._listen(address, 0)
+    server.listen()
+    port = server.getsockname()[1]
+    with socket.create_connection((address, port), timeout=5) as client:
+        connection, _ = server.accept()
+        connection.close()  # by the server first: the system keeps this connection for a while
+        assert client.recv(1) == b""
+    server.close()
+    assert dev._free_port(port) == port
+
+
+def test_a_preview_takes_the_port_of_the_last_one_when_the_asked_one_is_in_use(tmp_path: Path, caplog):
+    with dev._listen("127.0.0.1", 0) as taken:
+        taken.listen()
+        asked = taken.getsockname()[1]
+        first = dev._choose_ports(tmp_path, "localhost", asked, asked)
+        assert asked not in first
+        assert f"port {asked} is in use, the preview gets port {first[0]}" in caplog.text
+        caplog.clear()
+        assert dev._choose_ports(tmp_path, "localhost", asked, asked) == first
+        assert "does not follow" not in caplog.text
+        with dev._listen("127.0.0.1", first[0]) as other:
+            other.listen()
+            assert dev._choose_ports(tmp_path, "localhost", asked, asked)[0] not in (asked, first[0])
+    (tmp_path / dev._LAST_PORTS).write_text(f"[{first[0]}, {first[1]}]")
+    caplog.clear()
+    assert dev._choose_ports(tmp_path, "localhost", asked, first[1]) == (asked, first[1])
+    assert f"the last preview had the ports {first[0]} and {first[1]}" in caplog.text
+
+
+def test_a_page_that_is_not_complete_is_not_shown(doc: Path, tmp_path: Path, monkeypatch, caplog):
+    """The export itself fails: it enters that in the errors and returns."""
+    from paradoc.io.ast.exporter import ASTExporter
+
+    def fail(self, output_dir):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(ASTExporter, "_copy_frontend_for_static", fail)
+    sent = []
+
+    class Connection:
+        def send(self, message):
+            sent.append(message)
+
+    monkeypatch.setattr(dev.sys, "dont_write_bytecode", True)
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    options = dict(profile="default", no_cache=False, work_dir=tmp_path / "work")
+    try:
+        dev._build_child(Connection(), logging.INFO, doc, {**options, "preview_dir": tmp_path / "page"})
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
+    kind, result = sent[-1]
+    assert kind == "done" and result.folder is None
+
+
+def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits) -> list[int]:
+    """How many rebuilds each edit starts. Real file events; the build is a stand-in that writes the page."""
+    pytest.importorskip("websockets")
+    pytest.importorskip("watchdog")
+    monkeypatch.chdir(doc.parent)
+    builds = []
+
+    async def build(doc_root, **kwargs):
+        builds.append(1)
+        folder = kwargs.get("preview_dir", doc.parent / "page")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "index.html").write_text("page")
+        return dev._Built(folder, set(), "")
+
+    monkeypatch.setattr(dev, "_build", build)
+    for path in doc.parent.rglob("*"):
+        if path.is_file():
+            os.utime(path, (1, 1))  # long before the first build
+    counts = []
+
+    async def scenario():
+        loop = asyncio.create_task(dev.serve_and_watch(doc, port=dev._free_port(), debounce_ms=100))
+        try:
+            while "serving http" not in caplog.text:
+                assert not loop.done(), loop.exception()
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.4)
+            for edit in edits:
+                before = len(builds)
+                await asyncio.to_thread(edit)
+                end = time.monotonic() + 3
+                while len(builds) == before and time.monotonic() < end:
+                    await asyncio.sleep(0.02)
+                await asyncio.sleep(0.6)  # for one too many
+                counts.append(len(builds) - before)
+            assert not loop.done()
+        finally:
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+    return counts
+
+
+def _document(tmp_path: Path, source_dir: str = "", text_in: str = "doc") -> Path:
+    doc = tmp_path / "doc"
+    for folder in (doc / "report", tmp_path / text_in / "00-main"):
+        folder.mkdir(parents=True, exist_ok=True)
+    (tmp_path / text_in / "00-main" / "a.md").write_text("# A\n")
+    (doc / "tasks.py").write_text("")
+    (doc / "paradoc.toml").write_text(f'[paradoc]\nsource_dir = "{source_dir}"\n' if source_dir else "")
+    return doc
+
+
+def test_an_edit_in_a_source_directory_elsewhere_rebuilds(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path, "../chapters", "chapters")
+    text = tmp_path / "chapters" / "00-main" / "a.md"
+    assert _rebuilds_after(doc, monkeypatch, caplog, lambda: text.write_text("# B\n")) == [1]
+
+
+def test_an_edit_beside_a_report_folder_that_is_not_the_source_rebuilds(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    (doc / "top.md").write_text("1")
+    edits = [lambda: (doc / "top.md").write_text("2"), lambda: (doc / "00-main" / "a.md").write_text("# B\n")]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1]
+
+
+def test_a_new_filters_file_beside_the_source_directory_rebuilds(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path, "report", "doc/report")
+    edits = [lambda: (doc / "filters.py").write_text("# 1"), lambda: (doc / "no_source.txt").write_text("1")]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 0]
+
+
+def test_an_edit_in_a_folder_named_temp_rebuilds(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    for folder in (doc / "00-main" / "temp", doc / "temp"):
+        folder.mkdir()
+        (folder / "b.md").write_text("1")
+    edits = [
+        lambda: (doc / "00-main" / "temp" / "b.md").write_text("2"),
+        lambda: (doc / "temp" / "b.md").write_text("2"),
+    ]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1]
+
+
+def test_an_edit_behind_a_link_in_the_source_rebuilds(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    shared, part = tmp_path / "shared", tmp_path / "part"
+    for folder in (shared, part, tmp_path / "later"):
+        folder.mkdir()
+        (folder / "b.md").write_text("1")
+    _link(doc / "00-main" / "b.md", shared / "b.md")
+    _link(doc / "00-main" / "part", part)
+    edits = [
+        lambda: _edit_file(shared / "b.md", "2"),
+        lambda: _replace_file(shared / "b.md", "3"),
+        lambda: (part / "b.md").write_text("2"),
+        lambda: (part / "new.md").write_text("1"),
+        lambda: _link(doc / "00-main" / "later", tmp_path / "later"),
+        lambda: (tmp_path / "later" / "b.md").write_text("2"),
+    ]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1] * len(edits)
+
+
+def test_an_edit_during_the_first_build_rebuilds(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    edited = []
+
+    def during_the_build(*args):
+        """Called when the servers start: the build has read the text, and nothing is watched yet."""
+        if not edited:
+            edited.append((doc / "00-main" / "a.md").write_text("# B\n"))
+        return start(*args)
+
+    start = dev._BundleServer.start
+    monkeypatch.setattr(dev._BundleServer, "start", during_the_build)
+    _rebuilds_after(doc, monkeypatch, caplog, lambda: None)
+    assert edited and caplog.text.count("rebuilding...") == 1
+
+
+def test_the_source_directory_can_change_while_the_preview_runs(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path, "report", "doc/report")
+    other = tmp_path / "other"
+    edits = [
+        lambda: (doc / "paradoc.toml").write_text("[paradoc\n"),  # an error: the sources stay as they were
+        lambda: (doc / "report" / "00-main" / "a.md").write_text("# B\n"),
+        lambda: (doc / "paradoc.toml").write_text('[paradoc]\nsource_dir = "../other"\n'),
+        lambda: other.mkdir(),
+        lambda: (other / "a.md").write_text("# C\n"),
+        lambda: (doc / "report" / "00-main" / "a.md").write_text("# D\n"),
+    ]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1, 1, 1, 1, 0]
+
+
+def test_what_git_editors_and_installers_write_for_themselves_starts_no_rebuild(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    text = doc / "00-main"
+    (doc / ".git").mkdir()
+    (doc / ".git" / "index").write_text("1")
+    environment = doc / ".pixi" / "envs" / "default"
+    (environment / "conda-meta").mkdir(parents=True)
+    names = [".a.md.swp", ".a.md.swo", "4913", "a.md~", "#a.md#", ".goutputstream-AB12", "a.md___jb_tmp___"]
+    names += ["a.md.bak", "a.md.tmp", "~$a.docx", ".~lock.a.odt#"]
+
+    def write_names():
+        for name in names:
+            (text / name).write_text("1")
+
+    def write_index():
+        (doc / ".git" / "index.lock").write_text("2")
+        os.replace(doc / ".git" / "index.lock", doc / ".git" / "index")
+
+    def install():
+        (environment / "conda-meta" / "a.json").write_text("1")
+        (environment / "a.txt").write_text("1")
+
+    edits = [write_names, write_index, install, lambda: (text / "a.md").write_text("# B\n")]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [0, 0, 0, 1]
+
+
+def test_saving_by_a_new_file_and_a_rename_rebuilds_once(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    text = doc / "00-main" / "a.md"
+
+    def slowly():
+        other = text.with_name("a.md.tmp")
+        other.write_text("# B")
+        time.sleep(0.5)  # longer than edits are gathered
+        os.replace(other, text)
+
+    def with_a_backup():
+        os.replace(text, text.with_name("a.md~"))
+        text.write_text("# C\n")
+
+    edits = [slowly, lambda: _replace_file(text, "# D\n"), with_a_backup]
+    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1, 1]
+
+
+def test_the_help_says_that_only_the_web_page_is_built():
+    from typer.testing import CliRunner
+
+    from paradoc.tasks.cli import app
+
+    result = CliRunner().invoke(app, ["dev", "--help"], env={"COLUMNS": "200", "TERM": "dumb"})
+    assert "Builds only the web page it shows." in result.output and "--also" in result.output
+
+
+def _writing_document(tmp_path: Path, folder: str, declared: bool) -> Path:
+    """A task writes the time into <folder>/r.txt, and waits for a moment where a file `slow` is."""
+    doc = tmp_path / "doc"
+    (doc / "00-main").mkdir(parents=True)
+    (doc / "00-main" / "a.md").write_text("# A\n\nThe text 0.\n")
+    (doc / "tasks.py").write_text(
+        "import time\nfrom pathlib import Path\nfrom paradoc.tasks import task\n\nHERE = Path(__file__).parent\n\n"
+        f"@task{f'(outputs=[{folder!r} + chr(47) + {chr(39)}r.txt{chr(39)}])' if declared else ''}\n"
+        "def write():\n"
+        f"    out = HERE / {folder!r} / 'r.txt'\n    out.parent.mkdir(exist_ok=True)\n"
+        "    out.write_text(str(time.time_ns()))\n"
+        "    if (HERE.parent / 'slow').exists():\n"
+        "        (HERE.parent / 'running').touch()\n        time.sleep(1)\n"
+        "    return 1\n"
+    )
+    return doc
+
+
+class _Loop:
+    """The real loop with real builds."""
+
+    def __init__(self, doc: Path, work: Path, caplog, **options) -> None:
+        self.work, self.caplog = work, caplog
+        options = {"port": dev._free_port(), "work_dir": work, "debounce_ms": 100, **options}
+        self.task = asyncio.create_task(dev.serve_and_watch(doc, **options))
+
+    def builds(self) -> int:
+        return self.caplog.text.count("rebuilding...")
+
+    async def until(self, condition) -> None:
+        end = time.monotonic() + 60
+        while not condition():
+            assert time.monotonic() < end and not self.task.done(), self.caplog.text
+            await asyncio.sleep(0.02)
+
+    async def rest(self) -> int:
+        """Wait until no build has run for a while. Returns how many there were since the start."""
+        await self.until(lambda: "serving http" in self.caplog.text)
+        quiet, seen = time.monotonic(), None
+        while time.monotonic() - quiet < 1.2:
+            state = (self.builds(), self.caplog.text.count("reloading clients"))
+            if state != seen or state[0] != state[1]:
+                quiet, seen = time.monotonic(), state
+                assert state[0] < 12, "the builds do not end"
+            await asyncio.sleep(0.02)
+        return self.builds()
+
+    def shows(self, text: str) -> bool:
+        pages = sorted(self.work.glob(".paradoc-preview/*/*/sections/0.json"))
+        return text in pages[-1].read_text(encoding="utf-8")
+
+    async def stop(self) -> None:
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+# Undeclared: once more for the file, and with --no-cache, where the task writes in each build, twice.
+@pytest.mark.parametrize("folder", ["results", "temp"])
+@pytest.mark.parametrize(
+    "declared, no_cache, at_start, for_an_edit",
+    [(True, False, 0, 1), (True, True, 0, 1), (False, False, 1, 1), (False, True, 2, 3)],
+    ids=["declared", "declared-no_cache", "undeclared", "undeclared-no_cache"],
+)
+def test_what_a_task_writes_starts_no_endless_rebuilds(
+    tmp_path: Path, caplog, folder, declared, no_cache, at_start, for_an_edit
+):
+    pytest.importorskip("websockets")
+    pytest.importorskip("watchdog")
+    doc = _writing_document(tmp_path, folder, declared)
+    caplog.set_level(logging.INFO)
+
+    async def scenario():
+        loop = _Loop(doc, tmp_path / "work", caplog, no_cache=no_cache)
+        try:
+            assert await loop.rest() == at_start
+            (doc / "00-main" / "a.md").write_text("# A\n\nThe text 1.\n")
+            await loop.until(lambda: loop.builds() > at_start)
+            assert await loop.rest() == at_start + for_an_edit
+            assert loop.shows("1.")
+            before = loop.builds()
+            (doc / folder / "r.txt").write_text("by hand")  # after a build: an edit, but of a declared file
+            await asyncio.sleep(1)
+            assert (await loop.rest() > before) is not declared
+        finally:
+            await loop.stop()
+
+        warnings = [record.getMessage() for record in caplog.records if "not building again" in record.getMessage()]
+        # Once for each time it stopped: at the start and after each of the two edits.
+        assert len(warnings) == (3 if no_cache and not declared else 0)
+        assert all("r.txt" in warning and "`outputs=`" in warning for warning in warnings)
+
+        if not no_cache:  # started again with everything in the cache
+            caplog.clear()
+            loop = _Loop(doc, tmp_path / "work", caplog)
+            try:
+                first = await loop.rest()
+                assert first == (0 if declared else at_start - 1)
+            finally:
+                await loop.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "undeclared"])
+def test_an_edit_during_a_build_is_shown_also_when_a_task_writes(tmp_path: Path, caplog, declared):
+    """During the first build, during a later one, and during the last one before the loop stops for the file."""
+    pytest.importorskip("websockets")
+    pytest.importorskip("watchdog")
+    doc = _writing_document(tmp_path, "results", declared)
+    (tmp_path / "slow").touch()
+    caplog.set_level(logging.INFO)
+    text, running = doc / "00-main" / "a.md", tmp_path / "running"
+
+    async def scenario():
+        loop = _Loop(doc, tmp_path / "work", caplog, no_cache=True)
+
+        async def edit_during_a_build(number):
+            running.unlink(missing_ok=True)
+            await loop.until(running.exists)
+            text.write_text(f"# A\n\nThe text {number}.\n")
+
+        try:
+            await edit_during_a_build(1)
+            await loop.rest()
+            assert loop.shows("1.")
+            text.write_text("# A\n\nThe text 2.\n")
+            await edit_during_a_build(3)
+            if not declared:
+                await edit_during_a_build(4)
+                await edit_during_a_build(5)
+            await loop.rest()
+            assert loop.shows("5." if not declared else "3.")
+        finally:
+            await loop.stop()
+
+    asyncio.run(scenario())
+
+
+def test_the_same_files_changed_during_builds_start_two_more(caplog):
+    files = {Path("/a"): 1, Path("/r"): 1}
+    changes = dev._Changes(lambda: dict(files))
+
+    def build(*names):
+        changes.build_starts()
+        for name in names:
+            files[Path(name)] += 1
+        return changes.build_ended(set(), ())
+
+    assert not build() and not changes.need_a_build()
+    assert build("/r") and changes.need_a_build()
+    assert build("/r") and changes.need_a_build()
+    assert build("/r", "/a") and changes.need_a_build()  # another file: it counts from the start
+    assert build("/r") and changes.need_a_build()
+    assert build("/r") and not changes.need_a_build()
+    assert "/r" in caplog.text and "/a" not in caplog.text
+    assert not changes.need_a_build() and caplog.text.count("not building again") == 1
+    files[Path("/r")] += 1  # after the build
+    assert changes.need_a_build()
+
+
+def test_a_declared_output_that_holds_the_text_does_not_hide_edits(tmp_path: Path):
+    outputs = [tmp_path, tmp_path / "00-main", tmp_path / "00-main" / "made", tmp_path / "results"]
+    assert dev._output_places(outputs, tmp_path, tmp_path) == {p.resolve() for p in outputs[2:]}
