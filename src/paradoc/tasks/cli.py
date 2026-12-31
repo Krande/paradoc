@@ -100,7 +100,7 @@ def build(
     reset_default_registry()
 
     registry = TaskRegistry()
-    discover_tasks(doc_root=doc_root, registry=registry)
+    discover_tasks(doc_root=doc_root, registry=registry, explicit_modules=config.task_modules)
     if not registry.all_tasks():
         typer.secho(
             f"no tasks discovered. expected `{doc_root / 'tasks.py'}` or "
@@ -137,7 +137,7 @@ def build(
             results = runner.run()
             _print_run_summary(runner, results)
             if bind_filters:
-                _bind_filters(doc_root, runner)
+                _bind_filters(doc_root, runner, config.filter_modules)
             return
 
         # Full path: delegate to the orchestrator, which threads
@@ -219,8 +219,8 @@ def _compile_with_runner(  # kept for any external imports that referenced it
     typer.secho("compile: done", fg=typer.colors.GREEN)
 
 
-def _bind_filters(doc_root: Path, runner: Runner) -> None:
-    """Discover this doc's filters.py and bind TaskHandles to the runner.
+def _bind_filters(doc_root: Path, runner: Runner, modules: Optional[list[str]] = None) -> None:
+    """Discover this doc's filters (`modules`, or else its filters.py) and bind TaskHandles to the runner.
 
     Imported lazily so the build command stays usable when paradoc.filters
     pulls in heavy dependencies that aren't needed for a pure task run.
@@ -228,7 +228,7 @@ def _bind_filters(doc_root: Path, runner: Runner) -> None:
     from paradoc.filters import FilterRegistry, discover_filters
 
     filter_registry = FilterRegistry()
-    discover_filters(doc_root=doc_root, registry=filter_registry)
+    discover_filters(doc_root=doc_root, registry=filter_registry, explicit_modules=modules)
     if not filter_registry.known_names():
         typer.secho("no filters discovered; nothing to bind.", fg=typer.colors.YELLOW)
         return
