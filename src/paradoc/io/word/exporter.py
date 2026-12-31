@@ -6,6 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pypandoc
 from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.oxml import serialize_part_xml
+from docx.oxml import parse_xml
+from docx.oxml.ns import qn
 from docx.table import Table as DocxTable
 
 from paradoc.common import MY_DOCX_TMPL, MY_DOCX_TMPL_BLANK, ExportFormats, TableFormat
@@ -30,8 +34,6 @@ from .utils import (
 
 def _is_figure_layout_table(tbl: DocxTable) -> bool:
     """Pandoc lays out some figures as a one-cell table styled ``FigureTable``; that is not data."""
-    from docx.oxml.ns import qn
-
     tbl_pr = tbl._tbl.tblPr
     style = tbl_pr.find(qn("w:tblStyle")) if tbl_pr is not None else None
     return style is not None and style.get(qn("w:val")) == "FigureTable"
@@ -286,11 +288,14 @@ class WordExporter:
 
         ref_helper.update_display_numbers()
 
+        footnote_part = next((r.target_part for r in document.part.rels.values() if r.reltype == RT.FOOTNOTES), None)
+        footnotes = None if footnote_part is None else parse_xml(footnote_part.blob)
+
         # Convert references using the configured method
         if self.use_hyperlink_references:
             # New method: Extract hyperlink references and convert them
             logger.info("[WordExporter] Converting hyperlink-based cross-references to REF fields")
-            hyperlink_refs = ref_helper.extract_hyperlink_references(document)
+            hyperlink_refs = ref_helper.extract_hyperlink_references(document, footnotes)
             logger.info(f"[WordExporter] Found {len(hyperlink_refs)} hyperlink references")
 
             if len(hyperlink_refs) == 0 and file_references.placed and file_references.links:
@@ -301,13 +306,16 @@ class WordExporter:
                 # Use pattern-based conversion instead
                 logger.warning("[WordExporter] No hyperlinks found - falling back to pattern-based conversion")
                 logger.info("[WordExporter] Converting text references to REF fields using pattern matching")
-                ref_helper.convert_all_references(document)
+                ref_helper.convert_all_references(document, footnotes)
             else:
                 ref_helper.convert_hyperlink_references(hyperlink_refs)
         else:
             # Old method: Use pattern-based conversion
             logger.info("[WordExporter] Converting text references to REF fields using pattern matching")
-            ref_helper.convert_all_references(document)
+            ref_helper.convert_all_references(document, footnotes)
+
+        if footnotes is not None and next(footnotes.iter(qn("w:instrText")), None) is not None:
+            footnote_part._blob = serialize_part_xml(footnotes)
 
         # Print registry for debugging
         ref_helper.print_registry()
