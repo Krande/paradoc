@@ -756,7 +756,11 @@ class OneDoc:
 
         if self.output_dir is not None:
             logger.info(f'Copying outputted document from "{dest_file}" to "{self.output_dir}"')
-            shutil.copy(dest_file, self.output_dir)
+            from paradoc.io.word.utils import explain_file_in_use
+
+            target = pathlib.Path(self.output_dir)
+            with explain_file_in_use(target / dest_file.name if target.is_dir() else target):
+                shutil.copy(dest_file, self.output_dir)
 
         if auto_open is True:
             from .open_file import open_file
