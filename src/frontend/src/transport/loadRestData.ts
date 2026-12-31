@@ -11,10 +11,12 @@ import { contentSections } from '../ast/contentSections'
 import type { TableData } from '../sections/store'
 import { bulkPlotSource, fetchSectionRun } from '../sections/dataSources'
 import type { PlotIndexEntry, PlotSourceSpec } from '../sections/dataSources'
-import { authedFetch } from '../services/auth/oidc'
-import { docApiPath } from './docScope'
+import { docFetch, versionIsLive } from './docFetch'
+import { VERSION_HEADER, docApiPath, getDocScope, readVersion } from './docScope'
 
 export interface LoadRestResult {
+  /** The version all of it is from; undefined when the server names none. */
+  version: string | undefined
   manifest: DocManifest
   sections: SectionBundle[]
   images: Record<string, { data: string; mimeType: string }>
@@ -31,7 +33,7 @@ async function fetchOptionalJson<T>(url: string, fallback: T): Promise<T> {
   // none, but a deployment with an older paradoc-serve will 404. Treat
   // any non-2xx as the empty fallback rather than failing the doc load.
   try {
-    const res = await authedFetch(url, { cache: 'no-store' })
+    const res = await docFetch(url, { cache: 'no-store' })
     if (!res.ok) return fallback
     return (await res.json()) as T
   } catch {
@@ -47,16 +49,23 @@ export class RestLoadError extends Error {
   }
 }
 
+/**
+ * Load the live version of a doc. The addresses name the version of the manifest's answer, not the one
+ * that is registered as open: that one is still on the screen, or another load may register its own.
+ */
 export async function loadRestData(apiBase: string, docId: string): Promise<LoadRestResult> {
-  const docPath = docApiPath(docId)
+  const scope = getDocScope(docId) ?? null
 
-  const manifestRes = await authedFetch(joinUrl(apiBase, `${docPath}/manifest`), {
+  const manifestRes = await docFetch(joinUrl(apiBase, docApiPath(docId, '/manifest', scope, null)), {
     cache: 'no-store',
   })
   if (!manifestRes.ok) {
     throw new RestLoadError(`manifest fetch failed: HTTP ${manifestRes.status}`, manifestRes.status)
   }
+  const version = readVersion(manifestRes.headers.get(VERSION_HEADER))
+  if (version) versionIsLive(version)
   const manifest = (await manifestRes.json()) as DocManifest
+  const url = (suffix: string) => joinUrl(apiBase, docApiPath(docId, suffix, scope, version ?? null))
 
   // `manifest.sections` is every header H1..H6 (for outline / TOC),
   // but only the ones `contentSections` picks have a
@@ -65,7 +74,7 @@ export async function loadRestData(apiBase: string, docId: string): Promise<Load
   const numBundles = Math.max(contentSections(manifest.sections).length, 1)
   const [sections, plots, tables] = await Promise.all([
     fetchSectionRun<SectionBundle>(numBundles, async (idx) => {
-      const res = await authedFetch(joinUrl(apiBase, `${docPath}/sections/${idx}`), {
+      const res = await docFetch(url(`/sections/${idx}`), {
         cache: 'no-store',
       })
       if (!res.ok) {
@@ -74,8 +83,8 @@ export async function loadRestData(apiBase: string, docId: string): Promise<Load
       }
       return (await res.json()) as SectionBundle
     }),
-    loadRestPlotSource(apiBase, docPath),
-    fetchOptionalJson<Record<string, TableData>>(joinUrl(apiBase, `${docPath}/tables`), {}),
+    loadRestPlotSource(url),
+    fetchOptionalJson<Record<string, TableData>>(url('/tables'), {}),
   ])
 
   // Images are NOT bulk-fetched anymore. resolveAssetUrl routes each
@@ -83,22 +92,22 @@ export async function loadRestData(apiBase: string, docId: string): Promise<Load
   // empty seed keeps the return shape stable.
   const images: Record<string, { data: string; mimeType: string }> = {}
 
-  return { manifest, sections, images, plots, tables }
+  return { version, manifest, sections, images, plots, tables }
 }
 
 /**
  * The plot index, with a fetcher for one plot's figure. A server that predates the index endpoint
  * 404s on it; fall back to the bulk `/plots` dict there, as the reader used to load it.
  */
-async function loadRestPlotSource(apiBase: string, docPath: string): Promise<PlotSourceSpec> {
+async function loadRestPlotSource(url: (suffix: string) => string): Promise<PlotSourceSpec> {
   try {
-    const res = await authedFetch(joinUrl(apiBase, `${docPath}/plots-index`), { cache: 'no-store' })
+    const res = await docFetch(url('/plots-index'), { cache: 'no-store' })
     if (res.ok) {
       const index = (await res.json()) as Record<string, PlotIndexEntry>
       return {
         index,
         fetch: async (key) => {
-          const r = await authedFetch(joinUrl(apiBase, `${docPath}/plots/${encodeURIComponent(key)}/figure`))
+          const r = await docFetch(url(`/plots/${encodeURIComponent(key)}/figure`))
           if (r.status === 404) return undefined
           if (!r.ok) throw new Error(`plot ${key}: HTTP ${r.status}`)
           return await r.json()
@@ -108,5 +117,5 @@ async function loadRestPlotSource(apiBase: string, docPath: string): Promise<Plo
   } catch {
     // fall through to the bulk endpoint
   }
-  return bulkPlotSource(await fetchOptionalJson<Record<string, any>>(joinUrl(apiBase, `${docPath}/plots`), {}))
+  return bulkPlotSource(await fetchOptionalJson<Record<string, any>>(url('/plots'), {}))
 }

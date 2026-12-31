@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { getPlotData } from '../sections/store'
+import { VersionGoneError } from '../transport/docFetch'
 
 interface PlotRendererProps {
   plotKey: string
@@ -93,7 +94,7 @@ export function PlotRenderer({ plotKey, docId }: PlotRendererProps) {
       })
       .catch(err => {
         console.error('Error loading plot data:', err)
-        setError('Failed to load plot data')
+        setError(err instanceof VersionGoneError ? err.message : 'Failed to load plot data')
         setLoading(false)
       })
   }, [plotKey, docId])

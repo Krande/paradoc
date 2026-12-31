@@ -1,7 +1,7 @@
 import React from 'react'
 import { getAssetTransport, getRuntimeConfig } from '../transport'
-import { authedFetch } from '../services/auth/oidc'
-import { docApiPath, getDocScope } from '../transport/docScope'
+import { docFetch } from '../transport/docFetch'
+import { besideUrl, docApiPath } from '../transport/docScope'
 import { useViewerControlsStore } from '../store/viewerControlsStore'
 import type { CameraPreset } from '../../vendor/ada-viewer'
 
@@ -28,15 +28,15 @@ interface ViewerHandle {
 const _presetCache = new Map<string, Promise<Record<string, CameraPreset>>>()
 
 function loadPresets(docId: string): Promise<Record<string, CameraPreset>> {
-  // Same doc id can exist in several scopes — key the cache on both.
-  const cacheKey = `${getDocScope(docId) || 'shared'}|${docId}`
+  // Same doc id can exist in several scopes and versions — the path tells them apart.
+  const cacheKey = docApiPath(docId, '/presets')
   const cached = _presetCache.get(cacheKey)
   if (cached) return cached
   const p = (async () => {
     const cfg = getRuntimeConfig()
     let url: string
     if (cfg.transport === 'rest') {
-      url = (cfg.apiBase || '').replace(/\/?$/, '') + docApiPath(docId, '/presets')
+      url = (cfg.apiBase || '').replace(/\/?$/, '') + cacheKey
     } else {
       const w = window as any
       const base: string =
@@ -46,7 +46,7 @@ function loadPresets(docId: string): Promise<Record<string, CameraPreset>> {
       url = base.replace(/\/?$/, '/') + 'assets/presets.json'
     }
     try {
-      const res = await authedFetch(url, { cache: 'no-store' })
+      const res = await docFetch(url, { cache: 'no-store' })
       if (!res.ok) throw new Error(`presets HTTP ${res.status}`)
       const raw = (await res.json()) as Record<string, Omit<CameraPreset, 'name'>>
       const out: Record<string, CameraPreset> = {}
@@ -130,7 +130,7 @@ export function ThreeDRenderer({ threeDKey, docId, caption, style }: ThreeDRende
           // fetcher resolves manifest-relative filenames against the
           // bundle's directory URL the backend exposes via
           // `<docApiPath>/3d/{key}/fea/...`.
-          const manifestRes = await authedFetch(meta.feaManifestUrl, {
+          const manifestRes = await docFetch(meta.feaManifestUrl, {
             cache: 'no-store',
           })
           if (!manifestRes.ok) {
@@ -139,12 +139,10 @@ export function ThreeDRenderer({ threeDKey, docId, caption, style }: ThreeDRende
           const manifest = await manifestRes.json()
           if (canceled) return
 
-          // The manifest URL ends in `fea.manifest.json`; strip that
-          // to get the bundle base URL the fetcher composes against.
-          const base = meta.feaManifestUrl.replace(/[^/]+$/, '')
+          // The bundle's files are beside its `fea.manifest.json`.
+          const manifestUrl = meta.feaManifestUrl
           const fetcher = async (filename: string) => {
-            const clean = filename.replace(/^\/+/, '')
-            const r = await authedFetch(base + clean)
+            const r = await docFetch(besideUrl(manifestUrl, filename.replace(/^\/+/, '')))
             if (!r.ok) {
               throw new Error(`fea fetcher: ${r.status} for ${filename}`)
             }
