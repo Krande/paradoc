@@ -41,7 +41,7 @@ class Uploads:
     ) -> AsyncIterator[Union[bytes, StagedFile]]:
         """The file in ``body``, for ``DocStore.put_bundle_file``; what is not stored in this block is gone after it.
 
-        ``stage`` is called for a file that is not held in memory. Raises :class:`BodyTooLargeError` as soon as
+        ``stage`` is called for a file that is not held in memory; one with a limit of 1 MB is. Raises :class:`BodyTooLargeError` as soon as
         the body has, or states, more than ``limit`` bytes, and :class:`StorageFullError` when there is no room for
         the file, in this block too.
         """
@@ -79,7 +79,7 @@ class Uploads:
             if body.received > limit:
                 raise BodyTooLargeError
             held += piece
-            if len(held) >= _WRITE_SIZE:
+            if len(held) >= _WRITE_SIZE and limit > _WRITE_SIZE:
                 if not staged:
                     await run_in_threadpool(begin)
                 await run_in_threadpool(staged[0].write, held)

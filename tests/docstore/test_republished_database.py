@@ -72,7 +72,7 @@ class Folder:
 
 
 class Objects:
-    """Documents in an object store. Counts the requests, and calls the hooks a test sets."""
+    """Documents in an object store. Counts the requests for the database, and calls the hooks a test sets."""
 
     KEY = f"shared/{DOC}/paradoc.sqlite"
 
@@ -103,6 +103,8 @@ class Objects:
         return meta
 
     def get(self, key):
+        if key != self.KEY:
+            return self.memory.get(key)
         self.gets += 1
         got = self.memory.get(key)
         self.after_get()

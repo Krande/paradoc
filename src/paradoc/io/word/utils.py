@@ -227,7 +227,7 @@ def get_from_doc_by_index(index: int, doc: ProxyDocument):
             return block
 
 
-def add_to_composer(source_doc, md_files: List[MarkDownFile]) -> Composer:
+def add_to_composer(source_doc, md_files: List[MarkDownFile], keep_fields=()) -> Composer:
     from docx import Document
 
     composer_doc = Composer(Document(str(source_doc)))
@@ -236,7 +236,7 @@ def add_to_composer(source_doc, md_files: List[MarkDownFile]) -> Composer:
     for i, md in enumerate(md_files):
         doc_in = Document(str(md.new_file))
         doc_in.add_page_break()
-        composer_doc.append(doc_in, renumber=False)
+        composer_doc.append(doc_in, renumber=False, keep_fields=keep_fields)
         logger.info(f"Added {md.new_file}")
     composer_doc.renumber_ids()
     return composer_doc

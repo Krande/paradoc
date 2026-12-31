@@ -50,24 +50,30 @@ class Composer(object):
         self.anum_id_mapping = {}
         self._numbering_restarted = set()
 
-    def append(self, doc, remove_property_fields=True, renumber=True):
-        """Append the given document. See :meth:`insert` for ``renumber``."""
+    def append(self, doc, remove_property_fields=True, renumber=True, keep_fields=()):
+        """Append the given document. See :meth:`insert` for ``renumber`` and ``keep_fields``."""
         index = self.append_index()
-        self.insert(index, doc, remove_property_fields=remove_property_fields, renumber=renumber)
+        self.insert(
+            index, doc, remove_property_fields=remove_property_fields, renumber=renumber, keep_fields=keep_fields
+        )
 
-    def insert(self, index, doc, remove_property_fields=True, renumber=True):
+    def insert(self, index, doc, remove_property_fields=True, renumber=True, keep_fields=()):
         """Insert the given document at the given index.
 
         ``renumber=False`` leaves the ids of bookmarks and drawings as they are. They are numbered over the whole
         composed document, so a caller that adds many documents calls :meth:`renumber_ids` once, after the last.
+
+        ``keep_fields``: names of properties the composed document gets, whose fields therefore stay fields.
         """
         self.reset_reference_mapping()
 
         # Remove custom property fields but keep the values
         if remove_property_fields:
             cprops = CustomProperties(doc)
+            kept = {name.lower() for name in keep_fields}
             for name in cprops.keys():
-                cprops.dissolve_fields(name)
+                if name.lower() not in kept:
+                    cprops.dissolve_fields(name)
 
         self._create_style_id_mapping(doc)
 
