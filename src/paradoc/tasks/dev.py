@@ -65,6 +65,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Callable, Iterable, NamedTuple, Optional
 
 from paradoc.exceptions import BuildFailed
@@ -300,7 +301,7 @@ class _Previews:
         for folder in self._made:
             if folder != self.shown[0]:
                 shutil.rmtree(folder, ignore_errors=True)
-        self._made = [folder for folder in self._made if folder.exists()]
+        self._made = [folder for folder in self._made if os.path.exists(folder)]
         folder = preview_dir / str(self.port)
         if all(folder != made.parent for made in self._made):
             shutil.rmtree(folder, ignore_errors=True)  # of a preview that was killed: this one has its port
@@ -475,12 +476,15 @@ class _Sources(NamedTuple):
     """Every file in them, and the links to folders."""
 
 
+# From here on, files and folders are looked at with os.path: on Windows one that is just being deleted, but still
+# open somewhere (the watcher has folders open), refuses every look. Path.is_dir() and the like raise that up to
+# Python 3.13; os.path takes it as not there.
 def _sources(source_dir: Path, own_output: OwnOutput) -> _Sources:
     found = _Sources(set(), set(), set())
     waiting = [source_dir.resolve()]
     while waiting:
         top = waiting.pop()
-        if not top.is_dir() or any(folder == top or folder in top.parents for folder in found.folders):
+        if not os.path.isdir(top) or any(folder == top or folder in top.parents for folder in found.folders):
             continue
         found.folders.add(top)
         for folder, names, files in os.walk(top):
@@ -493,8 +497,8 @@ def _sources(source_dir: Path, own_output: OwnOutput) -> _Sources:
             # Folders with a dot hold environments and caches, with thousands of links.
             if any(part.startswith(".") for part in Path(folder).relative_to(top).parts):
                 continue
-            found.links.update(filter(Path.is_symlink, paths))
-            linked = {path for path in (Path(folder, name) for name in names) if path.is_symlink()}
+            found.links.update(filter(os.path.islink, paths))
+            linked = {path for path in (Path(folder, name) for name in names) if os.path.islink(path)}
             found.entries.update(linked)
             waiting += [path.resolve() for path in linked if not path.name.startswith(".")]
     return found
@@ -563,7 +567,7 @@ def _state(path: Path) -> Optional[tuple]:
         stat = path.stat()
     except OSError:
         return None
-    return (stat.st_ino,) if path.is_dir() else (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    return (stat.st_ino,) if S_ISDIR(stat.st_mode) else (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
 class BuildProcessError(RuntimeError):
@@ -856,6 +860,7 @@ async def serve_and_watch(
     last_event_at = 0.0
     pending_rebuild = asyncio.Event()
     own_output = _own_output(doc_root, config, work_dir)
+    handler_failed = False
 
     class _Handler(FileSystemEventHandler):
         def __init__(self, top: Optional[Path] = None, only: Optional[set[Path]] = None) -> None:
@@ -863,13 +868,24 @@ async def serve_and_watch(
             self.only = only
 
         def on_any_event(self, event):
-            nonlocal last_event_at
+            nonlocal last_event_at, handler_failed
             if event.event_type not in _CHANGES:
                 return
             if event.is_directory and event.event_type == "modified":
                 return  # an entry in it has changed, which has an event of its own
-            paths = [Path(os.fsdecode(p)) for p in (event.src_path, event.dest_path) if p]
-            if any(p in self.only if self.top is None else not _is_ignored(p, self.top, own_output) for p in paths):
+            try:
+                paths = [Path(os.fsdecode(p)) for p in (event.src_path, event.dest_path) if p]
+                counts = any(
+                    p in self.only if self.top is None else not _is_ignored(p, self.top, own_output) for p in paths
+                )
+            except Exception as exc:  # noqa: BLE001
+                # It would end the watcher's only thread, and no edit would be seen any more. Comparing the files
+                # decides about a build anyway.
+                counts = True
+                if not handler_failed:
+                    handler_failed = True
+                    logger.warning(f"could not tell whether {event.src_path} is a source: {exc!r}")
+            if counts:
                 last_event_at = time.monotonic()
                 loop.call_soon_threadsafe(pending_rebuild.set)
 
@@ -894,14 +910,40 @@ async def serve_and_watch(
         """Watch its folder or, until there is one, for the first missing folder on the way to it."""
         while True:
             first = place
-            while not first.parent.is_dir():
+            while not os.path.isdir(first.parent) and first != first.parent:
                 first = first.parent
             single_files.add(first)
             folder = first.parent
             if folder not in file_folders and watch(file_handler, folder, recursive=False) is not None:
                 file_folders.add(folder)
-            if first == place or not first.exists():
+            if first == place or not os.path.exists(first):
                 return  # else it was made just before it was watched for
+
+    def replace_ended_watches() -> None:
+        """Watch again where a watch has ended by itself: when its folder was deleted, on Windows after other errors
+        too. The observer keeps it, and takes it for the one asked for when the folder is to be watched again."""
+        ended = [emitter for emitter in observer.emitters if not emitter.is_alive()]
+        for emitter in ended:
+            if emitter.stopped_event.is_set():
+                # Unscheduling stops it once more, which on Windows closes a handle that may be another watch's by now.
+                emitter.on_thread_stop = lambda: None
+            observer.unschedule(emitter.watch)
+            if emitter.watch.is_recursive:
+                source_watches.pop(Path(emitter.watch.path), None)
+            else:
+                file_folders.discard(Path(emitter.watch.path))
+        for emitter in ended:
+            folder, recursive = Path(emitter.watch.path), emitter.watch.is_recursive
+            if not os.path.isdir(folder):
+                watch_place(folder)  # for when it is made again
+                continue
+            new_watch = watch(_Handler(folder) if recursive else file_handler, folder, recursive)
+            if new_watch is not None and recursive:
+                source_watches[folder] = new_watch
+            elif new_watch is not None:
+                file_folders.add(folder)
+        if ended:
+            pending_rebuild.set()  # what was changed meanwhile had no event
 
     def watch_files(files: set[Path]) -> set[Path]:
         """Watch their folders: an editor may replace a file, which ends a watch on the file itself,
@@ -909,7 +951,7 @@ async def serve_and_watch(
         places = set().union(*map(_places, files))
         new_files = places - single_files
         single_files.update(places)
-        file_folders.intersection_update([folder for folder in file_folders if folder.is_dir()])
+        file_folders.intersection_update([folder for folder in file_folders if os.path.isdir(folder)])
         for place in places:
             watch_place(place)
         return new_files
@@ -917,6 +959,7 @@ async def serve_and_watch(
     def watch_sources() -> None:
         """Watch the sources as the settings and the links are now."""
         nonlocal config, own_output
+        replace_ended_watches()
         config = _load_config(doc_root, profile) or config
         own_output = _own_output(doc_root, config, work_dir)
         source_dir = config.source_dir or doc_root
@@ -929,7 +972,7 @@ async def serve_and_watch(
                 source_watches[folder] = source_watch
         # Files that are not there yet too: they count from when they are.
         files = {doc_root / name for name in ("tasks.py", "filters.py", "paradoc.toml")} | sources.links
-        if not source_dir.is_dir():
+        if not os.path.isdir(source_dir):
             files.add(source_dir)
         watch_files(files)
 
@@ -988,6 +1031,7 @@ async def serve_and_watch(
                 previews,
                 build,
                 changes,
+                replace_ended_watches,
                 debounce_ms=debounce_ms,
                 last_event_at_ref=lambda: last_event_at,
             )
@@ -1005,13 +1049,21 @@ async def _rebuild_loop(
     previews: _Previews,
     build,
     changes: _Changes,
+    replace_ended_watches: Callable[[], None],
     *,
     debounce_ms: int,
     last_event_at_ref,
 ) -> None:
     """Wait for filesystem events, debounce, rebuild, broadcast reload."""
     while True:
-        await pending.wait()
+        waiting = asyncio.create_task(pending.wait())
+        try:
+            while not waiting.done():
+                replace_ended_watches()
+                # Not wait_for: before Python 3.12 it loses a cancel that comes together with an edit.
+                await asyncio.wait({waiting}, timeout=1.0)
+        finally:
+            waiting.cancel()
         # Debounce: wait until events stop arriving for `debounce_ms`.
         while True:
             await asyncio.sleep(debounce_ms / 1000.0)
