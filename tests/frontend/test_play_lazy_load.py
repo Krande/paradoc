@@ -157,10 +157,13 @@ def _check_lazy_reader(page, url: str) -> None:
     assert page.locator("[id='fig:wave_late']").count() == 0
 
     # A cross-reference into an unrendered chapter renders it and scrolls there.
-    page.locator("[data-search-root] a[href='#fig:wave_late']").first.click()
-    # Park the pointer off the content: the scroll would otherwise bring the figure under it, and
-    # hovering a figure starts fetching its data (the head start before a click on Interactive).
+    # Keep the pointer off the content and follow the link by keyboard: the scroll could otherwise
+    # bring the figure under the pointer, and hovering a figure starts fetching its data (the head
+    # start before a click on Interactive).
     page.mouse.move(1, 1)
+    link = page.locator("[data-search-root] a[href='#fig:wave_late']").first
+    link.focus()
+    link.press("Enter")
     late = page.locator("[id='fig:wave_late']")
     late.wait_for(timeout=10000)
     page.wait_for_function(
