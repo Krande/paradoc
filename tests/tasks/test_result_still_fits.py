@@ -368,6 +368,35 @@ def test_edited_module_behind_others(document, chain):
     assert document.build()[:3] == ([222], 0, 1)
 
 
+@needs_script
+@pytest.mark.parametrize("env", [None, "solver"], ids=["in process", "in an env"])
+@pytest.mark.parametrize("place", ["top", "body"])
+@pytest.mark.parametrize("file", ["tasks.py", "listed.py"])
+def test_edited_module_behind_a_task_file(document, file, place, env):
+    """The tasks in the document's own tasks.py, which no process can import by name, or in a listed module."""
+    document.with_pixi()
+    if file == "listed.py":
+        document.write("paradoc.toml", PARADOC_TOML + '[tasks]\nmodules = ["listed"]\n')
+    top, body = ("import near", "") if place == "top" else ("", "import near")
+    document.write(
+        file,
+        f"import os\nfrom paradoc.tasks import task\n{top}\n"
+        f"@task(env={env!r})\ndef t():\n    {body or 'pass'}\n    return near.value(), os.environ.get('STAND_IN')\n",
+    )
+    document.write("near.py", "import far\ndef value():\n    return far.VALUE + 10\n")
+    document.write("far.py", "VALUE = 1\n")
+    ran_in = env and "solver-v1"
+
+    assert document.build()[:3] == ([[11, ran_in]], 0, 1)
+    assert document.build()[:3] == ([[11, ran_in]], 1, 0)
+    document.edit("near.py", "10", "20")
+    assert document.build()[:3] == ([[21, ran_in]], 0, 1)
+    document.edit("far.py", "1", "2")
+    assert document.build()[:3] == ([[22, ran_in]], 0, 1)
+    again = document.build()
+    assert again[:3] == ([[22, ran_in]], 1, 0) and not again.warnings()
+
+
 def test_module_is_not_run_to_make_the_key(document):
     document.tasks("@task\ndef t(n=1):\n    if n == 2:\n        import noisy\n    return n\n")
     document.write("noisy.py", "raise SystemExit('was run')\n")

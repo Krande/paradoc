@@ -1,3 +1,5 @@
+import contextlib
+import errno
 import os
 import pathlib
 from typing import List
@@ -104,6 +106,19 @@ _SETTINGS_AFTER_UPDATE_FIELDS = (
 )  # fmt: skip
 
 
+@contextlib.contextmanager
+def explain_file_in_use(path):
+    """Say in a PermissionError for ``path`` that another program, such as Word, may have the file open."""
+    try:
+        yield
+    except PermissionError as e:
+        message = (
+            "Can't write the document. It is probably open in another program, such as Word: "
+            "close it there and export again"
+        )
+        raise PermissionError(e.errno or errno.EACCES, message, str(path)) from e
+
+
 def request_field_update_on_open(docx_path, request: bool = True) -> None:
     """Set ``w:updateFields`` so Word re-evaluates every field (SEQ, REF, TOC) when it opens the file.
 
@@ -113,9 +128,11 @@ def request_field_update_on_open(docx_path, request: bool = True) -> None:
     """
     from docx import Document
 
-    doc = Document(str(docx_path))
+    with explain_file_in_use(docx_path):
+        doc = Document(str(docx_path))
     if set_field_update_on_open(doc, request):
-        doc.save(str(docx_path))
+        with explain_file_in_use(docx_path):
+            doc.save(str(docx_path))
 
 
 def set_field_update_on_open(doc, request: bool = True) -> bool:

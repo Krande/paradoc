@@ -43,6 +43,7 @@ from .db.plot_renderer import PlotRenderer
 from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
+from .io.img_tags import ImgTag, find_tags, mark_tags
 from .own_output import PLOT_CACHE, PLOT_PICTURES, OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
 from .plot_cache import (
@@ -70,7 +71,7 @@ from .substitution.unresolved import (
     mark,
     names_something,
 )
-from .utils import get_list_of_files
+from .utils import get_list_of_files, leads_outside, path_inside
 from .work_dir import WorkDir
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
@@ -314,12 +315,13 @@ class OneDoc:
         cache_dir = self.work_dir / ".paradoc_cache"
         self.plot_renderer = PlotRenderer(cache_dir=cache_dir)
 
-        # Filter registry — discovers `<source_dir>/filters.py` lazily during compile.
+        # Filter registry — discovers the document's filters lazily during compile.
         from paradoc.filters import FilterRegistry
 
         self._filter_registry = FilterRegistry()
         self._filters_discovered = False
-        self._filters_error: str | None = None  # why filters.py could not be loaded
+        self._filters_error: str | None = None  # why they could not be loaded
+        self._filters_from = "filters.py"
 
         # Track table key usage to ensure unique keys when tables are reused with different filters/sorts
         self._table_key_usage_count: Dict[str, int] = {}
@@ -339,6 +341,8 @@ class OneDoc:
 
         # The source files the current preparation has copied, with their time and size. See _copy_source_files.
         self._copied_files: Dict[pathlib.Path, tuple[int, int]] = {}
+        # The output files it has left out with a warning. See _left_out.
+        self._files_left_out: set[pathlib.Path] = set()
 
         # What the current preparation entered in `tables` and `figures` for database tables and plots:
         # (registry, key, entry, the entry it replaced or None). See _forget_generated.
@@ -350,6 +354,8 @@ class OneDoc:
         # Of the current preparation, for each markdown file: the `${...}` it leaves as written, and where the
         # text was before each step that rewrote it, down to the source file.
         self._left: Dict[pathlib.Path, list[_Left]] = {}
+        # The pictures in raw HTML that only the HTML shows, each with the error for a format without it.
+        self._html_only_pictures: list[tuple[str, str]] = []
         self._origins: Dict[pathlib.Path, list[Origins]] = {}
         # Where the desugared text has a `${...}` without a value, also where no reader sees it.
         self._without_value: Dict[pathlib.Path, list[int]] = {}
@@ -473,7 +479,8 @@ class OneDoc:
         document_properties=None,
     ):
         """The DOCX exporter. ``main_tmpl`` / ``app_tmpl``: the templates the main part and the
-        appendix are composed into. ``document_properties``: ``{name: value}`` set as the document's
+        appendix are composed into. ``use_hyperlink_references`` has no effect: references are always
+        known by their labels, never searched for in the text. ``document_properties``: ``{name: value}`` set as the document's
         custom properties, and shown by every DOCPROPERTY field of the document -- e.g. a template's
         page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
         shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
@@ -578,11 +585,23 @@ class OneDoc:
         self.dist_dir.mkdir(exist_ok=True, parents=True)
         before = set(self._copied_files)
         self._copied_files.clear()
+        self._files_left_out.clear()
         self._copy_source_files()
         # A file deleted since this object's last build must not stay beside its former neighbours.
         for gone in before - set(self._copied_files):
             (self.build_dir / gone.relative_to(self.source_dir)).unlink(missing_ok=True)
         self._set_metadata_file(metadata_file)
+
+    def _left_out(self, folder: pathlib.Path, path: str | pathlib.Path) -> bool:
+        """Whether ``path`` can't be written in the output ``folder``, as a link there leads out of it. Warns once
+        for each file in a build."""
+        if not leads_outside(folder, path):
+            return False
+        file = folder.resolve() / path
+        if file not in self._files_left_out:
+            self._files_left_out.add(file)
+            logger.warning(f'"{path}" is not copied to "{folder}": a link there leads out of it')
+        return True
 
     def _copy_source_files(self) -> None:
         """Copy the source files this preparation has not copied yet, or that changed since it did."""
@@ -616,13 +635,15 @@ class OneDoc:
             rel_path = fp.relative_to(self.source_dir)
             # Preserve relative structure; if there is only one segment, keep it
             rel_without_first = pathlib.Path(*rel_path.parts[1:]) if len(rel_path.parts) > 1 else rel_path
-            build_file = self.build_dir / rel_path
+            build_file = path_inside(self.build_dir, rel_path)
             os.makedirs(build_file.parent, exist_ok=True)
             shutil.copyfile(fp, build_file)  # without a read-only mode, which would stop the next build
 
             if fp.suffix.lower() in (".md",):
                 continue
 
+            if self._left_out(self.dist_dir, rel_without_first):
+                continue  # the exporters give an image that the document shows another name
             dist_file = self.dist_dir / rel_without_first
             os.makedirs(dist_file.parent, exist_ok=True)
             shutil.copyfile(fp, dist_file)
@@ -764,7 +785,11 @@ class OneDoc:
 
         if self.output_dir is not None:
             logger.info(f'Copying outputted document from "{dest_file}" to "{self.output_dir}"')
-            shutil.copy(dest_file, self.output_dir)
+            from paradoc.io.word.utils import explain_file_in_use
+
+            target = pathlib.Path(self.output_dir)
+            with explain_file_in_use(target / dest_file.name if target.is_dir() else target):
+                shutil.copy(dest_file, self.output_dir)
 
         if auto_open is True:
             from .open_file import open_file
@@ -980,7 +1005,7 @@ class OneDoc:
         text = fig.to_json()
         decides = [text, plotly.__version__, repr(vars(plotly.io.defaults)), drawer or ""]
         digest = hashlib.sha256("\n".join(decides).encode("utf-8")).hexdigest()[:16]
-        png = self._plot_cache_dir / f"{plot_data.key}_{width}x{height}_{digest}.png"
+        png = path_inside(self._plot_cache_dir, f"{plot_data.key}_{width}x{height}_{digest}.png")
         if plot_data.plot_type == "custom" or not png.is_file():
             return png, fig
         if (drawer is None or loads_from_outside(fig, text)) and png.name not in self._last_plots():
@@ -1109,18 +1134,19 @@ class OneDoc:
 
         # Create images directory next to the markdown file
         images_dir_build = md_parent_dir / "images"
+        plot_path = path_inside(self.build_dir, images_dir_build / plot_filename)
         images_dir_build.mkdir(parents=True, exist_ok=True)
-        plot_path = images_dir_build / plot_filename
 
         # Also save to dist dir for final output
         dist_md_parent = self.dist_dir / md_rel_path.parent
         images_dir_dist = dist_md_parent / "images"
-        images_dir_dist.mkdir(parents=True, exist_ok=True)
         dist_plot_path = images_dir_dist / plot_filename
 
         # Copy from cache to output directories
         shutil.copy(cache_png, plot_path)
-        shutil.copy(cache_png, dist_plot_path)
+        if not leads_outside(self.dist_dir, dist_plot_path):  # else the exporters place it under another name
+            images_dir_dist.mkdir(parents=True, exist_ok=True)
+            shutil.copy(cache_png, dist_plot_path)
 
         # Build markdown reference with proper pandoc-crossref syntax
         caption = "" if (annotation and annotation.no_caption) else plot_data.caption
@@ -1251,12 +1277,12 @@ class OneDoc:
         self._without_value.clear()
         self._forget_generated()
 
-        # Discover filter instances from <source_dir>/filters.py, once for all builds.
+        # Discover the filter instances, once for all builds.
         self._discover_filters_once()
         if self._filters_error is not None:
             self._add_build_error(
                 "filters",
-                "filters.py",
+                self._filters_from,
                 f"could not be loaded, so no reference to its filters is resolved: {self._filters_error}; "
                 "correct the file",
             )
@@ -1296,6 +1322,7 @@ class OneDoc:
         # Pre-render all plots in parallel before substitution
         self._collect_and_render_plots_parallel()
 
+        built: list[str] = []
         for mdf in self.md_files_main + self.md_files_app:
             md_file = mdf.path
             os.makedirs(mdf.new_file.parent, exist_ok=True)
@@ -1380,7 +1407,9 @@ class OneDoc:
             md_str = isolate_block_figures("".join(parts))
             if marked:
                 md_str = self._replace_marks(md_str, marked, mdf)
+            built.append(md_str)
 
+        for mdf, md_str in zip(self.md_files_main + self.md_files_app, self._mark_img_tags(built)):
             with open(mdf.build_file, "w", encoding="utf-8") as f:
                 f.write(md_str)
 
@@ -1739,6 +1768,46 @@ class OneDoc:
             )
         self._add_build_error("image", path, problem)
 
+    def _mark_img_tags(self, texts: list[str]) -> list[str]:
+        """The built texts with a mark on each ``<img>`` tag that the exports make an image of, and a build error
+        of each that has no picture."""
+        self._html_only_pictures.clear()
+        built = []
+        for mdf, text, tags in zip([*self.md_files_main, *self.md_files_app], texts, mark_tags(texts)):
+            for tag in tags.without_src:
+                self._add_build_error(
+                    "image",
+                    tag.text,
+                    f"in {self._img_tag_place(mdf, text, tag)}: the tag has no src, so there is no picture to show; "
+                    "give it one, or mark it as raw HTML with {=html} if only the HTML needs it",
+                )
+            for tag in tags.enclosed:
+                problem = (
+                    f"in {self._img_tag_place(mdf, text, tag)}: the picture is inside raw HTML that only the HTML "
+                    "shows; put it outside of that"
+                )
+                self._html_only_pictures.append((tag.src, problem))
+            built.append(tags.marked)
+        return built
+
+    def _img_tag_place(self, mdf: MarkDownFile, text: str, tag: ImgTag) -> str:
+        """The source file of a tag in the built ``text``, and its line unless the build wrote or dropped some."""
+        name, source = self._source_name(mdf.path), self._pre_desugar_md_cache[mdf.path]
+        in_text, in_source = find_tags(text), find_tags(source)
+        if len(in_text) != len(in_source):
+            in_text, in_source = ([t for t in tags if t.text == tag.text] for tags in (in_text, in_source))
+            if len(in_text) != len(in_source):
+                return name
+        pos = in_source[[t.pos for t in in_text].index(tag.pos)].pos
+        return f"{name}, line {source.count(chr(10), 0, pos) + 1}"
+
+    def _add_html_only_pictures(self, remote: bool = True) -> None:
+        """Make a build error of each picture that only the HTML shows, for an output that lacks it. Without
+        ``remote``, only of those that are files."""
+        for src, problem in self._html_only_pictures:
+            if remote or not re.match(r"[a-z][a-z0-9+.-]+:|//", src, re.IGNORECASE):
+                self._add_build_error("image", src, problem)
+
     def _source_name(self, md_path: str | pathlib.Path) -> str:
         return pathlib.Path(md_path).relative_to(self.source_dir).as_posix()
 
@@ -1875,13 +1944,40 @@ class OneDoc:
         except Exception as exc:
             logger.warning(f"failed to scrub <bundle>/static/assets/: {exc}")
 
+    def _discover_filters(self) -> None:
+        """Register the filters of `[filters] modules`, or else of the filters.py in the doc root and of the one
+        beside the markdown, which wins where both have a filter of one name."""
+        from paradoc.filters import FilterRegistry, discover_filters
+        from paradoc.tasks.config import load_filter_modules, tomllib
+
+        separate = self.source_dir.resolve() != self.doc_root.resolve()
+        self._filters_from = "[filters] modules"
+        try:
+            modules = load_filter_modules(self.doc_root / "paradoc.toml")
+        except tomllib.TOMLDecodeError:
+            if separate:
+                raise
+            modules = []  # the web bundle reads the same file for its camera presets, and reports it
+        if modules:
+            discover_filters(doc_root=self.doc_root, registry=self._filter_registry, explicit_modules=modules)
+            return
+        self._filters_from = "filters.py"
+        folders = [self.doc_root]
+        if separate:
+            folders.append(self.source_dir)
+        found = {}
+        for folder in folders:
+            registry = FilterRegistry()
+            discover_filters(doc_root=folder, registry=registry)
+            found.update({name: registry.get(name) for name in registry.known_names()})
+        for instance in found.values():
+            self._filter_registry.register(instance)
+
     def _discover_filters_once(self) -> None:
         if self._filters_discovered:
             return
-        from paradoc.filters import discover_filters
-
         try:
-            discover_filters(doc_root=self.source_dir, registry=self._filter_registry)
+            self._discover_filters()
         except Exception as exc:  # the build goes on, and fails at its end
             logger.error(f"filter discovery failed: {exc}")
             self._filters_error = f"{type(exc).__name__}: {exc}"

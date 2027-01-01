@@ -11,16 +11,32 @@ import pywintypes
 import win32com.client as win32
 
 
+def start_own_word():
+    """Start a new Word and return its Application object; the caller has to quit it.
+
+    ``Dispatch`` and ``EnsureDispatch`` connect to a Word that already runs, which is the user's: hiding it,
+    closing its documents or quitting it loses their work. ``DispatchEx`` always makes a new instance.
+    """
+    return win32.DispatchEx("Word.Application")
+
+
 class WordSession:
+    """A Word instance of its own: a Word that already runs is never touched."""
+
     def __init__(self, visible: bool = False):
         # STA init for this thread
         pythoncom.CoInitialize()
-        self._app = win32.gencache.EnsureDispatch("Word.Application")
-        self._app.Visible = visible
+        self._app = None
+        try:
+            self._app = start_own_word()
+            self._app.Visible = visible
 
-        # Reduce async/background/race hazards
-        self._app.DisplayAlerts = 0  # wdAlertsNone
-        self._app.Options.BackgroundSave = False
+            # Reduce async/background/race hazards
+            self._app.DisplayAlerts = 0  # wdAlertsNone
+            self._app.Options.BackgroundSave = False
+        except BaseException:
+            self.quit()  # nobody else has a handle on the instance
+            raise
         # Background printing can still be triggered by some addins/templates
         # We’ll actively wait on both flags before quitting.
 
@@ -51,18 +67,19 @@ class WordSession:
             for d in docs:
                 try:
                     d.Close(SaveChanges=0)  # wdDoNotSaveChanges
-                except pywintypes.com_error:
+                except Exception:  # a Word that is gone raises com_error or AttributeError
                     pass
-        except pywintypes.com_error:
+        except Exception:
             pass
 
     def quit(self) -> None:
         # Ensure we do not quit while background tasks are active
-        self.wait_for_background()
-        try:
-            self._app.Quit()
-        except pywintypes.com_error:
-            pass
+        if self._app is not None:
+            self.wait_for_background()
+            try:
+                self._app.Quit()
+            except Exception:
+                pass
         # Drop proxies and collect before CoUninitialize
         self._app = None
         gc.collect()
@@ -114,8 +131,7 @@ def _update_docx_worker(docx_path_str: str) -> tuple[bool, str]:
     app = None
     doc = None
     try:
-        # Early binding helps reduce late-call surprises
-        app = win32.gencache.EnsureDispatch("Word.Application")
+        app = start_own_word()
         app.Visible = False
         app.DisplayAlerts = 0
         app.Options.BackgroundSave = False
@@ -124,12 +140,16 @@ def _update_docx_worker(docx_path_str: str) -> tuple[bool, str]:
         abs_path = str(docx_path.absolute())
         doc = app.Documents.Open(abs_path, ReadOnly=False)
 
+        if doc.ReadOnly:
+            # Without alerts, Word opens a file that is in use read-only instead of asking
+            raise PermissionError(f'"{abs_path}" is write-protected or open in another program')
+
         # Update fields
-        app.ActiveDocument.Fields.Update()
+        doc.Fields.Update()
 
         # Update ToC if present
-        if len(app.ActiveDocument.TablesOfContents) > 0:
-            app.ActiveDocument.TablesOfContents(1).Update()
+        if len(doc.TablesOfContents) > 0:
+            doc.TablesOfContents(1).Update()
 
         doc.Save()
         ok = True
@@ -138,12 +158,13 @@ def _update_docx_worker(docx_path_str: str) -> tuple[bool, str]:
         ok = False
         msg = f"COM worker failed: {e!r}"
     finally:
-        # Try hard to close/quit cleanly; swallow COM errors
+        # Try hard to close/quit cleanly. A Word that is gone raises com_error or AttributeError: neither may
+        # replace the message.
         try:
             if doc is not None:
                 try:
                     doc.Close(SaveChanges=0)
-                except pywintypes.com_error:
+                except Exception:
                     pass
         finally:
             try:
@@ -151,7 +172,7 @@ def _update_docx_worker(docx_path_str: str) -> tuple[bool, str]:
                     _wait_background(app)
                     try:
                         app.Quit()
-                    except pywintypes.com_error:
+                    except Exception:
                         pass
             finally:
                 # Ensure all proxies are gone before CoUninitialize

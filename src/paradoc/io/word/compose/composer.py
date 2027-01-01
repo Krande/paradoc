@@ -189,27 +189,33 @@ class Composer(object):
                 new_rid = self.doc.part.relate_to(dm_part, rt_type)
                 dgm_rel.set("{%s}%s" % (NS["r"], item), new_rid)
 
-    def add_images(self, doc, element):
-        """Add images from the given document used in the given element."""
+    def add_images(self, doc, element, src_part=None, dst_part=None):
+        """Add images from the given document used in the given element.
+
+        ``src_part`` and ``dst_part``: the parts the element comes from and goes to, if not the main ones.
+        """
+        src_part = src_part or doc.part
+        dst_part = dst_part or self.doc.part
         blips = xpath(element, "(.//a:blip|.//asvg:svgBlip)[@r:embed]")
         for blip in blips:
             rid = blip.get("{%s}embed" % NS["r"])
-            img_part = doc.part.rels[rid].target_part
+            # pandoc lists the images of footnotes with the main part only
+            img_part = (src_part if rid in src_part.rels else doc.part).rels[rid].target_part
 
             new_img_part = self.pkg.image_parts._get_by_sha1(img_part.sha1)
             if new_img_part is None:
                 image = ImageWrapper(img_part)
                 new_img_part = self.pkg.image_parts._add_image_part(image)
 
-            new_rid = self.doc.part.relate_to(new_img_part, RT.IMAGE)
+            new_rid = dst_part.relate_to(new_img_part, RT.IMAGE)
             blip.set("{%s}embed" % NS["r"], new_rid)
 
             # handle external reference as images can be embedded and have an
             # external reference
             rid = blip.get("{%s}link" % NS["r"])
             if rid:
-                rel = doc.part.rels[rid]
-                new_rel = self.add_relationship(None, self.doc.part, rel)
+                rel = (src_part if rid in src_part.rels else doc.part).rels[rid]
+                new_rel = self.add_relationship(None, dst_part, rel)
                 blip.set("{%s}link" % NS["r"], new_rel.rId)
 
     def add_shapes(self, doc, element):
@@ -238,18 +244,20 @@ class Composer(object):
         my_footnote_part = self.footnote_part()
 
         footnotes = parse_xml(my_footnote_part.blob)
+        source = parse_xml(footnote_part.blob)
         next_id = len(footnotes) + 1
 
         for ref in footnotes_refs:
             id_ = ref.get("{%s}id" % NS["w"])
-            element = parse_xml(footnote_part.blob)
-            footnote = deepcopy(element.find('.//w:footnote[@w:id="%s"]' % id_, NS))
+            footnote = deepcopy(source.find('.//w:footnote[@w:id="%s"]' % id_, NS))
             footnotes.append(footnote)
             footnote.set("{%s}id" % NS["w"], str(next_id))
             ref.set("{%s}id" % NS["w"], str(next_id))
             next_id += 1
-
-        self.add_referenced_parts(footnote_part, my_footnote_part, element)
+            self.add_referenced_parts(footnote_part, my_footnote_part, footnote)
+            self.add_styles(doc, footnote)
+            self.add_numberings(doc, footnote)
+            self.add_images(doc, footnote, footnote_part, my_footnote_part)
 
         my_footnote_part._blob = serialize_part_xml(footnotes)
 
@@ -358,7 +366,7 @@ class Composer(object):
     def add_numberings(self, doc, element):
         """Add numberings from the given document used in the given element."""
         # Search for numbering references
-        num_ids = set([n.val for n in xpath(element, ".//w:numId")])
+        num_ids = list(OrderedDict.fromkeys([n.val for n in xpath(element, ".//w:numId")]))
         if not num_ids:
             return
 
@@ -377,9 +385,7 @@ class Composer(object):
             num_element = deepcopy(res[0])
             num_element.numId = next_num_id
 
-            self.num_id_mapping[num_id] = next_num_id
-
-            anum_id = num_element.xpath("//w:abstractNumId")[0]
+            anum_id = num_element.xpath(".//w:abstractNumId")[0]
             if anum_id.val not in self.anum_id_mapping:
                 # Find the referenced <w:abstractNum> element
                 res = src_numbering_part.element.xpath('.//w:abstractNum[@w:abstractNumId="%s"]' % anum_id.val)
@@ -390,6 +396,7 @@ class Composer(object):
                 anum_id.val = next_anum_id
                 # anum_element.abstractNumId = next_anum_id
                 anum_element.set("{%s}abstractNumId" % NS["w"], str(next_anum_id))
+                next_anum_id += 1
 
                 # Make sure we have a unique nsid so numberings restart properly
                 nsid = anum_element.find(".//w:nsid", NS)
@@ -400,6 +407,8 @@ class Composer(object):
             else:
                 anum_id.val = self.anum_id_mapping[anum_id.val]
 
+            self.num_id_mapping[num_id] = next_num_id
+            next_num_id += 1
             self._insert_num(num_element)
 
         # Fix references
@@ -488,79 +497,89 @@ class Composer(object):
     def restart_first_numbering(self, doc, element):
         if not self.restart_numbering:
             return
-        style_id = xpath(element, ".//w:pStyle/@w:val")
-        if not style_id:
-            return
-        style_id = style_id[0]
-        if style_id in self._numbering_restarted:
-            return
-        style_element = self.doc.styles.element.get_by_id(style_id)
-        if style_element is None:
-            return
-        # Do not restart numbering of headings
-        if self._is_heading_style(style_id):
-            return
+        paragraphs = [element] if element.tag == "{%s}p" % NS["w"] else xpath(element, ".//w:p")
+        for paragraph in paragraphs:
+            style_id = xpath(paragraph, "./w:pPr/w:pStyle/@w:val")
+            if not style_id:
+                continue
+            style_id = style_id[0]
+            if style_id in self._numbering_restarted:
+                continue
+            style_element = self.doc.styles.element.get_by_id(style_id)
+            if style_element is None:
+                continue
+            # Do not restart numbering of headings
+            if self._is_heading_style(style_id):
+                continue
 
-        # if there is a numId referenced from the paragraph, that numId is
-        # relevant, otherwise fall back to the style's numId
-        local_num_id = xpath(element, ".//w:numPr/w:numId/@w:val")
-        if local_num_id:
-            num_id = local_num_id[0]
-        else:
-            style_num_id = xpath(style_element, ".//w:numId/@w:val")
-            if not style_num_id:
-                return
-            num_id = style_num_id[0]
+            # if there is a numId referenced from the paragraph, that numId is
+            # relevant, otherwise fall back to the style's numId
+            local_num_id = xpath(paragraph, "./w:pPr/w:numPr/w:numId/@w:val")
+            if local_num_id:
+                num_id = local_num_id[0]
+            else:
+                style_num_id = xpath(style_element, ".//w:numId/@w:val")
+                if not style_num_id:
+                    continue
+                num_id = style_num_id[0]
 
-        numbering_part = self.numbering_part()
-        num_element = xpath(numbering_part.element, './/w:num[@w:numId="%s"]' % num_id)
+            numbering_part = self.numbering_part()
+            num_element = xpath(numbering_part.element, './/w:num[@w:numId="%s"]' % num_id)
 
-        if not num_element:
-            # Styles with no numbering element should not be processed
-            return
+            if not num_element:
+                # Styles with no numbering element should not be processed
+                continue
 
-        anum_id = xpath(num_element[0], ".//w:abstractNumId/@w:val")[0]
-        anum_element = xpath(numbering_part.element, './/w:abstractNum[@w:abstractNumId="%s"]' % anum_id)
-        num_fmt = xpath(anum_element[0], './/w:lvl[@w:ilvl="0"]/w:numFmt/@w:val')
-        # Do not restart numbering of bullets
-        if num_fmt and num_fmt[0] == "bullet":
-            return
+            anum_id = xpath(num_element[0], ".//w:abstractNumId/@w:val")[0]
+            anum_element = xpath(numbering_part.element, './/w:abstractNum[@w:abstractNumId="%s"]' % anum_id)
+            num_fmt = xpath(anum_element[0], './/w:lvl[@w:ilvl="0"]/w:numFmt/@w:val')
+            # Do not restart numbering of bullets
+            if num_fmt and num_fmt[0] == "bullet":
+                continue
 
-        # A definition can name the style of each of its levels. A style of a deeper level, or one that
-        # shares the definition with a heading, is part of a heading numbering: its level comes from the
-        # definition and its count from the levels above it. (A list style is named by level 0 as well.)
-        level_styles = {
-            style: lvl.get("{%s}ilvl" % NS["w"])
-            for lvl in xpath(anum_element[0], ".//w:lvl[w:pStyle]")
-            for style in xpath(lvl, "./w:pStyle/@w:val")
-        }
-        if level_styles.get(style_id, "0") != "0" or any(map(self._is_heading_style, level_styles)):
-            return
+            # A definition can name the style of each of its levels. A style of a deeper level, or one that
+            # shares the definition with a heading, is part of a heading numbering: its level comes from the
+            # definition and its count from the levels above it. (A list style is named by level 0 as well.)
+            level_styles = {
+                style: lvl.get("{%s}ilvl" % NS["w"])
+                for lvl in xpath(anum_element[0], ".//w:lvl[w:pStyle]")
+                for style in xpath(lvl, "./w:pStyle/@w:val")
+            }
+            if level_styles.get(style_id, "0") != "0" or any(map(self._is_heading_style, level_styles)):
+                continue
 
-        new_num_element = deepcopy(num_element[0])
-        lvl_override = parse_xml(
-            '<w:lvlOverride xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
-            ' w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
-        )
-        new_num_element.append(lvl_override)
-        next_num_id, next_anum_id = self._next_numbering_ids()
-        new_num_element.numId = next_num_id
-        self._insert_num(new_num_element)
-
-        paragraph_props = xpath(element, './/w:pPr/w:pStyle[@w:val="%s"]/parent::w:pPr' % style_id)
-        num_pr = xpath(paragraph_props[0], ".//w:numPr")
-        if num_pr:
-            num_pr = num_pr[0]
-            previous_num_id = num_pr.numId.val
-            self._replace_mapped_num_id(previous_num_id, next_num_id)
-            num_pr.numId.val = next_num_id
-        else:
-            num_pr = parse_xml(
-                '<w:numPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                '<w:ilvl w:val="0"/><w:numId w:val="%s"/></w:numPr>' % next_num_id
+            new_num_element = deepcopy(num_element[0])
+            lvl_override = parse_xml(
+                '<w:lvlOverride xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+                ' w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
             )
-            paragraph_props[0].append(num_pr)
-        self._numbering_restarted.add(style_id)
+            new_num_element.append(lvl_override)
+            next_num_id, next_anum_id = self._next_numbering_ids()
+            new_num_element.numId = next_num_id
+            self._insert_num(new_num_element)
+
+            paragraph_props = xpath(paragraph, "./w:pPr")[0]
+            num_id_el = xpath(paragraph_props, "./w:numPr/w:numId")
+            num_pr = xpath(paragraph_props, "./w:numPr")
+            if num_id_el:
+                previous_num_id = num_id_el[0].val
+                self._replace_mapped_num_id(previous_num_id, next_num_id)
+                for num_id_ref in xpath(element, './/w:numId[@w:val="%s"]' % previous_num_id):
+                    num_id_ref.val = next_num_id
+            elif num_pr:
+                num_pr[0].append(
+                    parse_xml(
+                        '<w:numId xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+                        ' w:val="%s"/>' % next_num_id
+                    )
+                )
+            else:
+                num_pr = parse_xml(
+                    '<w:numPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    '<w:ilvl w:val="0"/><w:numId w:val="%s"/></w:numPr>' % next_num_id
+                )
+                paragraph_props.append(num_pr)
+            self._numbering_restarted.add(style_id)
 
     def header_part(self, content=None):
         """The header part of the document."""
@@ -602,6 +621,44 @@ class Composer(object):
         self.renumber_bookmarks()
         self.renumber_docpr_ids()
         self.renumber_nvpicpr_ids()
+        self.renumber_footnote_ids()
+
+    def renumber_footnote_ids(self):
+        """Continue the ids of the text's bookmarks and drawings in the footnotes."""
+        try:
+            part = self.doc.part.rels.part_with_reltype(RT.FOOTNOTES)
+        except KeyError:
+            return
+        footnotes = parse_xml(part.blob)
+        w = "{%s}" % NS["w"]
+        roots = [self.doc.element.body]
+        roots += [r.target_part.element for r in self.doc.part.rels.values() if r.reltype in (RT.HEADER, RT.FOOTER)]
+
+        def next_id(path):
+            return max((int(id_) for root in roots for id_ in xpath(root, path)), default=0) + 1
+
+        changed = False
+        for path in (".//wp:docPr", ".//pic:cNvPr"):
+            elements = xpath(footnotes, path)
+            for id_, element in enumerate(elements, next_id(path + "/@id") if elements else 0):
+                element.set("id", str(id_))
+                changed = True
+
+        bookmarks = xpath(footnotes, ".//w:bookmarkStart")
+        if bookmarks:
+            id_ = next_id(".//w:bookmarkStart/@w:id")
+            for footnote in footnotes:
+                new_ids = {}  # a bookmark ends in the note it starts in
+                for bookmark in footnote.iter(w + "bookmarkStart", w + "bookmarkEnd"):
+                    old_id = bookmark.get(w + "id")
+                    if old_id not in new_ids:
+                        new_ids[old_id] = str(id_)
+                        id_ += 1
+                    bookmark.set(w + "id", new_ids[old_id])
+            changed = True
+
+        if changed:
+            part._blob = serialize_part_xml(footnotes)
 
     def renumber_bookmarks(self):
         """Renumber bookmark IDs while maintaining start/end pairing.

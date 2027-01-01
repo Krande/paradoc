@@ -3,7 +3,9 @@ import type { PandocInline } from './types'
 import { attrs, isOwnApiUrl, resolveAssetUrl } from './utils'
 import { isHtmlFormat, safeHtml, safeImageUrl, safeLinkUrl } from './safeHtml'
 import { useDocId } from './context'
-import { authedFetch } from '../services/auth/oidc'
+import { VERSION_GONE, VersionGoneError, docFetch } from '../transport/docFetch'
+import { atOpenVersion } from '../transport/docScope'
+import { getRuntimeConfig } from '../transport'
 import { NoteMark } from './noteRenderers'
 import { revealElement, scrollToHeading } from '../components/readerNav'
 
@@ -76,7 +78,7 @@ export function MathElement({ latex, displayMode }: { latex: string; displayMode
  *   * absolute http(s):// URL or static-mode relative path — set as
  *     src; native ``loading="lazy"`` defers off-screen browser fetches.
  *   * `/api/...` route path (REST mode) — needs the bearer token, so
- *     we ``authedFetch`` the bytes per-image and swap to a ``blob:``
+ *     we ``docFetch`` the bytes per-image and swap to a ``blob:``
  *     URL. Per-image fetch replaces the legacy ~10 MB bulk preload;
  *     section-level virtualization in VirtualReader keeps off-screen
  *     sections (and their <img>s) unmounted so this stays cheap.
@@ -90,28 +92,32 @@ export function AsyncImage({ src, alt, title, className, imgAttrs }: {
 }): React.ReactElement {
   const docId = useDocId()
   const [resolvedSrc, setResolvedSrc] = React.useState<string>(src)
+  const [gone, setGone] = React.useState(false)
 
   React.useEffect(() => {
     let cancelled = false
     let blobUrl: string | null = null
+    setGone(false)
     ;(async () => {
       try {
         const resolved = await resolveAssetUrl(src, docId)
         if (cancelled) return
-        // API-routed images go through authedFetch so the bearer
+        // API-routed images go through docFetch so the bearer
         // token reaches the server. We swap to a blob: URL so the
         // browser caches it and the <img> can decode normally.
         if (isOwnApiUrl(resolved)) {
           try {
-            const res = await authedFetch(resolved)
+            const res = await docFetch(resolved)
             if (!res.ok) throw new Error(`HTTP ${res.status}`)
             const blob = await res.blob()
             if (cancelled) return
             blobUrl = URL.createObjectURL(blob)
             setResolvedSrc(blobUrl)
             return
-          } catch {
-            if (!cancelled) setResolvedSrc(resolved)
+          } catch (err) {
+            if (cancelled) return
+            if (err instanceof VersionGoneError) setGone(true)
+            else setResolvedSrc(resolved)
             return
           }
         }
@@ -126,6 +132,8 @@ export function AsyncImage({ src, alt, title, className, imgAttrs }: {
     }
   }, [src, docId])
 
+  if (gone) return <VersionGoneText what={alt || 'Image'} />
+
   return (
     <img
       {...imgAttrs}
@@ -137,6 +145,28 @@ export function AsyncImage({ src, alt, title, className, imgAttrs }: {
       decoding="async"
     />
   )
+}
+
+/** In place of something that couldn't load because the open version of the document is gone. */
+export function VersionGoneText({ what }: { what: string }) {
+  return (
+    <span data-version-gone="" className="inline-block p-3 text-sm text-gray-600 dark:text-gray-300 border border-dashed border-gray-300 dark:border-gray-700 rounded">
+      {what}: {VERSION_GONE}
+    </span>
+  )
+}
+
+/** A link in the text. One to the server's own files of this document stays on the version that is open. */
+function TextLink({ href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) {
+  const docId = useDocId()
+  return <a {...props} href={href && atOpenVersion(docId, href, getRuntimeConfig().apiBase)} />
+}
+
+/** Raw HTML of the document, through the filter. */
+export function RawHtml({ html, as: Tag }: { html: string; as: 'div' | 'span' }) {
+  const docId = useDocId()
+  const address = (url: string) => atOpenVersion(docId, url, getRuntimeConfig().apiBase)
+  return <Tag dangerouslySetInnerHTML={{ __html: safeHtml(html, address) }} />
 }
 
 /** The plain text of inline elements, for an image's alternative text. Notes are left out. */
@@ -209,7 +239,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
           })
         } : undefined
         out.push(
-          <a
+          <TextLink
             key={i}
             {...linkAttrs}
             href={safeLinkUrl(href)}
@@ -218,7 +248,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
             onClick={handleClick}
           >
             {renderInlines(content)}
-          </a>
+          </TextLink>
         )
         break
       }
@@ -264,7 +294,7 @@ export function renderInlines(xs: PandocInline[]): React.ReactNode {
           // HTML through the filter; raw content for another export is left out.
           const [format, rawContent] = (x as any).c
           if (!isHtmlFormat(format)) break
-          out.push(<span key={i} dangerouslySetInnerHTML={{ __html: safeHtml(rawContent) }} />)
+          out.push(<RawHtml key={i} as="span" html={rawContent} />)
         }
         break
     }

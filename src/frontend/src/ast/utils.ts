@@ -1,7 +1,7 @@
 import type { Attr } from './types'
 import { getEmbeddedImage, getStaticBasePath, isStaticMode } from '../sections/store'
 import { getRuntimeConfig } from '../transport'
-import { docApiPath, isDocApiPath } from '../transport/docScope'
+import { atOpenVersion, docApiPath, isDocApiPath } from '../transport/docScope'
 import { safeClasses, safeId, safeProps } from './safeHtml'
 
 /**
@@ -15,7 +15,7 @@ function joinUrl(base: string, path: string): string {
   return base.replace(/\/?$/, '') + (path.startsWith('/') ? path : '/' + path)
 }
 
-function encodePathSegments(path: string): string {
+export function encodePathSegments(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/')
 }
 
@@ -26,7 +26,8 @@ function encodePathSegments(path: string): string {
  *   1. Absolute / data URLs pass through.
  *   2. Already-API-routed URLs (``/api/docs/...``, ``/api/scopes/...``) pass through. Some
  *      callers (e.g. Interactive3DFigure's poster) already construct
- *      the full API path; double-prefixing would break them.
+ *      the full API path; double-prefixing would break them. One of
+ *      this doc gets the version that is open, unless it has one.
  *   3. REST mode + relative path: route through ``<doc>/files/...``
  *      (``docApiPath`` picks the shared or scoped prefix).
  *      ``files/...`` srcs have the leading ``files/`` stripped first
@@ -42,10 +43,10 @@ function encodePathSegments(path: string): string {
 export async function resolveAssetUrl(src: string, docId?: string): Promise<string> {
   try {
     if (!src) return src
-    if (isAbsoluteOrData(src)) return src
+    if (isAbsoluteOrData(src)) return atOpenVersion(docId, src, getRuntimeConfig().apiBase)
 
     // Already an API path — caller did the routing; don't double-prefix.
-    if (src.startsWith('/api/') || isDocApiPath(src)) return src
+    if (src.startsWith('/api/') || isDocApiPath(src)) return atOpenVersion(docId, src, getRuntimeConfig().apiBase)
 
     const cfg = getRuntimeConfig()
     const normalized = src.replace(/^\.\//, '').replace(/^\//, '')

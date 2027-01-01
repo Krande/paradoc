@@ -1,7 +1,8 @@
 import React from 'react'
 import type { PandocBlock } from '../ast/types'
 import { getAssetTransport } from '../transport'
-import { AsyncImage } from '../ast/inlineRenderers'
+import { AsyncImage, VersionGoneText } from '../ast/inlineRenderers'
+import { VersionGoneError } from '../transport/docFetch'
 
 interface Interactive3DFigureProps {
   figureId?: string
@@ -44,6 +45,7 @@ export function Interactive3DFigure({
   // the embed's top-left toolbar; any scroll / tap brings it back.
   const [toggleVisible, setToggleVisible] = React.useState(false)
   const [posterUrl, setPosterUrl] = React.useState<string | undefined>(undefined)
+  const [versionGone, setVersionGone] = React.useState(false)
   const hideTimerRef = React.useRef<number | null>(null)
   // The interactive viewer takes exactly the static poster's size, so
   // toggling moves nothing. After that, a custom pointer-
@@ -122,7 +124,9 @@ export function Interactive3DFigure({
     transport.getThreeDMeta(docId, threeDKey).then((meta) => {
       if (canceled) return
       setPosterUrl(meta?.imageUrl)
-    }).catch(() => {})
+    }).catch((err) => {
+      if (!canceled) setVersionGone(err instanceof VersionGoneError)
+    })
     return () => {
       canceled = true
     }
@@ -194,6 +198,8 @@ export function Interactive3DFigure({
           className="max-w-full max-h-[420px] rounded border border-gray-200 bg-white"
           imgAttrs={{ loading: 'lazy' }}
         />
+      ) : versionGone ? (
+        <VersionGoneText what={`3D model ${threeDKey}`} />
       ) : (
         <div className="w-full max-h-[420px] flex flex-col items-center justify-center py-10 text-gray-400 border border-dashed border-gray-300 rounded">
           <svg

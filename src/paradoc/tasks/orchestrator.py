@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from paradoc.exceptions import BuildFailed
 
@@ -97,6 +97,7 @@ def build_document(
     pdf_overrides: Optional[dict] = None,
     fail_on_block_errors: bool = True,
     preview_dir: Optional[Path] = None,
+    also: Iterable[Any] = (),
 ):
     """Run the task DAG and compile the document.
 
@@ -137,7 +138,9 @@ def build_document(
         output is written; pass False to get the result back anyway (the errors are on `OneDoc.build_errors`).
     preview_dir : Path | None
         Export the web page with its reader into this folder, whatever the profile's `outputs`, `target` and
-        `include_frontend` say. It takes the place of the `"static"` output; the other outputs are still built.
+        `include_frontend` say, and none of the profile's outputs.
+    also : Iterable[ExportFormats | str]
+        With `preview_dir`: the formats to build beside the web page.
 
     Returns
     -------
@@ -162,7 +165,7 @@ def build_document(
         own_folders.append(Path(preview_dir))
 
     registry = TaskRegistry()
-    discover_tasks(doc_root=doc_root, registry=registry)
+    discover_tasks(doc_root=doc_root, registry=registry, explicit_modules=config.task_modules)
     if not registry.all_tasks():
         raise RuntimeError(
             f"no tasks discovered under {doc_root}; expected `tasks.py` "
@@ -231,7 +234,7 @@ def build_document(
         # True` short-circuits OneDoc's lazy lookup against
         # `source_dir/filters.py` which would otherwise re-fire and
         # either find nothing or collide on duplicate names.
-        discover_filters(doc_root=doc_root, registry=one._filter_registry)
+        discover_filters(doc_root=doc_root, registry=one._filter_registry, explicit_modules=config.filter_modules)
         n_outcomes = dispatch_outcomes(runner, one)
         if n_outcomes:
             logger.info(f"registered {n_outcomes} task-produced outcome(s) on OneDoc")
@@ -260,7 +263,7 @@ def build_document(
 
         static_cfg = config.static
         if preview_dir is not None:
-            formats = [fmt for fmt in formats if fmt != "static"] + ["static"]
+            formats = [*also, "static"]
             shown = {"target": str(Path(preview_dir).resolve()), "include_frontend": True}
             static_cfg = (static_cfg or StaticExportConfig()).model_copy(update=shown)
 

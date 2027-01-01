@@ -40,6 +40,15 @@ Schema (Q5/Q6 from the design doc):
     [build.verification.envs]
     calculix = "tests"
 
+    [tasks]
+    # Modules to import the tasks from. The `tasks.py` beside this file is
+    # then not loaded. Without it, that one is.
+    modules = ["my_project.tasks"]
+
+    [filters]
+    # The same for the filters and `filters.py`.
+    modules = ["my_project.filters"]
+
 Hard cuts deferred from Q7 hard-cuts: no `inherit = "..."` between
 profiles in v0. Each `[build.<name>]` is flat.
 
@@ -144,6 +153,12 @@ class TasksToml(_StrictModel):
     chapter_numbering: bool = True
 
 
+class ModulesToml(_StrictModel):
+    """`[tasks]` and `[filters]`: the modules to import, in place of the `tasks.py` / `filters.py` of the doc root."""
+
+    modules: list[str] = Field(default_factory=list)
+
+
 @dataclass
 class TaskConfig:
     """Loaded + resolved task config for a single profile.
@@ -154,6 +169,7 @@ class TaskConfig:
       --manifest-path`.
     - `envs`: alias -> pixi env name, profile overrides applied.
     - `fanout_overrides`: task qualname -> { axis -> [values] }.
+    - `task_modules`, `filter_modules`: `[tasks] modules` and `[filters] modules`.
     """
 
     pixi_toml: Optional[Path]
@@ -165,6 +181,16 @@ class TaskConfig:
     pdf: Optional[PdfExportConfig] = None
     profile: str = "default"
     chapter_numbering: bool = True
+    task_modules: list[str] = field(default_factory=list)
+    filter_modules: list[str] = field(default_factory=list)
+
+
+def load_filter_modules(toml_path: Path) -> list[str]:
+    """`[filters] modules` of a paradoc.toml, which need not exist. No other section is checked."""
+    if not toml_path.exists():
+        return []
+    with toml_path.open("rb") as fh:
+        return ModulesToml(**tomllib.load(fh).get("filters", {})).modules
 
 
 def load_task_config(
@@ -223,6 +249,8 @@ def load_task_config(
         pdf=profile_cfg.pdf,
         profile=profile,
         chapter_numbering=paradoc_cfg.chapter_numbering,
+        task_modules=ModulesToml(**data.get("tasks", {})).modules,
+        filter_modules=ModulesToml(**data.get("filters", {})).modules,
     )
 
 

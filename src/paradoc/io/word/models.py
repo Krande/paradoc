@@ -1,6 +1,7 @@
 """Data classes for Word document references."""
 
 import random
+import re
 from dataclasses import dataclass
 
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
@@ -14,6 +15,10 @@ from paradoc.config import create_logger
 
 logger = create_logger()
 
+# Pandoc-crossref equation numbers: "1", "1.1", "A.1", "1.2.1", "1-1", "1−1", "I.1", etc.
+_PANDOC_EQ_NUMBER_RE = re.compile(r"^(?:(?:[A-Za-z]+|\d+)[.\-\u2212:])*\d+$")
+_PANDOC_EQ_RUN_RE = re.compile(r"^\(?\s*(?:(?:[A-Za-z]+|\d+)[.\-\u2212:])*\d+\s*\)?$")
+
 
 def apply_table_format(tbl: DocxTable, tbl_format) -> None:
     """Style a table's cells: the table style, centred, header row bold, the body at the format's font.
@@ -21,6 +26,8 @@ def apply_table_format(tbl: DocxTable, tbl_format) -> None:
     Shared by captioned tables (via :meth:`DocXTableRef.format_table`) and the plain ones no caption
     ties to a paradoc table, so the two look alike.
     """
+    from .reference_helper import _is_numbered_link
+
     tbl.style = tbl_format.style
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     for i, row in enumerate(tbl.rows):
@@ -28,7 +35,9 @@ def apply_table_format(tbl: DocxTable, tbl_format) -> None:
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             for paragraph in cell.paragraphs:
                 paragraph.alignment = WD_PARAGRAPH_ALIGNMENT.RIGHT
-                for run in paragraph.runs:
+                # A reference becomes a field, which takes over the font; a link the author wrote keeps its own.
+                references = [link for link in paragraph.hyperlinks if _is_numbered_link(link._hyperlink)]
+                for run in [*paragraph.runs, *(run for link in references for run in link.runs)]:
                     font = run.font
                     font.name = tbl_format.font_style
                     font.size = Pt(tbl_format.font_size)
@@ -246,8 +255,6 @@ class DocXEquationRef:
             restart_caption_numbering: Whether to restart caption numbering
             reference_helper: Optional ReferenceHelper instance for managing cross-references
         """
-        import re
-
         from docx.oxml import OxmlElement
         from docx.oxml.ns import qn
 
@@ -281,54 +288,48 @@ class DocXEquationRef:
         logger.debug(f"[Equation] Searching for pandoc number in equation {self.semantic_id}")
 
         # Look for the number inside oMath elements
-        # The structure is typically: oMath > ... > m:r > m:t with text like "(1)"
+        # The structure is typically: oMath > ... > m:r > m:t with text like "(1)", "(1.1)", "(A.1)"
         # Pandoc-crossref places this at the VERY END of the math element
-        math_elements = p_element.findall(
-            ".//m:oMath", namespaces={"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
-        )
+        math_ns = {"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
+        math_elements = p_element.findall(".//m:oMath", namespaces=math_ns)
 
         for math_elem in math_elements:
             # Find all m:r (math runs) within this oMath
-            math_runs = math_elem.findall(
-                ".//m:r", namespaces={"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
-            )
+            math_runs = math_elem.findall(".//m:r", namespaces=math_ns)
 
             logger.debug(f"[Equation] Found {len(math_runs)} math runs in oMath element")
 
-            # Pandoc-crossref splits the number across multiple runs at the end: '(', '1', ')'
-            # We need to check if the last 3 runs match this pattern
-            if len(math_runs) >= 3:
-                # Extract text from last 3 runs
-                last_3_texts = []
-                for m_run in math_runs[-3:]:
-                    m_t = m_run.find(
-                        ".//m:t", namespaces={"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
-                    )
-                    if m_t is not None and m_t.text:
-                        last_3_texts.append(m_t.text.strip())
-                    else:
-                        last_3_texts.append("")
+            run_texts = [
+                "".join(t.text for t in m_run.findall(".//m:t", namespaces=math_ns) if t.text).strip()
+                for m_run in math_runs
+            ]
 
-                logger.debug(f"[Equation] Last 3 math run texts: {last_3_texts}")
+            # Pandoc-crossref emits the trailing number as '(' ... ')' across 3 or more runs
+            # (e.g. '(', '1.1', ')', or '(', 'A', '.1', ')', or '(', '1', '−', '1', ')'),
+            # or potentially in a single '(1.1)' run.
+            remove_from = None
+            if run_texts and run_texts[-1] == ")":
+                for idx in range(len(run_texts) - 2, -1, -1):
+                    if run_texts[idx] == "(":
+                        if _PANDOC_EQ_NUMBER_RE.match("".join(run_texts[idx + 1 : -1])):
+                            remove_from = idx
+                        break
+                    if run_texts[idx] == ")":
+                        break
+            elif (
+                run_texts
+                and run_texts[-1].startswith("(")
+                and run_texts[-1].endswith(")")
+                and _PANDOC_EQ_NUMBER_RE.match(run_texts[-1][1:-1].strip())
+            ):
+                remove_from = len(run_texts) - 1
 
-                # Check if pattern is: '(', digit, ')'
-                if (
-                    len(last_3_texts) == 3
-                    and last_3_texts[0] == "("
-                    and last_3_texts[1].isdigit()
-                    and last_3_texts[2] == ")"
-                ):
-
-                    logger.debug(
-                        f"[Equation] Found pandoc number pattern at end: {last_3_texts} - removing last 3 runs"
-                    )
-                    # Remove the last 3 math runs
-                    for m_run in math_runs[-3:]:
-                        m_run.getparent().remove(m_run)
-                else:
-                    logger.debug("[Equation] No pandoc number pattern found at end")
+            if remove_from is not None:
+                logger.debug(f"[Equation] Found pandoc number pattern at end: {run_texts[remove_from:]} - removing")
+                for m_run in math_runs[remove_from:]:
+                    m_run.getparent().remove(m_run)
             else:
-                logger.debug("[Equation] Not enough math runs to contain pandoc number pattern")
+                logger.debug("[Equation] No pandoc number pattern found at end")
 
         # Also check for numbers in regular text runs outside oMath (fallback)
         runs = p_element.findall(
@@ -338,7 +339,7 @@ class DocXEquationRef:
 
         for run in runs:
             # Skip runs that contain math elements (oMath) - we already handled those
-            if run.find(".//m:oMath", namespaces={"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}):
+            if run.find(".//m:oMath", namespaces=math_ns):
                 continue
 
             t_elements = run.findall(
@@ -347,12 +348,12 @@ class DocXEquationRef:
             for t_elem in t_elements:
                 if t_elem.text:
                     text = t_elem.text.strip()
-                    # Match patterns like "(1)", " (1) ", "(2)", etc.
-                    if re.match(r"^\(?\s*\d+\s*\)?$", text):
+                    # Match patterns like "(1)", "(1.1)", "(A.1)", etc.
+                    if _PANDOC_EQ_RUN_RE.match(text):
                         logger.debug(f"[Equation] Found pandoc number in regular run: '{t_elem.text}' in run")
                         pandoc_number_run = run
                         break
-            if pandoc_number_run:
+            if pandoc_number_run is not None:
                 break
 
         if not pandoc_number_run:
