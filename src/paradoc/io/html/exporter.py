@@ -11,6 +11,7 @@ import pypandoc
 from paradoc import OneDoc
 from paradoc.citation import FILTER_PATH as SHELF_CITATION_FILTER
 from paradoc.io.images import FILE_COMMENT, ImageFinder, join_files_with_own_names
+from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import crossref_args, crossref_filters
 from paradoc.utils import ImageNames, copy_figures_to_dist
 
@@ -106,7 +107,11 @@ class HTMLExporter:
         # Shelf citation filter is appended after pandoc-crossref so
         # cross-references are already resolved by the time we walk
         # Cite nodes. The filter no-ops when its env vars are unset.
-        filters = [*crossref_filters(one.chapter_numbering), str(SHELF_CITATION_FILTER)]
+        filters = [
+            *img_tag_filters(combined_str),
+            *crossref_filters(one.chapter_numbering),
+            str(SHELF_CITATION_FILTER),
+        ]
         with _shelf_citation_env(one):
             html_str = pypandoc.convert_text(
                 combined_str,
