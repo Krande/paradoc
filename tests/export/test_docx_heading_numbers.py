@@ -9,7 +9,8 @@ import re
 
 import pytest
 from docx import Document
-from docx.oxml import OxmlElement
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 
 from paradoc import MY_DOCX_TMPL, OneDoc
@@ -282,3 +283,199 @@ def test_lists_still_restart(tmp_path):
     words = ["one", "two", "three", "four", "bullet", "dot", "five", "six"]
     assert got == [(numbers.get(word, "*"), f"{part} {word}") for part in "abc" for word in words]
     assert _headings(path) == ["1 Main", "2 More", "3 Last", "Appendix A First", "A.1 Alpha"]
+
+
+def _check_numbering_xml(document, *roots):
+    """Every id in numbering.xml is unique, and every numId and styleId used in ``roots`` exists."""
+    numbering = document.part.numbering_part.element
+    anum_ids = [a.get(qn("w:abstractNumId")) for a in numbering.findall(qn("w:abstractNum"))]
+    assert len(anum_ids) == len(set(anum_ids)), anum_ids
+    num_ids = [n.get(qn("w:numId")) for n in numbering.findall(qn("w:num"))]
+    assert len(num_ids) == len(set(num_ids)), num_ids
+    for num in numbering.findall(qn("w:num")):
+        assert _val(num, "w:abstractNumId") in set(anum_ids)
+
+    style_ids = {s.get(qn("w:styleId")) for s in document.styles.element.findall(qn("w:style"))}
+    for root in roots:
+        used_nums = [e.get(qn("w:val")) for e in root.iter(qn("w:numId"))]
+        assert set(used_nums) <= set(num_ids), set(used_nums) - set(num_ids)
+        used_styles = {e.get(qn("w:val")) for tag in ("w:pStyle", "w:rStyle", "w:tblStyle") for e in root.iter(qn(tag))}
+        assert used_styles <= style_ids, used_styles - style_ids
+
+
+def _paragraphs_numbered(numbering: _Numbering, root) -> list[tuple[str, str | None, str]]:
+    """(shown number, own numId, text) of each non-empty paragraph under ``root``."""
+    out = []
+    for p in root.iter(qn("w:p")):
+        text = "".join(t.text or "" for t in p.iter(qn("w:t"))).strip()
+        if text:
+            out.append((numbering.next(p), _val(p, "w:pPr/w:numPr/w:numId"), text))
+    return out
+
+
+CELL_LISTS_GRID = """
++---------------------+---------------------+
+| - {0} cell bul 1    | 1. {0} cell a1      |
+| - {0} cell bul 2    | 2. {0} cell a2      |
++---------------------+---------------------+
+| 1. {0} cell b1      | 1. {0} cell c1      |
+| 2. {0} cell b2      | 2. {0} cell c2      |
++---------------------+---------------------+
+"""
+
+CELL_LISTS_MIXED = """
++-------------------------+-------------------------+
+| {0} header left         | {0} header right        |
++=========================+=========================+
+| {0} plain cell          | 1. {0} first 1          |
+|                         | 2. {0} first 2          |
++-------------------------+-------------------------+
+| - {0} two bul 1         | 1. {0} outer 1          |
+| - {0} two bul 2         |     a. {0} inner a      |
+|                         |     b. {0} inner b      |
+| 1. {0} two num 1        | 2. {0} outer 2          |
+| 2. {0} two num 2        |                         |
++-------------------------+-------------------------+
+
+1. {0} body 1
+2. {0} body 2
+"""
+
+CELL_LISTS_NUMBERED_FIRST = """
++---------------------+---------------------+
+| 1. mn4 lead 1       | - mn4 side bul 1    |
+| 2. mn4 lead 2       | - mn4 side bul 2    |
++---------------------+---------------------+
+"""
+
+
+def test_lists_in_table_cells(tmp_path):
+    """Each list in a table cell gets its own numbering definition, without numbering plain cells."""
+    files = {
+        "00-main/a.md": "# Main\n" + CELL_LISTS_GRID.format("mn1"),
+        "00-main/b.md": "# Second\n" + CELL_LISTS_MIXED.format("mn2"),
+        "00-main/c.md": "# Third\n" + CELL_LISTS_NUMBERED_FIRST,
+        "00-main/main.md": "# Fourth\n\n- mn3 text bul 1\n- mn3 text bul 2\n",
+        "01-app/a.md": "# First\n" + CELL_LISTS_GRID.format("ap1") + "\n" + CELL_LISTS_MIXED.format("ap2"),
+    }
+    document = Document(_docx(tmp_path, files))
+    _check_numbering_xml(document, document.element.body)
+
+    rows = _paragraphs_numbered(_Numbering(document), document.element.body)
+    by_text = {text: (shown, num_id) for shown, num_id, text in rows}
+
+    for part in ("mn1", "ap1"):
+        grid_lists = [
+            (("*", f"{part} cell bul 1"), ("*", f"{part} cell bul 2")),
+            (("1.", f"{part} cell a1"), ("2.", f"{part} cell a2")),
+            (("1.", f"{part} cell b1"), ("2.", f"{part} cell b2")),
+            (("1.", f"{part} cell c1"), ("2.", f"{part} cell c2")),
+        ]
+        list_num_ids = []
+        for (exp1, txt1), (exp2, txt2) in grid_lists:
+            (shown1, nid1), (shown2, nid2) = by_text[txt1], by_text[txt2]
+            assert (shown1, shown2) == (exp1, exp2), (txt1, txt2)
+            assert nid1 is not None and nid1 == nid2
+            list_num_ids.append(nid1)
+        assert len(set(list_num_ids)) == 4
+
+    for part in ("mn2", "ap2"):
+        for plain in ("header left", "header right", "plain cell"):
+            assert by_text[f"{part} {plain}"] == ("", None), (part, plain)
+        expected = [
+            ("1.", "first 1"),
+            ("2.", "first 2"),
+            ("*", "two bul 1"),
+            ("*", "two bul 2"),
+            ("1.", "two num 1"),
+            ("2.", "two num 2"),
+            ("1.", "outer 1"),
+            ("a.", "inner a"),
+            ("b.", "inner b"),
+            ("2.", "outer 2"),
+            ("1.", "body 1"),
+            ("2.", "body 2"),
+        ]
+        assert [(by_text[f"{part} {label}"][0], label) for _, label in expected] == expected
+        outer_ids = {by_text[f"{part} outer 1"][1], by_text[f"{part} outer 2"][1]}
+        inner_ids = {by_text[f"{part} inner a"][1], by_text[f"{part} inner b"][1]}
+        assert len(outer_ids) == 1 and len(inner_ids) == 1 and outer_ids != inner_ids
+
+    assert (by_text["mn4 lead 1"][0], by_text["mn4 lead 2"][0]) == ("1.", "2.")
+    assert by_text["mn4 lead 1"][1] == by_text["mn4 lead 2"][1]
+    assert (by_text["mn4 side bul 1"][0], by_text["mn4 side bul 2"][0]) == ("*", "*")
+    assert by_text["mn3 text bul 1"][0] == "*" and by_text["mn3 text bul 2"][0] == "*"
+
+
+FOOTNOTE_LISTS = """# {0} heading
+
+Lead[^1] and second.[^2]
+
++------------------------+
+| Cell with note.[^3]    |
++------------------------+
+
+[^1]:
+    {0} note intro.
+
+    - {0} fn1 bul 1
+    - {0} fn1 bul 2
+
+    1. {0} fn1 num 1
+    2. {0} fn1 num 2
+
+[^2]:
+    1. {0} fn2 top 1
+        a. {0} fn2 sub a
+        b. {0} fn2 sub b
+    2. {0} fn2 top 2
+
+[^3]:
+    1. {0} fn3 cell 1
+    2. {0} fn3 cell 2
+"""
+
+
+def test_lists_in_footnotes(tmp_path):
+    """Lists in footnotes have their own numbering definitions in numbering.xml across main and appendix."""
+    template = Document(MY_DOCX_TMPL)
+    compact = template.styles.add_style("Compact", template.styles["Normal"].type)
+    compact._element.set(qn("w:styleId"), "xCompact")
+    template_path = tmp_path / "main_tmpl.docx"
+    template.save(template_path)
+
+    files = {
+        "00-main/a.md": FOOTNOTE_LISTS.format("m1") + "\n1. m1 body 1\n2. m1 body 2\n",
+        "00-main/b.md": FOOTNOTE_LISTS.format("m2"),
+        "00-main/main.md": "# Plain\n\nText.\n",
+        "01-app/a.md": FOOTNOTE_LISTS.format("ap"),
+    }
+    document = Document(_docx(tmp_path, files, main_tmpl=template_path))
+    footnotes = parse_xml(document.part.rels.part_with_reltype(RT.FOOTNOTES).blob)
+    _check_numbering_xml(document, document.element.body, footnotes)
+
+    body_rows = _paragraphs_numbered(_Numbering(document), document.element.body)
+    body_by_text = {text: (shown, num_id) for shown, num_id, text in body_rows}
+    assert body_by_text["m1 body 1"][0] == "1." and body_by_text["m1 body 2"][0] == "2."
+    assert body_by_text["Cell with note."][0] == ""
+
+    note_rows = _paragraphs_numbered(_Numbering(document), footnotes)
+    by_text = {text: (shown, num_id) for shown, num_id, text in note_rows}
+
+    all_list_ids = [body_by_text["m1 body 1"][1]]
+    for part in ("m1", "m2", "ap"):
+        assert by_text[f"{part} note intro."] == ("", None)
+        pairs = [
+            (("*", f"{part} fn1 bul 1"), ("*", f"{part} fn1 bul 2")),
+            (("1.", f"{part} fn1 num 1"), ("2.", f"{part} fn1 num 2")),
+            (("1.", f"{part} fn2 top 1"), ("2.", f"{part} fn2 top 2")),
+            (("a.", f"{part} fn2 sub a"), ("b.", f"{part} fn2 sub b")),
+            (("1.", f"{part} fn3 cell 1"), ("2.", f"{part} fn3 cell 2")),
+        ]
+        for (exp1, txt1), (exp2, txt2) in pairs:
+            (shown1, nid1), (shown2, nid2) = by_text[txt1], by_text[txt2]
+            assert (shown1, shown2) == (exp1, exp2), (txt1, txt2)
+            assert nid1 is not None and nid1 == nid2
+            all_list_ids.append(nid1)
+
+    assert len(set(all_list_ids)) == len(all_list_ids)
