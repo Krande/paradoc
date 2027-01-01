@@ -7,6 +7,7 @@ import pathlib
 import posixpath
 import re
 import shutil
+import stat
 from typing import TYPE_CHECKING
 
 import pypandoc
@@ -20,29 +21,72 @@ if TYPE_CHECKING:
     from paradoc import OneDoc
 
 
+def leads_outside(folder: pathlib.Path, path: str | pathlib.Path) -> bool:
+    """Whether what is written to ``path`` in ``folder`` lands outside it: by ``..``, as an absolute path, or
+    through a link."""
+    root = os.path.join(folder, "")
+    target = os.path.join(root, path)
+    if target.startswith(root) and not _may_turn_off(root, target[len(root) :].replace("/", os.sep).split(os.sep)):
+        return False  # without resolving both, which takes much longer
+    return not pathlib.Path(target).resolve().is_relative_to(pathlib.Path(folder).resolve())
+
+
+def _may_turn_off(step: str, parts: list[str]) -> bool:
+    """Whether one of ``parts``, each in the one before and the first in ``step``, is a link or a ``..``."""
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if not part.rstrip(". "):  # Windows leaves out spaces and dots at the end of a name
+            return True
+        step = os.path.join(step, part)
+        try:
+            found = os.lstat(step)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISLNK(found.st_mode) or getattr(found, "st_reparse_tag", 0):  # the latter: a Windows junction
+            return True
+    return False
+
+
+def path_inside(folder: pathlib.Path, path: str | pathlib.Path) -> pathlib.Path:
+    """``path`` in ``folder``, to write to. An error if that leads out of the folder."""
+    if leads_outside(folder, path):
+        raise OSError(f'"{path}" leads out of the output folder "{folder}", by its path or a link: nothing is written')
+    return pathlib.Path(folder) / path
+
+
 class ImageNames:
     """The names a document's images are published under, all in one folder.
 
     An image keeps the path the markdown gives it. Markdown files in different folders can use one path
     for different files, though: the first keeps it, and another content gets ``_images/<hash>-<name>``.
-    So does a path that leaves the folder (``../``, absolute).
+    So does a path that leaves the folder (``../``, absolute, or a link in ``folder``, where the images are
+    written to).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, folder: pathlib.Path | None = None) -> None:
+        self._folder = folder
         self._content: dict[str, str] = {}
+
+    def leaves(self, path: str) -> bool:
+        """Whether an image can't keep ``path``. Any ``..`` counts: one that comes back names the folder itself."""
+        parts = path.replace("\\", "/").split("/")
+        if ".." in parts or not parts[0] or pathlib.PurePath(path).drive:
+            return True
+        return self._folder is not None and leads_outside(self._folder, path)
 
     def name(self, path: str, file: pathlib.Path) -> str:
         """The name to publish ``file`` under, which the markdown calls ``path``."""
         digest = hashlib.sha256(file.read_bytes()).hexdigest()
         key = os.path.normcase(posixpath.normpath(path))
-        outside = path.startswith("/") or ".." in pathlib.PurePosixPath(path).parts
-        if not outside and self._content.setdefault(key, digest) == digest:
+        if not self.leaves(path) and self._content.setdefault(key, digest) == digest:
             return path
         return f"_images/{digest[:8]}-{file.name}"
 
 
 def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
-    """Copy each rendered figure into `dest_dir`.
+    """Copy each rendered figure into `dest_dir`, under its own path or, if that leaves the folder, the name
+    that `ImageNames` gives it.
 
     A figure can come from one of two places:
 
@@ -58,6 +102,7 @@ def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
     """
     source_dir = pathlib.Path(one.source_dir)
     build_dir = pathlib.Path(one.build_dir)
+    names = ImageNames(dest_dir)
     for fig in one.figures.values():
         md_path = fig.md_instance.path
         candidates = [md_path.parent / fig.file_path]
@@ -71,7 +116,8 @@ def copy_figures_to_dist(one: OneDoc, dest_dir: pathlib.Path):
         if source_path is None:
             continue
 
-        new_fig_path = dest_dir / fig.file_path
+        leaves = names.leaves(fig.file_path)
+        new_fig_path = path_inside(dest_dir, names.name(fig.file_path, source_path) if leaves else fig.file_path)
         if not new_fig_path.parent.exists():
             new_fig_path.parent.mkdir(parents=True)
         if new_fig_path.is_file() and filecmp.cmp(source_path, new_fig_path, shallow=False):

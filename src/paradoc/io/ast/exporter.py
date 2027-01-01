@@ -24,7 +24,7 @@ from paradoc.docstore.static_plots import (
 from paradoc.io.file_names import join_with_own_names
 from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import crossref_args, crossref_filters
-from paradoc.utils import ImageNames
+from paradoc.utils import ImageNames, path_inside
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
@@ -1309,7 +1309,7 @@ class ASTExporter:
         """
         import shutil
 
-        names = ImageNames()
+        names = ImageNames(output_dir)
         copied = skipped = 0
         for bundle in sections:
             for img_info in self._extract_images_with_source(bundle.get("doc", {}).get("blocks", [])):
@@ -1343,6 +1343,7 @@ class ASTExporter:
 
                 dest = output_dir / name
                 try:
+                    path_inside(output_dir, name)
                     if dest.resolve() != resolved.resolve():
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(resolved, dest)
