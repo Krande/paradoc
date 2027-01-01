@@ -22,6 +22,7 @@ from paradoc.docstore.static_plots import (
     plot_file_name,
 )
 from paradoc.io.file_names import join_with_own_names
+from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import crossref_args, crossref_filters
 from paradoc.utils import ImageNames, path_inside
 
@@ -269,8 +270,13 @@ class ASTExporter:
                 ],
                 # Shelf citation filter appended after pandoc-crossref;
                 # it's a no-op when bibliography_file is unset.
-                filters=[*crossref_filters(one.chapter_numbering), str(SHELF_CITATION_FILTER)],
+                filters=[
+                    *img_tag_filters(combined_str),
+                    *crossref_filters(one.chapter_numbering),
+                    str(SHELF_CITATION_FILTER),
+                ],
             )
+        one._add_html_only_pictures(remote=False)  # the files of those are not in the bundle
         try:
             ast = json.loads(ast_json)
         except Exception as e:
