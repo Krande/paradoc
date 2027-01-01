@@ -48,6 +48,16 @@ def origin_allowed(origin: Optional[str]) -> bool:
     return origin is None or origin in FROM_DISK or is_local_page(origin)
 
 
+def own_page(origin: Optional[str], host_header: Optional[str], listens_on: str) -> bool:
+    """Whether the request comes from a page of the server's own, or from a program: never from a page on disk.
+
+    A server that was started on another address knows its page by the name it was sent to."""
+    if origin is None or is_local_page(origin):
+        return True
+    name = _host_name(origin)
+    return not is_this_computer(listens_on) and name is not None and name == _host_name(f"//{host_header}")
+
+
 def host_allowed(host_header: Optional[str], listens_on: str) -> bool:
     """Whether the request was sent to a name of this computer.
 

@@ -100,9 +100,13 @@ class OwnOutput:
         found = []
         for folder, folders, names in os.walk(self._source_dir):
             folders[:] = [name for name in folders if not self.covers(os.path.join(folder, name))]
-            path, real = pathlib.Path(folder), pathlib.Path(folder).resolve()
-            found += [path / name for name in names if not self._is_file(real / name)]
+            found += [pathlib.Path(folder, name) for name in self.not_written(folder, names)]
         return [path for path in found if path.is_file()]
+
+    def not_written(self, folder: pathlib.Path | str, names: Iterable[str]) -> list[str]:
+        """The names of files in a folder that is not output, without those that are output themselves."""
+        real = pathlib.Path(folder).resolve()
+        return [name for name in names if not self._is_file(real / name)]
 
     def _in_source(self, path: pathlib.Path) -> bool:
         return any(root in path.parents for root in self._roots)

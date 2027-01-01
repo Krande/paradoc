@@ -40,7 +40,7 @@ document.addEventListener("DOMContentLoaded", function() {
             }
 
             header.id = header.id || "heading" + number;
-            header.textContent = number + " " + header.textContent;
+            header.prepend(number + " ");
 
             const link = document.createElement("a");
             link.href = "#" + header.id;

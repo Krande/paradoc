@@ -93,8 +93,8 @@ A build that lost content still writes every output, then lists what is missing 
 - a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document
   shows and that is not found.
 
-Other commands: `paradoc dev <doc_dir>` (build, serve on this computer and live-reload; `--host 0.0.0.0` opens it to
-the network), `paradoc publish <doc_dir>`
+Other commands: `paradoc dev <doc_dir>` (build the web page, serve it on this computer and live-reload; `--also docx`
+builds that format too, `--host 0.0.0.0` opens the page to the network), `paradoc publish <doc_dir>`
 (compile and upload to a running `paradoc-serve`), `paradoc record-glb <source>` (see
 [3D models](docs/3d_models.md)).
 
