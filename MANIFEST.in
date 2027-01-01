@@ -5,6 +5,8 @@ include src/paradoc/resources/template.docx
 include src/paradoc/resources/template_blank.docx
 include src/paradoc/frontend/resources/frontend.zip
 include src/paradoc/io/html/js/*.js
+include src/paradoc/io/*.lua
+include src/paradoc/numbering/*.lua
 include src/paradoc/io/pdf/*.css
 include src/paradoc/io/word/compose/templates/*.xml
 include src/paradoc/serve/migrations/*.sql

@@ -12,7 +12,7 @@ import pypandoc
 
 from paradoc import OneDoc
 from paradoc.io.images import read_document
-from paradoc.numbering import crossref_args
+from paradoc.numbering import CROSSREF_FILTERS, crossref_args
 from paradoc.utils import copy_figures_to_dist
 
 #: Text width of pandoc's default ODT page: US Letter less its 1 in margins.
@@ -77,6 +77,6 @@ class OdtExporter:
                 f"--metadata-file={one.metadata_file}",
                 *crossref_args(one.chapter_numbering),
             ],
-            filters=["pandoc-crossref", str(image_width_filter(out_dir))],
+            filters=[*CROSSREF_FILTERS, str(image_width_filter(out_dir))],
         )
         print(f'Successfully exported ODT to "{dest_file}"')

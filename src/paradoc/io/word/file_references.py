@@ -1,4 +1,7 @@
-"""References from one markdown file to an item in another, and to headings, in a DOCX.
+"""References in a DOCX: the pandoc filters that keep their labels, and those to another file or to a heading.
+
+pandoc-crossref makes a link of every reference, whatever the metadata says, so that the label tells which item is
+meant. What the author wrote in or around such a link is marked, as a number can be in it too.
 
 Each markdown file is converted on its own, so pandoc-crossref knows neither the labels of the other files nor
 their numbers, and a heading's number starts at 1 in every file. For such references the whole document goes
@@ -6,7 +9,7 @@ through pandoc once more, numbered as for the HTML export, and what pandoc-cross
 them there is put into the file before its conversion, with a placeholder field for every number. Once the document
 is complete, :func:`complete_fields` turns the placeholders into fields that point at bookmarks.
 
-A document without such references is converted as if this module did not exist.
+A document without such references goes through pandoc only once.
 """
 
 from __future__ import annotations
@@ -25,7 +28,8 @@ from docx.oxml.ns import qn
 
 from paradoc.config import logger
 from paradoc.io.images import FILE_COMMENT, join_files
-from paradoc.numbering import crossref_args, label_chapters
+from paradoc.io.img_tags import img_tag_filters
+from paradoc.numbering import CROSSREF_FILTERS, crossref_args, label_chapters
 
 from .fields import split_run
 from .pandoc_bookmarks import identifiers_in_markdown
@@ -45,6 +49,11 @@ _PLACEHOLDER = "PARADOC_REFERENCE"
 
 #: The same for a heading that references point at: the label follows as JSON.
 _HEADING = "PARADOC_HEADING"
+
+#: An instruction that marks a link as the author's own, and one for the end of the author's words before a number.
+#: Neither is in a field, and the finished document has none of them.
+OWN_LINK = "PARADOC_OWN_LINK"
+WORDS_END = "PARADOC_WORDS_END"
 
 #: Inline elements that only format what is in them.
 _FORMATTING = {"Emph", "Strong", "Strikeout", "Superscript", "Subscript", "SmallCaps", "Underline"}
@@ -130,14 +139,10 @@ local function joined_identifiers(text)
 end
 
 function Pandoc(doc)
-  local parts, meta, links = {}, doc.meta, ''
-  local links_default = meta.linkReferences
+  local parts, meta = {}, doc.meta
   local joined, appendix = doc.blocks[1].text, tonumber(doc.blocks[1].identifier)
   for i = 2, #doc.blocks do
     local part = pandoc.read(doc.blocks[i].text, 'markdown')
-    local setting = part.meta.linkReferences
-    if setting == nil then setting = links_default end
-    links = links .. (setting == true and '1' or '0')
     for name, value in pairs(part.meta) do meta[name] = value end
     parts[i - 2] = part.blocks
   end
@@ -156,13 +161,61 @@ function Pandoc(doc)
     end):walk({traverse = 'topdown', Cite = mark_cite}))
   end
 
-  meta['paradoc-links'] = links
   meta.linkReferences = true
   meta.nameInLink = false
   return pandoc.Pandoc(blocks, meta)
 end
 """
 )
+
+# Runs right before pandoc-crossref. It turns the links on, and marks what the author wrote: a link to an item, and
+# the end of the words before a number. Without the metadata's linkReferences a reference to what has no number in
+# Word, a listing say, goes into a span, for _LUA_UNLINK.
+_LUA_MARK = f"""
+local function run(instruction)
+  return pandoc.RawInline('openxml', '<w:r><w:instrText>' .. instruction .. '</w:instrText></w:r>')
+end
+
+function Pandoc(doc)
+  local plain = doc.meta.linkReferences ~= true
+  doc.meta.linkReferences = true
+  doc.blocks = doc.blocks:walk({{
+    Link = function(link)
+      if link.target:match('^#fig:') or link.target:match('^#tbl:') or link.target:match('^#eq:') then
+        link.content:insert(1, run('{OWN_LINK}'))
+        return link
+      end
+    end,
+    Cite = function(cite)
+      local unlink = false
+      for _, c in ipairs(cite.citations) do
+        local kind = c.id:match('^(%a+):')
+        kind = kind and kind:lower()
+        if #c.prefix > 0 and (kind == 'fig' or kind == 'tbl' or kind == 'eq') then
+          c.prefix:insert(run('{WORDS_END}'))
+        end
+        unlink = unlink or plain and (kind == 'lst' or kind == 'sec')
+      end
+      return unlink and pandoc.Span({{cite}}, {{class = 'paradoc-unlink'}}) or cite
+    end,
+  }})
+  return doc
+end
+"""
+
+# Runs after pandoc-crossref, for the files with such references.
+_LUA_UNLINK = """
+function Span(span)
+  if span.classes:includes('paradoc-unlink') then
+    return span.content:walk({
+      Link = function(link)
+        if link.target:match('^#lst:') or link.target:match('^#sec:') then return link.content end
+      end,
+    })
+  end
+end
+"""
+_UNLINKED = re.compile(r"@\{?(?:[Ll]st|[Ss]ec):")
 
 _LUA_REPLACE = (
     _LUA_KEY
@@ -253,16 +306,20 @@ def _shown(label: str, number: str, number_only: bool) -> str:
     return number if number_only else f"{_CAPTION_LABELS[label.split(':')[0]]} {number}"
 
 
+def placeholder(label: str, number: str, number_only: bool) -> str:
+    """The instruction of a field that :func:`complete_fields` points at its bookmark."""
+    return f" {_PLACEHOLDER} {json.dumps([label, number, number_only])} "
+
+
 def _field(label: str, number: str, number_only: bool) -> dict:
-    """The placeholder for a reference's field. Its text is none that a search for "Figure 1" in the document
-    could take for a reference, as a label such as "fig:figure1" would be."""
+    """The placeholder for a reference's field."""
 
     def char(kind: str) -> str:
         return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
 
-    instruction = escape(json.dumps([label, number, number_only]))
+    instruction = escape(placeholder(label, number, number_only))
     runs = (
-        f'{char("begin")}<w:r><w:instrText xml:space="preserve"> {_PLACEHOLDER} {instruction} </w:instrText></w:r>'
+        f'{char("begin")}<w:r><w:instrText xml:space="preserve">{instruction}</w:instrText></w:r>'
         f'{char("separate")}<w:r><w:t xml:space="preserve">¿?</w:t></w:r>{char("end")}'
     )
     text = [["paradoc-text", _shown(label, number, number_only)]]
@@ -374,12 +431,12 @@ class FileReferences:
         self._texts = [md.read_built_file() for md in [*one_doc.md_files_main, *one_doc.md_files_app]]
         #: The labels the replaced references point at.
         self.labels: set[str] = set()
-        #: Whether pandoc-crossref makes links of the references in every file; None if nothing depended on it.
-        self.links: bool | None = None
-        self._file_links: list[bool] = []
-        #: Whether a file's references are replaced by fields.
-        self.placed = False
-        self._filters: dict[int, list[str]] = {}
+        #: The filters of a file before and after those that every file has.
+        self._before: dict[int, list[str]] = {}
+        self._after: dict[int, list[str]] = {}
+        self._mark, self._unlink = self._dir / "mark.lua", self._dir / "unlink.lua"
+        self._mark.write_text(_LUA_MARK, encoding="utf-8")
+        self._unlink.write_text(_LUA_UNLINK, encoding="utf-8")
 
         if not self._needed():
             return
@@ -392,7 +449,14 @@ class FileReferences:
 
     def filters(self, index: int) -> list[str]:
         """The pandoc filters for the file at an index (main files first)."""
-        return self._filters.get(index, ["pandoc-crossref"])
+        unlink = [str(self._unlink)] if _UNLINKED.search(self._texts[index]) else []
+        return [
+            *self._before.get(index, []),
+            str(self._mark),
+            *CROSSREF_FILTERS,
+            *unlink,
+            *self._after.get(index, []),
+        ]
 
     def _needed(self) -> bool:
         """Whether a file may have a reference that is not to an item of its own."""
@@ -404,15 +468,7 @@ class FileReferences:
             others = set().union(*declared[:i], *declared[i + 1 :])
             if any(label.startswith("sec:") or label not in declared[i] or label in others for label in labels):
                 return True
-        # Without links only the number tells which item is meant, and it restarts in every file.
-        if not any(references[1:]):
-            return False
-        try:
-            links = _links(self._read([text if "linkReferences" in text else "" for text in self._texts]))
-        except RuntimeError as e:
-            logger.warning(f"[WordExporter] The setting linkReferences can't be read: {e}")
-            return False
-        return any(labels and not link for labels, link in zip(references[1:], links[1:]))
+        return False
 
     def _read(self, texts: list[str], joined: str = "") -> dict:
         """The texts of the files as one document of pandoc's JSON, with the document's metadata.
@@ -446,8 +502,6 @@ class FileReferences:
     def _number_document(self) -> dict:
         """The document as pandoc's JSON, numbered as for the HTML export, without its plain paragraphs."""
         ast = self._read(self._texts, join_files(self._one))
-        self._file_links = _links(ast)
-        self.links = all(self._file_links)
         # Always, as Word letters the headings of the appendix also without chapter numbers in the captions.
         label_chapters(ast)
         ast["blocks"] = [block for block in ast["blocks"] if not _is_plain_paragraph(block)]
@@ -457,7 +511,7 @@ class FileReferences:
                 "json",
                 format="json",
                 extra_args=[*_MEMORY, *crossref_args(getattr(self._one, "chapter_numbering", True))],
-                filters=["pandoc-crossref"],
+                filters=[*img_tag_filters(*self._texts), *CROSSREF_FILTERS],
                 verify_format=False,
             )
         )
@@ -485,15 +539,11 @@ class FileReferences:
         for index, citations in used.items():
             for key, inlines in citations.items():
                 labels = {node["c"][2][0][1:] for node in _walk(inlines) if _is_reference(node)}
-                if not any(
-                    label.startswith("sec:") or declared.get(label) != index or (index and not self._file_links[index])
-                    for label in labels
-                ):
+                if not any(label.startswith("sec:") or declared.get(label) != index for label in labels):
                     continue
                 self.labels |= labels
                 div = {"t": "Div", "c": [["", [], [["key", key]]], [{"t": "Plain", "c": _resolved(inlines)}]]}
                 replacements.setdefault(index, []).append(div)
-        self.placed = bool(replacements)
 
         marks: dict[int, dict[str, str]] = {}
         for label in self.labels & set(headings):
@@ -517,12 +567,9 @@ class FileReferences:
                 f"local data = {_lua_string(json.dumps(document))}\nlocal marks = {{{table}}}\n{_LUA_REPLACE}",
                 encoding="utf-8",
             )
-            self._filters[index] = [str(script), "pandoc-crossref", *([str(images)] if index in replacements else [])]
-
-
-def _links(ast: dict) -> list[bool]:
-    """Whether the setting linkReferences is on, for each file :data:`_LUA_READ` read."""
-    return [digit == "1" for digit in re.search('"([01]+)"', json.dumps(ast["meta"]["paradoc-links"]))[1]]
+            self._before[index] = [str(script)]
+            if index in replacements:
+                self._after[index] = [str(images)]
 
 
 class _Bookmarks:

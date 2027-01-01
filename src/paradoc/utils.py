@@ -15,6 +15,7 @@ from paradoc.config import logger
 
 from .common import MarkDownFile, Table
 from .equations import Equation
+from .numbering import CROSSREF_FILTERS
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
@@ -134,7 +135,7 @@ def convert_markdown(
             format="markdown",
             outputfile=str(dest),
             extra_args=extra_args,
-            filters=["pandoc-crossref"],
+            filters=[*CROSSREF_FILTERS],
             sandbox=False,
         )
         logger.info(output)

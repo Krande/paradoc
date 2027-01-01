@@ -95,7 +95,7 @@ def test_words_around_a_number_and_words_of_a_link_stay(export):  # noqa: F811
     main = f"{ITEMS}\n# Two\n\n{_items('b')}\n| x |\n|---|\n| {refs} |\n\nText.[^1]\n\n[^1]: {refs}\n"
     docx, _, word = export({"00-main/1.md": main})
 
-    assert docx == ["compare Figure 2.1 left and the sketch and Figure 1"] * 2
+    assert docx == ["compare 2.1 left and the sketch and Figure 1"] * 2
     assert _links_to_items(word) == ["fig:b1"] * 2
 
 

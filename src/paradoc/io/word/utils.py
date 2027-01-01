@@ -12,6 +12,7 @@ from docx.text.paragraph import Paragraph
 from paradoc.common import MY_DOCX_TMPL, MarkDownFile
 from paradoc.config import logger
 from paradoc.io.word.compose.composer import Composer
+from paradoc.numbering import CROSSREF_FILTERS
 from paradoc.utils import get_list_of_files
 
 
@@ -202,7 +203,7 @@ def convert_markdown_dir_to_docx(source, dest, dest_format, extra_args, style_do
             format="markdown",
             outputfile=str(new_file),
             extra_args=extra_args,
-            filters=["pandoc-crossref"],
+            filters=[*CROSSREF_FILTERS],
             sandbox=False,
         )
         logger.info(output)

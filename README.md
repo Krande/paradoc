@@ -87,7 +87,8 @@ A build that lost content still writes every output, then lists what is missing 
   `sec` and `lst`), or `@fig:name` to something without a number, such as a figure without a caption. The output shows
   `¿fig:name?` there; before, the build succeeded with that. To write it as plain text, use `\@fig:name` or backticks;
 - a `filters.py` that raises when it is loaded;
-- a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked;
+- a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked. An HTML
+  `<img src="...">` is a picture in every format, with its `alt`, `width` and `height`; one without `src` fails;
 - a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document
   shows and that is not found.
 

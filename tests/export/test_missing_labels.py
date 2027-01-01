@@ -1,6 +1,7 @@
 """A reference to a label that nothing in the document has fails the build, once the output is written."""
 
 import os
+import re
 import shutil
 import time
 
@@ -168,6 +169,24 @@ See [x](#eq:e), [x](#tbl:t), [x](#lst:code), [x](#fig:right), [x](#fig:group), [
 [@eq:e; @tbl:t].
 """
     assert _build(_doc(tmp_path, {"00-main/a.md": one, "00-main/b.md": two}), tmp_path, fmt) == []
+
+
+@pytest.mark.parametrize("fmt", [*FORMATS, "static"])
+def test_labels_of_pictures_written_as_html_tags(tmp_path, fmt):
+    """In a group they are subfigures with a letter. Elsewhere they have no number, but a link can lead to them."""
+    tag = '<img src="pic.png" alt="Shown" id="fig:{}">'
+    text = (
+        f'# A\n\n<div id="fig:group">\n{tag.format("left")}\n\n{tag.format("right")}\n\nBoth\n</div>\n\n'
+        f"Text {tag.format('alone')}\n\nSee @fig:right, [x](#fig:left) and [x](#fig:alone).\n\nSee @fig:alone.\n"
+    )
+    one = _doc(tmp_path, {"00-main/a.md": text})
+    (error,) = _build(one, tmp_path, fmt)
+    assert _places([error]) == [("fig:alone", "in 00-main/a.md, line 15")]
+    assert "gets no number" in error.message
+    if fmt == "html":
+        body = (one.dist_dir / "out.html").read_text(encoding="utf-8")
+        assert re.findall("¿(.*?)[?]", body) == ["fig:alone"]
+        assert re.search(r'<a href="#fig:right">Figure\s1\.1\s\(b\)</a>', body)
 
 
 def test_labels_that_the_build_makes_or_drops(tmp_path):
