@@ -83,6 +83,11 @@ A build that lost content still writes every output, then lists what is missing 
 - a figure block or plot that fails: a visible `[paradoc build error]` placeholder stands where it would be;
 - a `${ name }` or `{{name}}` that resolves to nothing: it stays in the output as written. In formulas, code,
   comments and raw LaTeX these are plain text and do not fail; elsewhere, put it in backticks or write `\${name}`;
+- a function given to `add_equation` that cannot be printed as formulas, because it holds an `if`, a loop, `+=`, a
+  tuple assignment or a call such as `print()`, or has only a `return`. The same placeholder stands in its place, and
+  the error names the file and line. Such a function was printed in parts before. Pass `custom_eq_str_compiler=...`,
+  a function that returns the markdown, to write the formulas yourself. `return`, `import`, `assert`, `pass` and
+  docstrings are left out without an error;
 - a `filters.py` that raises when it is loaded;
 - a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked;
 - a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document

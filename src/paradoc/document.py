@@ -1310,7 +1310,15 @@ class OneDoc:
                     new_str = tbl.to_markdown(include_name_in_cell=False, flags=ref.flags)
                 elif eq is not None:
                     eq.md_instances.append(mdf)
-                    new_str = eq.to_latex()
+                    try:
+                        new_str = eq.to_latex()
+                    except Exception as exc:  # the build goes on, and fails at its end
+                        message = str(exc) or type(exc).__name__
+                        new_str = error_placeholder("equation", key_clean, message)
+                        if (mdf.path, ref.start) not in self._commented_references:
+                            logger.error(f'equation "{key_clean}" located in {md_file} cannot be printed: {message}')
+                            shown_in = f"shown in {self._source_name(md_file)}"
+                            self._add_build_error("equation", key_clean, f"{message}; {shown_in}")
                 elif variables is not None:
                     new_str = str(variables)
                 else:
