@@ -28,6 +28,11 @@ export interface ParadocRuntimeConfig {
    */
   headerLinks?: ParadocHeaderLink[]
   /**
+   * Zoom of the A4 sheets to start with; absent or null fits them to the width. The reader keeps it
+   * up to date, so a host that loads the page anew can note it and set it again.
+   */
+  zoom?: number | null
+  /**
    * OIDC config emitted by paradoc-serve's /config.js when
    * PARADOC_AUTH_ENABLED=true. The SPA reads this to initiate a PKCE
    * code flow against the configured Authentik / Azure AD provider.

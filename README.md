@@ -84,12 +84,13 @@ A build that lost content still writes every output, then lists what is missing 
 - a `${ name }` or `{{name}}` that resolves to nothing: it stays in the output as written. In formulas, code,
   comments and raw LaTeX these are plain text and do not fail; elsewhere, put it in backticks or write `\${name}`;
 - a `filters.py` that raises when it is loaded;
-- a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked;
+- a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked. An HTML
+  `<img src="...">` is a picture in every format, with its `alt`, `width` and `height`; one without `src` fails;
 - a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document
   shows and that is not found.
 
-Other commands: `paradoc dev <doc_dir>` (build, serve on this computer and live-reload; `--host 0.0.0.0` opens it to
-the network), `paradoc publish <doc_dir>`
+Other commands: `paradoc dev <doc_dir>` (build the web page, serve it on this computer and live-reload; `--also docx`
+builds that format too, `--host 0.0.0.0` opens the page to the network), `paradoc publish <doc_dir>`
 (compile and upload to a running `paradoc-serve`), `paradoc record-glb <source>` (see
 [3D models](docs/3d_models.md)).
 

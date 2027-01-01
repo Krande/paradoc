@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 
@@ -312,20 +312,39 @@ def dev(
     work_dir: Optional[Path] = typer.Option(None, "--work-dir"),
     no_cache: bool = typer.Option(False, "--no-cache"),
     debounce_ms: int = typer.Option(300, "--debounce-ms", help="Coalesce filesystem events within this window."),
+    also: Optional[List[str]] = typer.Option(
+        None,
+        "--also",
+        help="Build this format too after each change: docx, pdf, odt or html; can be given more than once. Without it only the web page is "
+        "built, whatever the outputs of the profile are.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Build, serve, watch, and live-reload `<doc_id>` on file changes.
 
-    Watches tasks.py, filters.py, paradoc.toml, and the markdown
-    report/ tree. On change, runs an incremental rebuild through
+    Watches tasks.py, filters.py, paradoc.toml, and the source
+    directory. On change, runs an incremental rebuild through
     paradoc.tasks (the task cache makes unchanged cells skip
     re-execution) and tells the browser to reload via WebSocket.
+
+    Builds only the web page it shows. The other outputs of the profile,
+    such as DOCX or PDF, are left out: --also docx builds that one too,
+    and `paradoc build` builds them all.
 
     Stops on Ctrl-C.
     """
     import asyncio
 
+    from paradoc.common import (
+        ExportFormats,  # loads pandas, which the other commands do without
+    )
+
     from .dev import serve_and_watch
+
+    formats = [fmt.value for fmt in ExportFormats]
+    for fmt in also or ():
+        if fmt not in formats:
+            raise typer.BadParameter(f"{fmt!r} is not one of {', '.join(formats)}.", param_hint="--also")
 
     _configure_logging(verbose)
 
@@ -342,6 +361,7 @@ def dev(
                 no_cache=no_cache,
                 work_dir=work_dir,
                 debounce_ms=debounce_ms,
+                also=also or (),
             )
         )
     except KeyboardInterrupt:

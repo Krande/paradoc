@@ -83,9 +83,11 @@ def test_paradoc_build_uses_them(doc, tmp_path, options):
 
 
 def test_a_build_of_paradoc_dev_uses_them_and_watches_them(doc, tmp_path):
-    _, files = asyncio.run(_build(doc, profile="default", work_dir=tmp_path / "work"))
-    assert "from-the-module" in _html(tmp_path / "work")
-    assert {"first.py", "second.py", "words.py"} <= {file.name for file in files}
+    page = tmp_path / "page"
+    built = asyncio.run(_build(doc, profile="default", work_dir=tmp_path / "work", preview_dir=page))
+    assert built.folder == page and built.problem == ""
+    assert "from-the-module" in (page / "sections" / "0.json").read_text(encoding="utf-8")
+    assert {"first.py", "second.py", "words.py"} <= {file.name for file in built.files}
 
 
 def test_onedoc_uses_the_listed_filters(doc, tmp_path):

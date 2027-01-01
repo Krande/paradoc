@@ -16,6 +16,7 @@ from paradoc.common import MY_DOCX_TMPL, MY_DOCX_TMPL_BLANK, ExportFormats, Tabl
 from paradoc.config import logger
 from paradoc.document import OneDoc
 from paradoc.io.images import pandoc_log, report_images_not_fetched
+from paradoc.io.img_tags import img_tag_filters
 from paradoc.io.word.com_api.com_utils import docx_update
 
 from .file_references import FileReferences, complete_fields
@@ -146,7 +147,7 @@ class WordExporter:
                     resource_paths,
                     f"--metadata-file={one_doc.metadata_file}",
                 ],
-                filters=filters,
+                filters=[*img_tag_filters(mdf.read_built_file()), *filters],
                 sandbox=False,
             )
             # pandoc >= 3.12 hashes ids like "eq:basic" into bookmark names; the steps below
@@ -461,5 +462,5 @@ class WordExporter:
                 f"--metadata-file={one.metadata_file}",
                 # f"--reference-doc={MY_DOCX_TMPL}",
             ],
-            filters=["pandoc-crossref"],
+            filters=[*img_tag_filters(combined_str), "pandoc-crossref"],
         )
