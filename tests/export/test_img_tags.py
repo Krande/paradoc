@@ -3,6 +3,8 @@
 import io
 import json
 import re
+import urllib.parse
+import urllib.request
 import zipfile
 from unittest.mock import ANY
 
@@ -98,12 +100,19 @@ def _latex(one, monkeypatch):
     return found
 
 
+def _file(src, folder):
+    """The file that an address of a page in ``folder`` names."""
+    if src.startswith("file:"):
+        return urllib.request.url2pathname(urllib.parse.urlparse(src).path)
+    return folder / urllib.parse.unquote(src)
+
+
 def _tags(body, folder):
     found = []
     for tag in map(_on_one_line, re.findall(r"<img\b[^>]*>", body)):
-        src = re.search(r"""\ssrc=(["'])(.*?)\1""", tag)[2].removeprefix("file://")
+        src = re.search(r"""\ssrc=(["'])(.*?)\1""", tag)[2]
         alt = re.search(r"""\s(?:alt|ALT)=(["']?)(.*?)(?:\1)(?=[\s/>])""", tag)
-        found.append((_color(folder / src), alt and alt[2], tag))
+        found.append((_color(_file(src, folder)), alt and alt[2], tag))
     return found
 
 
