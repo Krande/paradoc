@@ -72,6 +72,11 @@ def _odt(one, _):
     return found
 
 
+def _on_one_line(text):
+    """``text`` with single blanks: where pandoc breaks the lines within options and tags depends on its version."""
+    return " ".join(text.split())
+
+
 def _latex(one, monkeypatch):
     convert, tex = pypandoc.convert_text, one.dist_dir / "out.tex"
 
@@ -87,6 +92,7 @@ def _latex(one, monkeypatch):
     text = tex.read_text(encoding="utf-8")
     found = []
     for options, path in re.findall(r"\\includegraphics(?:\[(.*?)\])?\{([^{}]+)\}", text, re.S):
+        options = _on_one_line(options)
         alt = re.search(r"alt=\{(.*?)\}", options)
         found.append((_color(path), alt and alt[1], options))
     return found
@@ -94,7 +100,7 @@ def _latex(one, monkeypatch):
 
 def _tags(body, folder):
     found = []
-    for tag in re.findall(r"<img\b[^>]*>", body):
+    for tag in map(_on_one_line, re.findall(r"<img\b[^>]*>", body)):
         src = re.search(r"""\ssrc=(["'])(.*?)\1""", tag)[2].removeprefix("file://")
         alt = re.search(r"""\s(?:alt|ALT)=(["']?)(.*?)(?:\1)(?=[\s/>])""", tag)
         found.append((_color(folder / src), alt and alt[2], tag))
