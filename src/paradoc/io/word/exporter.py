@@ -17,7 +17,7 @@ from paradoc.config import logger
 from paradoc.document import OneDoc
 from paradoc.io.images import pandoc_log, report_images_not_fetched
 from paradoc.io.img_tags import img_tag_filters
-from paradoc.io.word.com_api.com_utils import close_word_docs_by_name, docx_update
+from paradoc.io.word.com_api.com_utils import docx_update
 from paradoc.numbering import CROSSREF_FILTERS
 
 from .file_references import FileReferences, complete_fields
@@ -27,6 +27,7 @@ from .pandoc_bookmarks import identifiers_in_markdown, restore_pandoc_bookmark_n
 from .reference_helper import ReferenceHelper
 from .utils import (
     add_to_composer,
+    explain_file_in_use,
     fix_bookmark_ids,
     get_from_doc_by_index,
     iter_block_items,
@@ -329,18 +330,15 @@ class WordExporter:
             composer: The Composer instance with the final document
             output_name: Name of the output file
             dest_file: Destination file path
-            check_open_docs: Whether to check and close open Word documents
+            check_open_docs: Has no effect: documents open in the user's Word are left alone
         """
-        logger.info("Close Existing Word documents")
-        if check_open_docs and self.enable_word_com_automation:
-            close_word_docs_by_name([output_name, f"{output_name}.docx"])
-
         if self.document_properties:
             from paradoc.io.word.compose.properties import CustomProperties
 
             CustomProperties(composer.doc).set_properties(self.document_properties)
         print(f'Saving Composed Document to "{dest_file}"')
-        composer.save(dest_file)
+        with explain_file_in_use(dest_file):
+            composer.save(dest_file)
 
         # Only attempt Word COM automation if explicitly enabled
         # This is disabled by default to avoid fatal COM errors in test/CI environments
