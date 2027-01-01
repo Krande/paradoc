@@ -42,6 +42,7 @@ from .db.plot_renderer import PlotRenderer
 from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
+from .io.img_tags import ImgTag, find_tags, mark_tags
 from .own_output import OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
 from .plot_drawing import draw
@@ -342,6 +343,8 @@ class OneDoc:
         # Of the current preparation, for each markdown file: the `${...}` it leaves as written, and where the
         # text was before each step that rewrote it, down to the source file.
         self._left: Dict[pathlib.Path, list[_Left]] = {}
+        # The pictures in raw HTML that only the HTML shows, each with the error for a format without it.
+        self._html_only_pictures: list[tuple[str, str]] = []
         self._origins: Dict[pathlib.Path, list[Origins]] = {}
         # Where the desugared text has a `${...}` without a value, also where no reader sees it.
         self._without_value: Dict[pathlib.Path, list[int]] = {}
@@ -1245,6 +1248,7 @@ class OneDoc:
         # Pre-render all plots in parallel before substitution
         self._collect_and_render_plots_parallel()
 
+        built: list[str] = []
         for mdf in self.md_files_main + self.md_files_app:
             md_file = mdf.path
             os.makedirs(mdf.new_file.parent, exist_ok=True)
@@ -1329,7 +1333,9 @@ class OneDoc:
             md_str = isolate_block_figures("".join(parts))
             if marked:
                 md_str = self._replace_marks(md_str, marked, mdf)
+            built.append(md_str)
 
+        for mdf, md_str in zip(self.md_files_main + self.md_files_app, self._mark_img_tags(built)):
             with open(mdf.build_file, "w", encoding="utf-8") as f:
                 f.write(md_str)
 
@@ -1687,6 +1693,46 @@ class OneDoc:
                 "the path"
             )
         self._add_build_error("image", path, problem)
+
+    def _mark_img_tags(self, texts: list[str]) -> list[str]:
+        """The built texts with a mark on each ``<img>`` tag that the exports make an image of, and a build error
+        of each that has no picture."""
+        self._html_only_pictures.clear()
+        built = []
+        for mdf, text, tags in zip([*self.md_files_main, *self.md_files_app], texts, mark_tags(texts)):
+            for tag in tags.without_src:
+                self._add_build_error(
+                    "image",
+                    tag.text,
+                    f"in {self._img_tag_place(mdf, text, tag)}: the tag has no src, so there is no picture to show; "
+                    "give it one, or mark it as raw HTML with {=html} if only the HTML needs it",
+                )
+            for tag in tags.enclosed:
+                problem = (
+                    f"in {self._img_tag_place(mdf, text, tag)}: the picture is inside raw HTML that only the HTML "
+                    "shows; put it outside of that"
+                )
+                self._html_only_pictures.append((tag.src, problem))
+            built.append(tags.marked)
+        return built
+
+    def _img_tag_place(self, mdf: MarkDownFile, text: str, tag: ImgTag) -> str:
+        """The source file of a tag in the built ``text``, and its line unless the build wrote or dropped some."""
+        name, source = self._source_name(mdf.path), self._pre_desugar_md_cache[mdf.path]
+        in_text, in_source = find_tags(text), find_tags(source)
+        if len(in_text) != len(in_source):
+            in_text, in_source = ([t for t in tags if t.text == tag.text] for tags in (in_text, in_source))
+            if len(in_text) != len(in_source):
+                return name
+        pos = in_source[[t.pos for t in in_text].index(tag.pos)].pos
+        return f"{name}, line {source.count(chr(10), 0, pos) + 1}"
+
+    def _add_html_only_pictures(self, remote: bool = True) -> None:
+        """Make a build error of each picture that only the HTML shows, for an output that lacks it. Without
+        ``remote``, only of those that are files."""
+        for src, problem in self._html_only_pictures:
+            if remote or not re.match(r"[a-z][a-z0-9+.-]+:|//", src, re.IGNORECASE):
+                self._add_build_error("image", src, problem)
 
     def _source_name(self, md_path: str | pathlib.Path) -> str:
         return pathlib.Path(md_path).relative_to(self.source_dir).as_posix()

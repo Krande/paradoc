@@ -254,6 +254,17 @@ class Runner:
             resolved.append(Path(os.path.abspath(path)))
         return resolved
 
+    def declared_outputs(self) -> set[Path]:
+        """The files and folders the tasks declare with `outputs`, without those that cannot be told: a callable
+        may need the result of a cell that failed."""
+        found: set[Path] = set()
+        for cell in (cell for cells in self._cells_by_task.values() for cell in cells):
+            try:
+                found.update(self._resolve_outputs(cell, self._parent_result_for(cell)))
+            except Exception as exc:  # noqa: BLE001 - the task's own code
+                logger.debug(f"{_name(cell)}: its outputs cannot be told ({exc!r})")
+        return found
+
     def _output_label(self, path: Path) -> str:
         """A declared output in the stored metadata: the document's folder may be moved."""
         if self.doc_root is not None and path.is_relative_to(self.doc_root):
