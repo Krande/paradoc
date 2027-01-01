@@ -76,6 +76,18 @@ class StyleIds:
         pg._p.style = None if style is None or style.element.default else style.style_id
 
 
+def _compact_indent_level(p):
+    """The 0-based list level of a ``Compact`` paragraph, or ``None`` when it carries none of its own."""
+    levels = p.xpath("./w:pPr/w:numPr/w:ilvl/@w:val")
+    if levels:
+        return levels[0]
+    # From pandoc 3.13 a continuation paragraph in a tight list has no w:numPr, only w:ind (720 twips per level).
+    left = p.xpath("./w:pPr/w:ind/@w:left")
+    if left and left[0].isdigit() and int(left[0]) >= 720:
+        return str(int(left[0]) // 720 - 1)
+    return None
+
+
 def format_paragraph(pg, style_ids: StyleIds, paragraph_style_map: dict, index, list_items: list):
     """``list_items``: the ``w:p`` elements of the list items formatted so far, which this adds to."""
     from docx.shared import Mm, Pt
@@ -88,27 +100,36 @@ def format_paragraph(pg, style_ids: StyleIds, paragraph_style_map: dict, index, 
 
     logger.debug(style_name)
     if style_name == "Compact":  # Is a bullet point list
-        # https://github.com/python-openxml/python-docx/issues/217
-        # https://stackoverflow.com/questions/77226712/how-to-extract-bullet-points-from-the-docs-using-python
-        indent_level = pg._p.xpath("./w:pPr/w:numPr/w:ilvl/@w:val")[0]
-
         # Find previous and next paragraphs
         prev_pg = pg._p.getprevious()
         next_pg = pg._p.getnext()
+        in_list = any(prev_pg is item for item in list_items[-1:])
+        next_is_compact = isinstance(next_pg, CT_P) and Paragraph(next_pg, pg._parent).style.name == "Compact"
+
+        # https://github.com/python-openxml/python-docx/issues/217
+        # https://stackoverflow.com/questions/77226712/how-to-extract-bullet-points-from-the-docs-using-python
+        indent_level = _compact_indent_level(pg._p)
 
         style_ids.set_style(pg, new_style_name)
         list_items.append(pg._p)
         # After anything but a list item (a table, say, or nothing at all) the list gets its leading space.
-        if not any(prev_pg is item for item in list_items[-2:-1]):
+        if not in_list:
             pg.paragraph_format.space_before = Pt(12)
         # By name, as for this paragraph: the id of "Compact" can be another one in the template.
-        if isinstance(next_pg, CT_P) and Paragraph(next_pg, pg._parent).style.name != "Compact":
+        if isinstance(next_pg, CT_P) and not next_is_compact:
             pg.paragraph_format.space_after = Pt(12)
 
-        if indent_level == "0":
-            pg.paragraph_format.left_indent = Mm(29)
-        elif indent_level == "1":
-            pg.paragraph_format.left_indent = Mm(34)
+        # Display maths on a line of its own in a tight list item has style Compact without w:numPr:
+        # keep it at the indent of the list item it continues.
+        if indent_level is None and in_list:
+            pg.paragraph_format.left_indent = Paragraph(prev_pg, pg._parent).paragraph_format.left_indent
+        else:
+            if indent_level is None and next_is_compact:
+                indent_level = _compact_indent_level(next_pg)
+            if indent_level in (None, "0"):
+                pg.paragraph_format.left_indent = Mm(29)
+            elif indent_level == "1":
+                pg.paragraph_format.left_indent = Mm(34)
 
     elif style_name == "Source Code":
         pg.paragraph_format.left_indent = Mm(15)
