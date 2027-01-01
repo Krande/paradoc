@@ -257,13 +257,13 @@ def test_the_dev_loop_does_not_rebuild_for_what_the_build_writes(doc, monkeypatc
     write_tasks(doc, STATIC.replace("[build.default.static]\n", '[build.default.static]\ntarget = "site"\n'))
     builds = []
 
-    async def build(doc_root, **kwargs):
+    async def build(doc_root, *, preview_dir, **kwargs):
         _, one = dev.build_document(doc_root, **kwargs)
         table = dataframe_to_table_data("numbers", pd.DataFrame({"a": [len(builds)]}), "Numbers")
         one.db_manager.add_table(table)
         one.db_manager.close()
         builds.append(1)
-        return one.work_dir, set()
+        return dev._Built(one.work_dir, set(), "")
 
     monkeypatch.setattr(dev, "_build", build)
 
