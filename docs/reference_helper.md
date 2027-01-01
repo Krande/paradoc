@@ -52,15 +52,17 @@ After all items are registered and captions are formatted:
 
 ```python
 # In exporter.py
-ref_helper.update_display_numbers()  # Extract numbers from captions
-ref_helper.convert_all_references(document)  # Convert text to REF fields
+references = ref_helper.extract_hyperlink_references(document, footnotes, number_fields=True)
+ref_helper.convert_hyperlink_references(references)
 ```
 
 The conversion process:
-1. Scans caption paragraphs to extract display numbers (e.g., "1.1", "2.3", "A.1")
-2. Builds a mapping of display numbers to bookmarks
-3. Finds all text references in the document (e.g., "Figure 1.1")
-4. Replaces them with proper REF fields pointing to the correct bookmarks
+1. pandoc-crossref makes a link of every reference, whatever `linkReferences` in the metadata says
+2. The label in the link tells which item is meant, and so which bookmark
+3. The number in the link becomes a REF field that points at the bookmark. The words around it and their format stay
+
+Text that only looks like a reference ("Figure 1" of another document) stays as it is. So do links with words of
+the author's, and references to an item without a number in Word, such as a group of subfigures.
 
 ## Architecture
 
@@ -96,8 +98,8 @@ def _compile_individual_md_files_to_docx(self, ...):
     main_figures = self.format_figures(composer_main.doc, False, ref_helper)
     
     # After merging, convert references
-    ref_helper.update_display_numbers()
-    ref_helper.convert_all_references(composer_main.doc)
+    references = ref_helper.extract_hyperlink_references(composer_main.doc, footnotes, number_fields=True)
+    ref_helper.convert_hyperlink_references(references)
 ```
 
 #### 2. DocXFigureRef (`models.py`)

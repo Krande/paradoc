@@ -468,7 +468,8 @@ class OneDoc:
         document_properties=None,
     ):
         """The DOCX exporter. ``main_tmpl`` / ``app_tmpl``: the templates the main part and the
-        appendix are composed into. ``document_properties``: ``{name: value}`` set as the document's
+        appendix are composed into. ``use_hyperlink_references`` has no effect: references are always
+        known by their labels, never searched for in the text. ``document_properties``: ``{name: value}`` set as the document's
         custom properties, and shown by every DOCPROPERTY field of the document -- e.g. a template's
         page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
         shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
