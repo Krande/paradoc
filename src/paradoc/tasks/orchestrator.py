@@ -281,9 +281,7 @@ def build_document(
                     one.compile(name, **compile_kwargs)
             except BuildFailed as exc:
                 # Every output is still written (with visible placeholders); report the failure at the end.
-                for err in exc.errors:
-                    if err not in failed_blocks:
-                        failed_blocks.append(err)
+                failed_blocks = list(dict.fromkeys([*failed_blocks, *exc.errors]))
 
         if failed_blocks and fail_on_block_errors:
             raise BuildFailed(failed_blocks)

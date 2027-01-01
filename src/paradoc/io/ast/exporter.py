@@ -22,6 +22,7 @@ from paradoc.docstore.static_plots import (
     plot_file_name,
 )
 from paradoc.io.file_names import join_with_own_names
+from paradoc.io.missing_labels import report_missing_labels
 from paradoc.numbering import crossref_args, crossref_filters
 from paradoc.utils import ImageNames
 
@@ -276,6 +277,7 @@ class ASTExporter:
         except Exception as e:
             logger.error(f"Failed to parse Pandoc JSON AST: {e}")
             raise
+        report_missing_labels(one, ast)
 
         # Parse the AST and map blocks to source files using the markers
         self._map_blocks_to_sources(ast, source_markers)
