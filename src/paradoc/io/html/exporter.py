@@ -13,7 +13,7 @@ from paradoc.citation import FILTER_PATH as SHELF_CITATION_FILTER
 from paradoc.io.images import FILE_COMMENT, ImageFinder, join_files_with_own_names
 from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import crossref_args, crossref_filters
-from paradoc.utils import ImageNames, copy_figures_to_dist
+from paradoc.utils import ImageNames, copy_figures_to_dist, path_inside
 
 #: A heading's trailing pandoc attributes (`{#sec:label .class}`), which its rendered text does not show.
 _HEADING_ATTRS_RE = re.compile(r"\s*\{[^{}]*\}\s*$")
@@ -126,7 +126,7 @@ class HTMLExporter:
         """Copy every local image of ``body`` to ``dest_dir``, looked up beside the markdown file it comes
         from, and rewrite the reference only where :class:`ImageNames` gives the image another name."""
         finder = ImageFinder(self.one_doc)
-        names = ImageNames()
+        names = ImageNames(dest_dir)
         notes: dict[str, int] = {}
         current = 0
 
@@ -143,16 +143,17 @@ class HTMLExporter:
                 return m[0]
             src = html.unescape(m["src"])
             path = urllib.parse.unquote(re.split("[?#]", src)[0])
-            if re.match(r"[a-z][a-z0-9+.-]*:|/", src, re.IGNORECASE) or not path:
+            if re.match(r"[a-z][a-z0-9+.-]+:|//", src, re.IGNORECASE) or not path:
                 return m[0]
-            file = finder.find(current, path)
+            if re.match(r"[a-z]:|/", path, re.IGNORECASE):  # a file's absolute path, or a path on the web server
+                file = pathlib.Path(path)
+                file = file if file.is_absolute() and file.is_file() else None
+            else:
+                file = finder.find(current, path)
             if file is None:
                 return m[0]
             name = names.name(path, file)
-            above = dest_dir / path
-            if ".." in path and above.is_file() and above.read_bytes() == file.read_bytes():
-                return m[0]  # above dest_dir, where copy_figures_to_dist put it
-            dest = dest_dir / name
+            dest = path_inside(dest_dir, name)
             if file.resolve() != dest.resolve():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(file, dest)
@@ -199,12 +200,11 @@ class HTMLExporter:
             f.write(styled_html)
 
         style_css_file = one.build_dir / "style.css"
-        if style_css_file.exists():
-            shutil.copy(style_css_file, dest_file.parent / "style.css")
-        else:
-            if self.one_doc.use_default_html_style:
-                from paradoc.common import MY_DEFAULT_HTML_CSS
+        if not style_css_file.exists() and one.use_default_html_style:
+            from paradoc.common import MY_DEFAULT_HTML_CSS
 
-                shutil.copy(MY_DEFAULT_HTML_CSS, dest_file.parent / "style.css")
+            style_css_file = MY_DEFAULT_HTML_CSS
+        if style_css_file.exists() and not one._left_out(dest_file.parent, "style.css"):
+            shutil.copy(style_css_file, dest_file.parent / "style.css")
 
         print(f'Successfully exported HTML to "{dest_file}"')

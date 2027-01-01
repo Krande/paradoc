@@ -16,7 +16,7 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from docx.oxml import OxmlElement
@@ -29,6 +29,7 @@ from paradoc.config import logger
 
 from .captions import strip_caption_number
 from .fields import create_ref_field_runs, create_text_run, split_run
+from .file_references import OWN_LINK, WORDS_END, placeholder
 from .utils import iter_block_items
 
 
@@ -38,7 +39,18 @@ def _label_of(reference: Optional[str]) -> str:
 
 
 #: The number in a link that pandoc-crossref made, with the label before it: "Figure\xa01", or only "1".
-_LINK_NUMBER = re.compile(r"(?:^\D*\xa0)?(?<![\w.])\d+(?:[.\-]\d+)*(?!\w)")
+_LINK_NUMBER = re.compile(r"(?:^(?P<label>\D*)\xa0)?(?P<number>(?<![\w.])\d+(?:[.\-]\d+)*(?!\w))")
+
+
+#: What a caption's bookmark holds before the number, as references can have it too.
+_CAPTION_WORDS = {"Figure": ("Figure",), "Table": ("Table",), "Eq": ("Eq.", "eq.")}
+
+#: The label before a link that shows only the number, by the kind of item. An author's own word has a plain space.
+_LABEL_BEFORE_LINK = {
+    "Figure": re.compile(r"(?:\bfig\.\xa0?|\bFigure\xa0)$", re.IGNORECASE),
+    "Table": re.compile(r"(?:\btbl\.\xa0?|\bTable\xa0)$", re.IGNORECASE),
+    "Eq": re.compile(r"\beq\.\xa0?$", re.IGNORECASE),
+}
 
 
 def _is_top_level(p_element) -> bool:
@@ -46,45 +58,72 @@ def _is_top_level(p_element) -> bool:
     return p_element.getparent().tag == qn("w:body")
 
 
-def _link_text(link) -> str:
-    return "".join(t.text or "" for t in link.iter(qn("w:t")))
+def _text_of(element) -> str:
+    return "".join(Run(run, None).text for run in element.iter(qn("w:r")))
+
+
+def _mark(run) -> Optional[str]:
+    """Which mark of :mod:`.file_references` a run is, if it is one."""
+    instruction = run.find(qn("w:instrText"))
+    text = instruction.text if instruction is not None else None
+    return text if text in (OWN_LINK, WORDS_END) else None
+
+
+def _number_in(link) -> Optional[re.Match]:
+    """The number in the text of a link to a figure, table or equation, with the label pandoc-crossref put before it.
+
+    None if the link is the author's own, or shows no number.
+    """
+    if not (link.get(qn("w:anchor")) or "").startswith(("fig:", "tbl:", "eq:")):
+        return None
+    text, start = "", 0
+    for run in link.iter(qn("w:r")):
+        mark = _mark(run)
+        if mark == OWN_LINK and next(run.iterancestors(qn("w:hyperlink"))) is link:  # not one in the words before
+            return None
+        if mark == WORDS_END:
+            start = len(text)
+        text += Run(run, None).text
+    # Blanks for the author's words before the number, which can have a number in them.
+    return _LINK_NUMBER.search(" " * start + text[start:])
 
 
 def _is_numbered_link(link) -> bool:
     """Whether a link shows the number of a figure, table or equation, rather than words of the author's."""
-    is_reference = (link.get(qn("w:anchor")) or "").startswith(("fig:", "tbl:", "eq:"))
-    return is_reference and _LINK_NUMBER.search(_link_text(link)) is not None
+    return _number_in(link) is not None
 
 
-def _free_words(link) -> None:
-    """Move the words around the number, as in "[see @fig:a, left]", out of a link that a field replaces."""
-    match = _LINK_NUMBER.search(_link_text(link))
+def _free_words(link, start: int, end: int) -> None:
+    """Move the words around the number, as in "[see @fig:a, left]", out of a link that a field replaces.
+
+    The number is what stands from ``start`` to ``end`` in the text of the link.
+    """
     position = 0
-    for run in list(link.iterchildren(qn("w:r"))):
-        text = Run(run, None).text
-        if position < match.start() < position + len(text):
-            run, position, text = (
-                split_run(run, match.start() - position),
-                match.start(),
-                text[match.start() - position :],
-            )
-        if position < match.end() < position + len(text):
-            split_run(run, match.end() - position)
+    for run in list(link):
+        text = _text_of(run)
+        if run.tag != qn("w:r"):
+            position += len(text)
+            continue
+        if position < start < position + len(text):
+            run, position, text = split_run(run, start - position), start, text[start - position :]
+        if position < end < position + len(text):
+            split_run(run, end - position)
         position += len(text)
 
     position, after = 0, link
     for child in list(link):
-        length = len(Run(child, None).text) if child.tag == qn("w:r") else 0
-        if position < match.start():
+        length = len(_text_of(child))
+        if position < start:
             link.addprevious(child)
-        elif position >= match.end():
+        elif position >= end:
             after.addnext(child)
             after = child
         else:
             position += length
             continue
         position += length
-        _drop_link_style(child)
+        if child.tag != qn("w:hyperlink"):
+            _drop_link_style(child)
 
 
 def _drop_link_style(element) -> None:
@@ -152,6 +191,8 @@ class HyperlinkReference:
         prefix_text: The text before the hyperlink that should be removed (e.g., "fig.")
         prefix_run_element: The XML run element containing the prefix text (if any)
         element_index: Index of the hyperlink in the paragraph's children
+        number_span: Where the number stands in the text of the link, with the label pandoc-crossref put before it
+        number_only: Whether the field shows the number without the label, as the text has words of its own there
     """
 
     paragraph: Paragraph
@@ -165,6 +206,8 @@ class HyperlinkReference:
     prefix_text: Optional[str] = None
     prefix_run_element: Optional[Any] = None
     element_index: int = 0
+    number_span: Optional[Tuple[int, int]] = None
+    number_only: bool = False
 
     def __repr__(self) -> str:
         """Succinct, descriptive representation used for debugging/logging.
@@ -411,7 +454,9 @@ class ReferenceHelper:
         item = self._equations.get(semantic_id)
         return item.word_bookmark if item else None
 
-    def extract_hyperlink_references(self, document, footnotes=None) -> List[HyperlinkReference]:
+    def extract_hyperlink_references(
+        self, document, footnotes=None, number_fields: bool = False
+    ) -> List[HyperlinkReference]:
         """Extract all hyperlink-based cross-references from the document.
 
         This method scans the document for hyperlinks created by pandoc-crossref
@@ -422,11 +467,13 @@ class ReferenceHelper:
         to the Word-style bookmarks (like "_Ref123456789") that were created when formatting captions.
 
         Every paragraph counts: in the text, in tables and tables within them, in text boxes and in footnotes.
-        Outside the text a link stays if it shows words of the author's or if its target has no number in Word.
+        A link stays if it shows words of the author's or if its target has no number in Word.
 
         Args:
             document: The Word document to scan
             footnotes: The root element of its footnotes, if they are to be scanned too
+            number_fields: Whether a number without the caption's label, as in "[compare @fig:a]", becomes a field
+                for the number alone. :func:`.file_references.complete_fields` must then complete the fields.
 
         Returns:
             List of HyperlinkReference objects containing all information needed
@@ -489,9 +536,9 @@ class ReferenceHelper:
             for link in root.iter(qn("w:hyperlink")) if root is not None else ():
                 links_by_paragraph.setdefault(next(link.iterancestors(qn("w:p"))), []).append(link)
 
+        bookmarks = {start.get(qn("w:name")) for start in document.element.body.iter(qn("w:bookmarkStart"))}
         for p_element, hyperlinks in links_by_paragraph.items():
             block = Paragraph(p_element, document)
-            top_level = _is_top_level(p_element)
 
             # Convert to list for proper indexing (to find position in parent)
             children = list(p_element)
@@ -520,71 +567,44 @@ class ReferenceHelper:
                 if not (anchor.startswith("fig:") or anchor.startswith("tbl:") or anchor.startswith("eq:")):
                     continue
 
-                hyperlink_text = _link_text(hyperlink_elem)
+                hyperlink_text = "".join(t.text or "" for t in hyperlink_elem.iter(qn("w:t")))
 
                 # Try to find the target bookmark for this anchor
                 info = anchor_to_info.get(anchor)
 
-                if not top_level and not _is_numbered_link(hyperlink_elem):
+                number = _number_in(hyperlink_elem)
+                if number is None:
+                    if info and anchor not in bookmarks:  # an equation: its caption's bookmark replaced pandoc's
+                        hyperlink_elem.set(qn("w:anchor"), info["word_bookmark"])
                     continue
 
-                if not info and not top_level:
+                if not info:
                     logger.warning(
                         f"[ReferenceHelper]   Hyperlink {anchor} has no caption bookmark - left as pandoc wrote it"
                     )
                     continue
 
-                if not info:
-                    # This hyperlink references something that doesn't have a caption/bookmark yet
-                    # Infer the type and label from the anchor prefix, and create a bookmark
-                    logger.warning(
-                        f"[ReferenceHelper]   Hyperlink {anchor} has no caption bookmark - will auto-register"
-                    )
+                ref_type = info["ref_type"]
+                semantic_id = info["semantic_id"]
+                word_bookmark = info["word_bookmark"]
+                label = info["label"]
 
-                    if anchor.startswith("fig:"):
-                        ref_type = ReferenceType.FIGURE
-                        semantic_id = anchor[4:]
-                        label = "Figure"
-                        word_bookmark = self.register_figure(semantic_id)
-                    elif anchor.startswith("tbl:"):
-                        ref_type = ReferenceType.TABLE
-                        semantic_id = anchor[4:]
-                        label = "Table"
-                        word_bookmark = self.register_table(semantic_id)
-                    elif anchor.startswith("eq:"):
-                        ref_type = ReferenceType.EQUATION
-                        semantic_id = anchor[3:]
-                        label = "Eq"
-                        word_bookmark = self.register_equation(semantic_id)
-                    else:
-                        continue
-                else:
-                    # Use info from the caption we found
-                    ref_type = info["ref_type"]
-                    semantic_id = info["semantic_id"]
-                    word_bookmark = info["word_bookmark"]
-                    label = info["label"]
-
-                # Look for prefix text in the previous run
+                # The label before the link, where pandoc-crossref leaves it out of the link: the field shows it
                 prefix_text = None
                 prefix_run_element = None
+                prev_child = hyperlink_elem.getprevious()
+                if number.start() == 0 and prev_child is not None and prev_child.tag == qn("w:r"):
+                    match = _LABEL_BEFORE_LINK[label].search(Run(prev_child, None).text)
+                    if match:
+                        prefix_text = match.group()
+                        prefix_run_element = prev_child
 
-                if elem_index > 0:
-                    prev_child = children[elem_index - 1]
-                    if prev_child.tag == qn("w:r"):
-                        # Extract text from the run
-                        prev_text = ""
-                        for text_elem in prev_child.findall(
-                            ".//w:t", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-                        ):
-                            prev_text += text_elem.text or ""
-
-                        # Check if it ends with a prefix pattern (with optional trailing whitespace)
-                        prefix_pattern = r"(fig\.|tbl\.|eq\.)\s*$"
-                        match = re.search(prefix_pattern, prev_text, re.IGNORECASE)
-                        if match:
-                            prefix_text = match.group()
-                            prefix_run_element = prev_child
+                # The field shows "Figure 1.1", as the caption does, or the number alone if the text has another
+                # label ("fig. 1.1") or none ("compare 1.1").
+                shown = (prefix_text or number["label"] or "").strip()
+                number_only = number_fields and shown not in _CAPTION_WORDS[label]
+                if number_only:
+                    prefix_text = prefix_run_element = None
 
                 # Create HyperlinkReference object
                 hyperlink_ref = HyperlinkReference(
@@ -599,6 +619,8 @@ class ReferenceHelper:
                     prefix_text=prefix_text,
                     prefix_run_element=prefix_run_element,
                     element_index=elem_index,
+                    number_span=number.span("number" if number_only else 0),
+                    number_only=number_only,
                 )
 
                 hyperlink_refs.append(hyperlink_ref)
@@ -606,6 +628,11 @@ class ReferenceHelper:
                     f"[ReferenceHelper]   Found: {anchor} -> {word_bookmark} "
                     f"(label={label}, prefix='{prefix_text}')"
                 )
+
+        for root in (document.element.body, footnotes):
+            for run in list(root.iter(qn("w:r"))) if root is not None else ():
+                if _mark(run):
+                    run.getparent().remove(run)
 
         logger.info(f"[ReferenceHelper] Extracted {len(hyperlink_refs)} hyperlink references")
 
@@ -1113,128 +1140,27 @@ class ReferenceHelper:
         """
         logger.info(f"[ReferenceHelper] Converting {len(hyperlink_refs)} hyperlink references to REF fields")
 
-        # Group references by paragraph to process them efficiently
-        from collections import defaultdict
-
-        refs_by_paragraph = defaultdict(list)
-
         for ref in hyperlink_refs:
-            refs_by_paragraph[id(ref.paragraph)].append(ref)
+            link = ref.hyperlink_element
+            if ref.number_span is not None:
+                _free_words(link, *ref.number_span)
+            if ref.prefix_run_element is not None and ref.prefix_text:
+                run = ref.prefix_run_element
+                label = split_run(run, len(Run(run, None).text) - len(ref.prefix_text))
+                for element in (label, run) if not Run(run, None).text else (label,):
+                    element.getparent().remove(element)
 
-        processed_count = 0
-        total_converted = 0
+            field = OxmlElement("w:p")
+            create_ref_field_runs(field, ref.word_bookmark, label=ref.label)
+            if ref.number_only:
+                next(field.iter(qn("w:instrText"))).text = placeholder(ref.anchor, "1.1", True)
+            _format_runs(field, next(link.iter(qn("w:rPr")), None))
+            for run in list(field):
+                link.addprevious(run)
+            link.getparent().remove(link)
+            logger.debug(f"[ReferenceHelper]     Added REF field: {ref.label} -> bookmark '{ref.word_bookmark}'")
 
-        for para_id, para_refs in refs_by_paragraph.items():
-            # Sort by element_index in reverse order so we can process from end to start
-            # This prevents index shifting issues when removing elements
-            para_refs.sort(key=lambda r: r.element_index, reverse=True)
-
-            # Get the paragraph element
-            paragraph = para_refs[0].paragraph
-            p_element = paragraph._p
-
-            logger.debug(
-                f"[ReferenceHelper] Processing paragraph with {len(para_refs)} reference(s): {paragraph.text[:80]}"
-            )
-
-            formats = {}
-            if not _is_top_level(p_element):
-                for ref in para_refs:
-                    _free_words(ref.hyperlink_element)
-                    formats[id(ref)] = next(ref.hyperlink_element.iter(qn("w:rPr")), None)
-
-            # Build a list of all child elements
-            children = list(p_element)
-
-            # Create a reconstruction plan
-            reconstruction_plan = []
-            elements_to_remove = set()
-
-            for ref in para_refs:
-                # Mark hyperlink element for removal
-                elements_to_remove.add(id(ref.hyperlink_element))
-
-                # Mark prefix run for removal if it exists
-                if ref.prefix_run_element is not None:
-                    elements_to_remove.add(id(ref.prefix_run_element))
-
-            # Build reconstruction plan by scanning all children
-            for idx, child in enumerate(children):
-                child_id = id(child)
-
-                # Check if this is a hyperlink we're converting
-                # The hyperlink might be the child itself, or nested within it
-                ref_for_this = None
-                for ref in para_refs:
-                    if id(ref.hyperlink_element) == child_id:
-                        # Direct match - this child IS the hyperlink
-                        ref_for_this = ref
-                        break
-                    elif ref.hyperlink_element in child.iter():
-                        # Nested match - this child CONTAINS the hyperlink
-                        ref_for_this = ref
-                        break
-
-                if ref_for_this:
-                    # This hyperlink needs to be converted to a REF field
-                    reconstruction_plan.append(
-                        {
-                            "type": "ref_field",
-                            "word_bookmark": ref_for_this.word_bookmark,
-                            "label": ref_for_this.label,
-                            "format": formats.get(id(ref_for_this)),
-                        }
-                    )
-                elif child_id in elements_to_remove:
-                    # This is a prefix run that should be removed
-                    # But we need to check if there's any text after the prefix
-                    if child.tag == qn("w:r"):
-                        # Extract text from the run
-                        run_text = ""
-                        for text_elem in child.findall(
-                            ".//w:t", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-                        ):
-                            run_text += text_elem.text or ""
-
-                        # Remove the prefix pattern
-                        for ref in para_refs:
-                            if ref.prefix_run_element is not None and id(ref.prefix_run_element) == child_id:
-                                if ref.prefix_text:
-                                    # Remove the prefix text from the run
-                                    remaining_text = run_text[: -len(ref.prefix_text)]
-                                    if remaining_text:
-                                        reconstruction_plan.append({"type": "text", "text": remaining_text})
-                                break
-                else:
-                    # Keep this element as-is
-                    reconstruction_plan.append({"type": "element", "element": child})
-
-            # Clear the paragraph
-            for child in list(p_element):
-                p_element.remove(child)
-
-            # Rebuild the paragraph according to the plan
-            refs_converted = 0
-            for item in reconstruction_plan:
-                if item["type"] == "ref_field":
-                    first = len(p_element)
-                    create_ref_field_runs(p_element, item["word_bookmark"], label=item["label"])
-                    _format_runs(p_element[first:], item["format"])
-                    refs_converted += 1
-                    logger.debug(
-                        f"[ReferenceHelper]     Added REF field: {item['label']} -> bookmark '{item['word_bookmark']}'"
-                    )
-                elif item["type"] == "text":
-                    create_text_run(p_element, item["text"])
-                elif item["type"] == "element":
-                    p_element.append(item["element"])
-
-            processed_count += 1
-            total_converted += refs_converted
-
-        logger.info(
-            f"[ReferenceHelper] Conversion complete: {processed_count} paragraphs processed, {total_converted} references converted"
-        )
+        logger.info(f"[ReferenceHelper] Conversion complete: {len(hyperlink_refs)} references converted")
 
     def print_registry(self):
         """Print the complete registry for debugging."""
