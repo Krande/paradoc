@@ -13,6 +13,7 @@ from paradoc.exceptions import LatexNotInstalled
 from paradoc.io.images import read_document
 from paradoc.io.pdf.config import PdfExportConfig
 from paradoc.numbering import crossref_args, latex_numbering_header
+from paradoc.utils import path_inside
 
 #: PDF engines pandoc can drive, in the order they are tried. xelatex first because it is what
 #: paradoc has always used; tectonic next because it is one self-contained binary on conda-forge for
@@ -310,7 +311,7 @@ def prepare_images(one: OneDoc, out_dir: pathlib.Path, cfg: PdfExportConfig) -> 
 
     def crop(path: pathlib.Path) -> pathlib.Path:
         if cfg.figure_trim_whitespace and path.suffix.lower() in _TRIMMABLE:
-            return cropped_image(path, out_dir / "_pdf_images", cfg.figure_trim_padding)
+            return cropped_image(path, path_inside(out_dir, "_pdf_images"), cfg.figure_trim_padding)
         return path
 
     return read_document(one, crop)
@@ -328,7 +329,7 @@ class PdfExporter:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         document = prepare_images(one, out_dir, cfg)
-        remove_unused_crops(out_dir / "_pdf_images", document)
+        remove_unused_crops(path_inside(out_dir, "_pdf_images"), document)
 
         engine = resolve_pdf_engine()
         with tempfile.TemporaryDirectory() as tmp:

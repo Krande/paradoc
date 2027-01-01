@@ -229,3 +229,81 @@ def test_a_style_without_a_name_is_not_the_default(tmp_path):
     # Its id still leads to it.
     found = _paragraphs(_export(tmp_path / "by_id", templates, paragraph_style_map={"Body Text": "Nameless"}))
     assert found["Main body text with code."]._p.style == "Nameless"
+
+
+def test_display_formula_in_a_list_item(tmp_path):
+    """Display maths in a tight list item has style Compact without w:numPr, as does text after it in pandoc >= 3.13."""
+    text = """# {part} heading
+
+See @eq:{part}_labeled and @eq:{part}_end.
+
+- {part} bullet before
+  $$a + b$$
+  {part} bullet after
+- {part} bullet last
+  $$c + d$$ {{#eq:{part}_end}}
+
+{part} between.
+
+1. {part} first numbered
+   $$e = f$$ {{#eq:{part}_labeled}}
+   {part} first continued
+2. {part} second numbered
+    - {part} nested before
+      $$g = h$$
+      {part} nested after
+
+{part} after.
+"""
+    templates = {
+        "main_tmpl": _template(tmp_path, MY_DOCX_TMPL, "main.docx", "Own list"),
+        "app_tmpl": _template(tmp_path, MY_DOCX_TMPL_BLANK, "app.docx", "Own list"),
+    }
+    default_path = _export(tmp_path / "default", text=text)
+    mapped_path = _export(tmp_path / "mapped", templates, text, paragraph_style_map={"Compact": "Own list"})
+
+    assert _missing_ids(default_path) == set()
+    assert _missing_ids(mapped_path) == set()
+
+    doc = Document(default_path)
+    body = [p for p in doc.paragraphs if p.text or p._p.xpath('.//*[local-name()="oMathPara"]')]
+    start = next(i for i, p in enumerate(body) if p.text == "Main heading")
+    main_slice = body[start : start + 16]
+    entries = [
+        (
+            p.style.name,
+            "".join(p._p.xpath('.//*[local-name()="oMathPara"]//*[local-name()="t"]/text()')).strip() or p.text,
+            _spacing(p),
+            None if p.paragraph_format.left_indent is None else round(p.paragraph_format.left_indent.mm),
+        )
+        for p in main_slice
+    ]
+    assert entries[2:7] == [
+        ("Normal", "Main bullet before", (12, None), 29),
+        ("Normal", "a+b", (None, None), 29),
+        ("Normal", "Main bullet after", (None, None), 29),
+        ("Normal", "Main bullet last", (None, None), 29),
+        ("Normal", "c+d", (6, 12), 29),
+    ]
+    assert entries[8:15] == [
+        ("Normal", "Main first numbered", (12, None), 29),
+        ("Normal", "e=f", (6, 6), 29),
+        ("Normal", "Main first continued", (None, None), 29),
+        ("Normal", "Main second numbered", (None, None), 29),
+        ("Normal", "Main nested before", (None, None), 34),
+        ("Normal", "g=h", (None, None), 34),
+        ("Normal", "Main nested after", (None, 12), 34),
+    ]
+
+    # Numbered items around the formula keep their decimal list numbering; references to labeled formulas resolve.
+    first_num = main_slice[8]._p.xpath("./w:pPr/w:numPr/w:numId/@w:val")
+    second_num = main_slice[11]._p.xpath("./w:pPr/w:numPr/w:numId/@w:val")
+    assert first_num and first_num == second_num
+    assert main_slice[9]._p.xpath("./w:pPr/w:numPr") == []
+    assert len(main_slice[1]._p.xpath('.//w:instrText[contains(text(), "REF ")]')) == 2
+
+    mapped_doc = Document(mapped_path)
+    mapped_body = [p for p in mapped_doc.paragraphs if p.text or p._p.xpath('.//*[local-name()="oMathPara"]')]
+    m_start = next(i for i, p in enumerate(mapped_body) if p.text == "Main heading")
+    assert {p.style.name for p in mapped_body[m_start + 2 : m_start + 7]} == {"Own list"}
+    assert {p.style.name for p in mapped_body[m_start + 8 : m_start + 15]} == {"Own list"}

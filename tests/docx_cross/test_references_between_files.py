@@ -82,14 +82,15 @@ class _FieldReader(_Word):
 
 @pytest.fixture
 def export(tmp_path):
-    def _export(files: dict[str, str], metadata: str = LINKS, **kwargs):
+    def _export(files: dict[str, str], metadata: "str | None" = LINKS, **kwargs):
         """The paragraphs with "See" in DOCX and in HTML, and the DOCX."""
         for name, text in files.items():
             path = tmp_path / "doc" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             (path.parent / "image.png").write_bytes(_png())
-        (tmp_path / "doc" / "metadata.yaml").write_text(metadata, encoding="utf-8")
+        if metadata is not None:
+            (tmp_path / "doc" / "metadata.yaml").write_text(metadata, encoding="utf-8")
         one = OneDoc(tmp_path / "doc", work_dir=tmp_path / "work", **kwargs)
         one.compile("doc", export_format="docx", update_docx_with_com=False)
         word = _FieldReader(one.dist_dir / "doc.docx")
@@ -247,7 +248,7 @@ def test_any_text_in_a_prefix(export, monkeypatch):
     assert docx == web
     assert len(word.stored) == 2
     assert all(text in docx[0] for text in ("]==]", "]]", "]=]", "%s", "%d", '"', "\\", "ø", "漢"))
-    assert len(scripts) == 2
+    assert len(scripts) == 4  # one for each file, and two for the references of the second
     assert all(script.isascii() and b"io.open" not in script for script in scripts)
 
 

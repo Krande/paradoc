@@ -16,6 +16,7 @@ from paradoc.common import MY_DOCX_TMPL, MY_DOCX_TMPL_BLANK, ExportFormats, Tabl
 from paradoc.config import logger
 from paradoc.document import OneDoc
 from paradoc.io.images import pandoc_log, report_images_not_fetched
+from paradoc.io.img_tags import img_tag_filters
 from paradoc.io.word.com_api.com_utils import close_word_docs_by_name, docx_update
 
 from .file_references import FileReferences, complete_fields
@@ -56,6 +57,7 @@ class WordExporter:
         self.app_tmpl = app_tmpl
         self.use_custom_docx_compile = use_custom_docx_compile
         self.enable_word_com_automation = enable_word_com_automation
+        # Without effect, kept for callers that set it: a reference is always known by its label.
         self.use_hyperlink_references = use_hyperlink_references
         self.ref_helper = ReferenceHelper()
 
@@ -73,7 +75,7 @@ class WordExporter:
         logger.info("[WordExporter] Initialized ReferenceHelper for cross-reference management")
 
         # Step 1: Convert individual markdown files to DOCX
-        file_references = self._convert_markdown_files_to_docx(one)
+        self._convert_markdown_files_to_docx(one)
 
         # Step 2: Compose main and appendix documents
         composer_main = add_to_composer(self.main_tmpl, one.md_files_main, self.document_properties)
@@ -96,7 +98,7 @@ class WordExporter:
         logger.info("[WordExporter] Merged main document and appendix")
 
         # Step 6: Update display numbers and convert cross-references
-        self._update_and_convert_references(composer_main.doc, file_references)
+        self._update_and_convert_references(composer_main.doc)
 
         report_images_not_fetched(one)
 
@@ -120,9 +122,6 @@ class WordExporter:
 
         Args:
             one_doc: The OneDoc instance containing markdown files
-
-        Returns:
-            The references between the files, which are placeholders in the converted files
         """
         logger.info("[WordExporter] Converting markdown files to DOCX")
 
@@ -145,7 +144,7 @@ class WordExporter:
                     resource_paths,
                     f"--metadata-file={one_doc.metadata_file}",
                 ],
-                filters=filters,
+                filters=[*img_tag_filters(mdf.read_built_file()), *filters],
                 sandbox=False,
             )
             # pandoc >= 3.12 hashes ids like "eq:basic" into bookmark names; the steps below
@@ -160,7 +159,6 @@ class WordExporter:
                 list(pool.map(convert, files, chains, [references.labels] * len(files)))
 
         logger.info(f"[WordExporter] Converted {len(files)} markdown files")
-        return references
 
     def _extract_and_format_captions(self, main_doc, app_doc):
         """Extract and format all caption elements (tables, figures, equations) from both documents.
@@ -275,12 +273,11 @@ class WordExporter:
             f"{len(main_equations) + len(app_equations)} equations"
         )
 
-    def _update_and_convert_references(self, document, file_references: FileReferences):
+    def _update_and_convert_references(self, document):
         """Update display numbers and convert cross-references to REF fields.
 
         Args:
             document: The merged Word document
-            file_references: The references between the files, whose placeholders stay as they are
         """
         logger.info("[WordExporter] Updating display numbers in ReferenceHelper")
 
@@ -290,31 +287,16 @@ class WordExporter:
 
         footnote_part = next((r.target_part for r in document.part.rels.values() if r.reltype == RT.FOOTNOTES), None)
         footnotes = None if footnote_part is None else parse_xml(footnote_part.blob)
+        # The conversion changes links and marks only, and may leave neither a field nor a mark: look before it.
+        has_references = footnotes is not None and any(
+            True for _ in footnotes.iter(qn("w:hyperlink"), qn("w:instrText"))
+        )
 
-        # Convert references using the configured method
-        if self.use_hyperlink_references:
-            # New method: Extract hyperlink references and convert them
-            logger.info("[WordExporter] Converting hyperlink-based cross-references to REF fields")
-            hyperlink_refs = ref_helper.extract_hyperlink_references(document, footnotes)
-            logger.info(f"[WordExporter] Found {len(hyperlink_refs)} hyperlink references")
+        # A reference is known by the label in its link. Text that only looks like one is the author's.
+        references = ref_helper.extract_hyperlink_references(document, footnotes, number_fields=True)
+        ref_helper.convert_hyperlink_references(references)
 
-            if len(hyperlink_refs) == 0 and file_references.placed and file_references.links:
-                # Every reference became a placeholder: "Figure 1" in the text is the author's own.
-                logger.info("[WordExporter] All references are fields already")
-            elif len(hyperlink_refs) == 0:
-                # Fallback: No hyperlinks found (pandoc-crossref may have already evaluated references)
-                # Use pattern-based conversion instead
-                logger.warning("[WordExporter] No hyperlinks found - falling back to pattern-based conversion")
-                logger.info("[WordExporter] Converting text references to REF fields using pattern matching")
-                ref_helper.convert_all_references(document, footnotes)
-            else:
-                ref_helper.convert_hyperlink_references(hyperlink_refs)
-        else:
-            # Old method: Use pattern-based conversion
-            logger.info("[WordExporter] Converting text references to REF fields using pattern matching")
-            ref_helper.convert_all_references(document, footnotes)
-
-        if footnotes is not None and next(footnotes.iter(qn("w:instrText")), None) is not None:
+        if has_references:
             footnote_part._blob = serialize_part_xml(footnotes)
 
         # Print registry for debugging
@@ -463,5 +445,5 @@ class WordExporter:
                 f"--metadata-file={one.metadata_file}",
                 # f"--reference-doc={MY_DOCX_TMPL}",
             ],
-            filters=["pandoc-crossref"],
+            filters=[*img_tag_filters(combined_str), "pandoc-crossref"],
         )

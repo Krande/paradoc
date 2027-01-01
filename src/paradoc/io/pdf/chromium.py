@@ -192,7 +192,10 @@ def number_headings(body: str, max_level: int = 3) -> tuple[str, list[Heading]]:
     return _HEADING_RE.sub(replace, body), headings
 
 
-_IMG_SRC_RE = re.compile(r'(<img\b[^>]*?\bsrc=")([^"]+)(")', re.S)
+# Also matches comments, to skip what is in them.
+_IMG_SRC_RE = re.compile(
+    r"""<!--.*?-->|(?P<head><img\b(?:[^>"']|"[^"]*"|'[^']*')*?\ssrc=)(?P<q>["'])(?P<src>.+?)(?P=q)""", re.S | re.I
+)
 _TRIMMABLE = {".png", ".jpg", ".jpeg"}
 
 
@@ -214,7 +217,9 @@ def resolve_images(
     missing: list[str] = []
 
     def replace(m: re.Match) -> str:
-        src = html.unescape(m.group(2))
+        if m["src"] is None:
+            return m.group(0)
+        src = html.unescape(m["src"])
         if re.match(r"^[a-z][a-z0-9+.-]*:", src, re.IGNORECASE) or src.startswith("#"):
             return m.group(0)
         rel = urllib.parse.unquote(src.split("#", 1)[0].split("?", 1)[0])
@@ -226,7 +231,7 @@ def resolve_images(
             return m.group(0)
         if crop_dir is not None and path.suffix.lower() in _TRIMMABLE:
             path = cropped_image(path, crop_dir, trim_padding)
-        return f"{m.group(1)}{html.escape(path.as_uri())}{m.group(3)}"
+        return f"{m['head']}{m['q']}{html.escape(path.as_uri())}{m['q']}"
 
     return _IMG_SRC_RE.sub(replace, body), missing
 
@@ -524,14 +529,14 @@ class ChromiumPdfExporter:
     def build_html(self, out_dir: pathlib.Path) -> tuple[str, list[Heading]]:
         from paradoc.io.html.exporter import HTMLExporter
         from paradoc.io.pdf.exporter import remove_unused_crops
-        from paradoc.utils import copy_figures_to_dist
+        from paradoc.utils import copy_figures_to_dist, path_inside
 
         one, cfg = self.one_doc, self.config
         copy_figures_to_dist(one, out_dir)
         body = HTMLExporter(one).render_body(extra_pandoc_args=(mathml_arg(),), dest_dir=out_dir)
         body, headings = number_headings(body, max_level=max(3, cfg.toc_depth))
         body = layout_tables(body, cfg.table_col_widths, cfg.table_short_cell_chars)
-        crop = out_dir / "_pdf_images" if cfg.figure_trim_whitespace else None
+        crop = path_inside(out_dir, "_pdf_images") if cfg.figure_trim_whitespace else None
         body, missing = resolve_images(body, self._search_dirs(out_dir), crop, cfg.figure_trim_padding)
         if crop is not None:
             remove_unused_crops(crop, body)
