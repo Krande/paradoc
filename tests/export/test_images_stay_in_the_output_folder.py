@@ -16,6 +16,7 @@ import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_plot_data
+from paradoc.exceptions import BuildFailed
 from paradoc.io.pdf.chromium import ChromiumPdfExporter
 from paradoc.io.pdf.config import PdfExportConfig
 from paradoc.utils import ImageNames
@@ -195,9 +196,11 @@ def test_an_image_with_an_absolute_path_is_copied_into_the_folder(tmp_path, show
     assert shown(_doc(tmp_path, {"a.md": f"# A\n\n![One]({path}){{#fig:one}}\n"})) == [RED]
 
 
-def test_a_path_on_the_web_server_stays_as_written(tmp_path):
+def test_an_absolute_path_without_a_file_is_reported_and_stays_as_written(tmp_path):
     one = _doc(tmp_path, {"a.md": '# A\n\n<img src="/no-such-folder/p.png">\n\n<img src="//cdn.invalid/p.png">\n'})
-    one.compile("out", export_format="html")
+    with pytest.raises(BuildFailed):
+        one.compile("out", export_format="html")
+    assert [(e.kind, e.name) for e in one.build_errors] == [("image", "/no-such-folder/p.png")]  # not the URL
     text = (one.dist_dir / "out.html").read_text(encoding="utf-8")
     assert '"/no-such-folder/p.png"' in text and '"//cdn.invalid/p.png"' in text
 
