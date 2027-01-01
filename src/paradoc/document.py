@@ -63,7 +63,7 @@ from .substitution.unresolved import (
     mark,
     names_something,
 )
-from .utils import get_list_of_files
+from .utils import get_list_of_files, leads_outside, path_inside
 from .work_dir import WorkDir
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
@@ -332,6 +332,8 @@ class OneDoc:
 
         # The source files the current preparation has copied, with their time and size. See _copy_source_files.
         self._copied_files: Dict[pathlib.Path, tuple[int, int]] = {}
+        # The output files it has left out with a warning. See _left_out.
+        self._files_left_out: set[pathlib.Path] = set()
 
         # What the current preparation entered in `tables` and `figures` for database tables and plots:
         # (registry, key, entry, the entry it replaced or None). See _forget_generated.
@@ -574,11 +576,23 @@ class OneDoc:
         self.dist_dir.mkdir(exist_ok=True, parents=True)
         before = set(self._copied_files)
         self._copied_files.clear()
+        self._files_left_out.clear()
         self._copy_source_files()
         # A file deleted since this object's last build must not stay beside its former neighbours.
         for gone in before - set(self._copied_files):
             (self.build_dir / gone.relative_to(self.source_dir)).unlink(missing_ok=True)
         self._set_metadata_file(metadata_file)
+
+    def _left_out(self, folder: pathlib.Path, path: str | pathlib.Path) -> bool:
+        """Whether ``path`` can't be written in the output ``folder``, as a link there leads out of it. Warns once
+        for each file in a build."""
+        if not leads_outside(folder, path):
+            return False
+        file = folder.resolve() / path
+        if file not in self._files_left_out:
+            self._files_left_out.add(file)
+            logger.warning(f'"{path}" is not copied to "{folder}": a link there leads out of it')
+        return True
 
     def _copy_source_files(self) -> None:
         """Copy the source files this preparation has not copied yet, or that changed since it did."""
@@ -612,13 +626,15 @@ class OneDoc:
             rel_path = fp.relative_to(self.source_dir)
             # Preserve relative structure; if there is only one segment, keep it
             rel_without_first = pathlib.Path(*rel_path.parts[1:]) if len(rel_path.parts) > 1 else rel_path
-            build_file = self.build_dir / rel_path
+            build_file = path_inside(self.build_dir, rel_path)
             os.makedirs(build_file.parent, exist_ok=True)
             shutil.copyfile(fp, build_file)  # without a read-only mode, which would stop the next build
 
             if fp.suffix.lower() in (".md",):
                 continue
 
+            if self._left_out(self.dist_dir, rel_without_first):
+                continue  # the exporters give an image that the document shows another name
             dist_file = self.dist_dir / rel_without_first
             os.makedirs(dist_file.parent, exist_ok=True)
             shutil.copyfile(fp, dist_file)
@@ -1064,18 +1080,19 @@ class OneDoc:
 
         # Create images directory next to the markdown file
         images_dir_build = md_parent_dir / "images"
+        plot_path = path_inside(self.build_dir, images_dir_build / plot_filename)
         images_dir_build.mkdir(parents=True, exist_ok=True)
-        plot_path = images_dir_build / plot_filename
 
         # Also save to dist dir for final output
         dist_md_parent = self.dist_dir / md_rel_path.parent
         images_dir_dist = dist_md_parent / "images"
-        images_dir_dist.mkdir(parents=True, exist_ok=True)
         dist_plot_path = images_dir_dist / plot_filename
 
         # Copy from cache to output directories
         shutil.copy(cache_png, plot_path)
-        shutil.copy(cache_png, dist_plot_path)
+        if not leads_outside(self.dist_dir, dist_plot_path):  # else the exporters place it under another name
+            images_dir_dist.mkdir(parents=True, exist_ok=True)
+            shutil.copy(cache_png, dist_plot_path)
 
         # Build markdown reference with proper pandoc-crossref syntax
         caption = "" if (annotation and annotation.no_caption) else plot_data.caption

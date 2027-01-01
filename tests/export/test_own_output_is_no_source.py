@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+from paradoc.own_output import OwnOutput
 
 TEXT = "A sentence that is printed once."
 
@@ -290,3 +291,20 @@ def test_the_dev_loop_does_not_rebuild_for_what_the_build_writes(doc, monkeypatc
 
     asyncio.run(scenario())
     assert os.path.isfile(doc / "site" / "manifest.json")
+
+
+def test_a_path_that_refuses_every_look_is_judged_by_its_place(tmp_path, monkeypatch):
+    """As one on Windows does that is just being deleted, but still open somewhere."""
+    source = write_document(tmp_path / "doc")
+    own_output = OwnOutput(source, source / "work")
+    stat = pathlib.Path.stat
+
+    def refused(self, **options):
+        if "gone" in self.parts:
+            raise PermissionError(13, "Access is denied", str(self))
+        return stat(self, **options)
+
+    monkeypatch.setattr(pathlib.Path, "stat", refused)
+    assert not own_output.covers(source / "gone")
+    assert not own_output.covers(source / "gone" / "_build" / "text.md")
+    assert own_output.covers(source / "work" / "gone")

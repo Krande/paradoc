@@ -8,6 +8,7 @@ document: real builds in child processes, real file events.
 from __future__ import annotations
 
 import asyncio
+import errno
 import http.client
 import json
 import logging
@@ -18,6 +19,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -558,10 +560,40 @@ def test_a_page_without_its_reader_is_not_shown(doc: Path, tmp_path: Path, monke
     assert "not complete" in built.problem and "'frontend'" in built.problem
 
 
-def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits) -> list[int]:
-    """How many rebuilds each edit starts. Real file events; the build is a stand-in that writes the page."""
+class _Counts(list):
+    """The number of rebuilds for each edit."""
+
+    #: The events of each edit and the watches at the end. For the message of an assertion: a text, as pytest cuts
+    #: the repr of anything else, and in one line, as its summary may show only the first.
+    report = ""
+
+
+def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits, observers=None) -> _Counts:
+    """How many rebuilds each edit starts. Real file events; the build is a stand-in that writes the page.
+
+    `observers` gets the observer."""
     pytest.importorskip("websockets")
     pytest.importorskip("watchdog")
+    from watchdog.events import FileSystemEventHandler
+    from watchdog.observers import Observer
+
+    observers = [] if observers is None else observers
+    start, dispatch, events = Observer.start, FileSystemEventHandler.dispatch, []
+
+    def noted_start(self):
+        observers.append(self)
+        start(self)
+
+    def noted_dispatch(self, event):
+        if event.event_type in dev._CHANGES:
+            places = " -> ".join(
+                os.path.relpath(path, doc.parent) for path in (event.src_path, event.dest_path) if path
+            )
+            events.append(f"{event.event_type} {places}")
+        dispatch(self, event)
+
+    monkeypatch.setattr(Observer, "start", noted_start)
+    monkeypatch.setattr(FileSystemEventHandler, "dispatch", noted_dispatch)
     monkeypatch.chdir(doc.parent)
     builds = []
 
@@ -576,7 +608,7 @@ def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits) -> list[int]:
     for path in doc.parent.rglob("*"):
         if path.is_file():
             os.utime(path, (1, 1))  # long before the first build
-    counts = []
+    counts = _Counts()
 
     async def scenario():
         loop = asyncio.create_task(dev.serve_and_watch(doc, port=dev._free_port(), debounce_ms=100))
@@ -585,8 +617,9 @@ def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits) -> list[int]:
                 assert not loop.done(), loop.exception()
                 await asyncio.sleep(0.02)
             await asyncio.sleep(0.4)
-            for edit in edits:
+            for number, edit in enumerate(edits):
                 before = len(builds)
+                events.append(f"[edit {number}]")
                 await asyncio.to_thread(edit)
                 end = time.monotonic() + 3
                 while len(builds) == before and time.monotonic() < end:
@@ -595,6 +628,14 @@ def _rebuilds_after(doc: Path, monkeypatch, caplog, *edits) -> list[int]:
                 counts.append(len(builds) - before)
             assert not loop.done()
         finally:
+            threads = [("dispatcher", observer) for observer in observers]
+            for observer in observers:
+                for emitter in observer.emitters:
+                    place = os.path.relpath(emitter.watch.path, doc.parent)
+                    threads.append((place + "/**" * emitter.watch.is_recursive, emitter))
+            watches = [f"{name} {'alive' if thread.is_alive() else 'ENDED'}" for name, thread in threads]
+            counts.report = f"rebuilds {counts}; events: {', '.join(events)}; at the end: {', '.join(watches)}"
+            print(counts.report)  # for a failure in here
             loop.cancel()
             await asyncio.gather(loop, return_exceptions=True)
 
@@ -616,20 +657,23 @@ def _document(tmp_path: Path, source_dir: str = "", text_in: str = "doc") -> Pat
 def test_an_edit_in_a_source_directory_elsewhere_rebuilds(tmp_path: Path, monkeypatch, caplog):
     doc = _document(tmp_path, "../chapters", "chapters")
     text = tmp_path / "chapters" / "00-main" / "a.md"
-    assert _rebuilds_after(doc, monkeypatch, caplog, lambda: text.write_text("# B\n")) == [1]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, lambda: text.write_text("# B\n"))
+    assert counts == [1], counts.report
 
 
 def test_an_edit_beside_a_report_folder_that_is_not_the_source_rebuilds(tmp_path: Path, monkeypatch, caplog):
     doc = _document(tmp_path)
     (doc / "top.md").write_text("1")
     edits = [lambda: (doc / "top.md").write_text("2"), lambda: (doc / "00-main" / "a.md").write_text("# B\n")]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1, 1], counts.report
 
 
 def test_a_new_filters_file_beside_the_source_directory_rebuilds(tmp_path: Path, monkeypatch, caplog):
     doc = _document(tmp_path, "report", "doc/report")
     edits = [lambda: (doc / "filters.py").write_text("# 1"), lambda: (doc / "no_source.txt").write_text("1")]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 0]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1, 0], counts.report
 
 
 def test_an_edit_in_a_folder_named_temp_rebuilds(tmp_path: Path, monkeypatch, caplog):
@@ -641,7 +685,8 @@ def test_an_edit_in_a_folder_named_temp_rebuilds(tmp_path: Path, monkeypatch, ca
         lambda: (doc / "00-main" / "temp" / "b.md").write_text("2"),
         lambda: (doc / "temp" / "b.md").write_text("2"),
     ]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1, 1], counts.report
 
 
 def test_an_edit_behind_a_link_in_the_source_rebuilds(tmp_path: Path, monkeypatch, caplog):
@@ -660,7 +705,8 @@ def test_an_edit_behind_a_link_in_the_source_rebuilds(tmp_path: Path, monkeypatc
         lambda: _link(doc / "00-main" / "later", tmp_path / "later"),
         lambda: (tmp_path / "later" / "b.md").write_text("2"),
     ]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1] * len(edits)
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1] * len(edits), counts.report
 
 
 def test_an_edit_during_the_first_build_rebuilds(tmp_path: Path, monkeypatch, caplog):
@@ -690,7 +736,8 @@ def test_the_source_directory_can_change_while_the_preview_runs(tmp_path: Path, 
         lambda: (other / "a.md").write_text("# C\n"),
         lambda: (doc / "report" / "00-main" / "a.md").write_text("# D\n"),
     ]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1, 1, 1, 1, 0]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1, 1, 1, 1, 1, 0], counts.report
 
 
 def test_what_git_editors_and_installers_write_for_themselves_starts_no_rebuild(tmp_path: Path, monkeypatch, caplog):
@@ -716,7 +763,8 @@ def test_what_git_editors_and_installers_write_for_themselves_starts_no_rebuild(
         (environment / "a.txt").write_text("1")
 
     edits = [write_names, write_index, install, lambda: (text / "a.md").write_text("# B\n")]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [0, 0, 0, 1]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [0, 0, 0, 1], counts.report
 
 
 def test_saving_by_a_new_file_and_a_rename_rebuilds_once(tmp_path: Path, monkeypatch, caplog):
@@ -734,7 +782,8 @@ def test_saving_by_a_new_file_and_a_rename_rebuilds_once(tmp_path: Path, monkeyp
         text.write_text("# C\n")
 
     edits = [slowly, lambda: _replace_file(text, "# D\n"), with_a_backup]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1, 1]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1, 1, 1], counts.report
 
 
 def test_the_help_says_that_only_the_web_page_is_built():
@@ -1093,25 +1142,128 @@ def test_the_two_servers_never_get_one_port(tmp_path: Path, monkeypatch):
     assert dev._free_port(taken=second) != second and given.count(0) == 2
 
 
-def test_a_source_directory_whose_parent_is_missing_is_seen_when_it_is_made(tmp_path: Path, monkeypatch, caplog):
+def _make(doc: Path) -> None:
+    (doc / "sub" / "report").mkdir(parents=True)
+    (doc / "sub" / "report" / "a.md").write_text("# A\n")
+
+
+def _source_made_removed_and_made_again(tmp_path: Path) -> tuple[Path, list]:
     doc = _document(tmp_path, "sub/report")
     report = doc / "sub" / "report"
 
-    def make_all():
-        report.mkdir(parents=True)
-        (report / "a.md").write_text("# A\n")
-
-    edits = [
+    return doc, [
         (doc / "sub").mkdir,
         report.mkdir,
         lambda: (report / "a.md").write_text("# A\n"),
         lambda: shutil.rmtree(doc / "sub"),
-        make_all,
+        lambda: _make(doc),
         lambda: (report / "a.md").write_text("# B\n"),
     ]
+
+
+def test_a_source_directory_whose_parent_is_missing_is_seen_when_it_is_made(tmp_path: Path, monkeypatch, caplog):
+    doc, edits = _source_made_removed_and_made_again(tmp_path)
     counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
-    assert counts[:3] == [1, 1, 1] and min(counts) > 0, counts
+    assert counts[:3] == [1, 1, 1] and min(counts) > 0, counts.report
     assert "are not seen" not in caplog.text
+
+
+@pytest.mark.parametrize("side", ["watcher", "loop"])
+def test_a_deleted_folder_that_refuses_every_look_does_not_end_the_watching(tmp_path: Path, monkeypatch, caplog, side):
+    """On Windows a deleted folder that is still open somewhere stays for a moment, and a look at it is refused.
+    Path.is_dir() and the like raise that up to Python 3.13; they all ask Path.stat()."""
+    doc, edits = _source_made_removed_and_made_again(tmp_path)
+    deleted, remove, make_again = doc / "sub", edits[3], edits[4]
+    refusing = threading.Event()
+    stat = Path.stat
+
+    def refused(self, **options):
+        on_the_loop = threading.current_thread() is threading.main_thread()
+        if refusing.is_set() and on_the_loop == (side == "loop") and (self == deleted or deleted in self.parents):
+            raise PermissionError(errno.EACCES, "Access is denied", str(self))
+        return stat(self, **options)
+
+    def remove_and_refuse():
+        refusing.set()
+        remove()
+
+    def allow_and_make_again():
+        refusing.clear()
+        make_again()
+
+    edits[3:5] = [remove_and_refuse, allow_and_make_again]
+    monkeypatch.setattr(Path, "stat", refused)
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts[:3] == [1, 1, 1] and min(counts) > 0, counts.report
+    assert "are not seen" not in caplog.text and "could not tell" not in caplog.text
+
+
+def test_an_error_while_handling_an_event_does_not_end_the_watching(tmp_path: Path, monkeypatch, caplog):
+    doc = _document(tmp_path)
+    text, is_ignored = doc / "00-main" / "a.md", dev._is_ignored
+
+    def fail_on_the_watcher(*args):
+        if threading.current_thread() is threading.main_thread():
+            return is_ignored(*args)
+        raise ValueError("no answer")
+
+    monkeypatch.setattr(dev, "_is_ignored", fail_on_the_watcher)
+    edits = [lambda: text.write_text("# B\n"), lambda: text.write_text("# CC\n")]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert min(counts) > 0, counts.report
+    assert caplog.text.count("no answer") == 1
+
+
+def test_a_watch_that_ends_by_itself_is_replaced(tmp_path: Path, monkeypatch, caplog):
+    doc, observers = _document(tmp_path), []
+    text = doc / "00-main" / "a.md"
+
+    def end_the_watches_and_edit():
+        for emitter in observers[0].emitters.copy():
+            emitter.stop()
+            emitter.join(5)
+        text.write_text("# B\n")
+
+    edits = [end_the_watches_and_edit, lambda: text.write_text("# CC\n")]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits, observers=observers)
+    assert counts == [1, 1], counts.report
+
+
+def test_a_folder_made_again_is_watched_again(tmp_path: Path, monkeypatch, caplog):
+    doc, edits = _source_made_removed_and_made_again(tmp_path)
+    remove, make_all, edit = edits[3:]
+    make_all()
+    # The folder above the source is watched only while there is no source.
+    edits = [lambda: shutil.rmtree(doc / "sub" / "report"), lambda: _make(doc), remove, make_all]
+    edits += [lambda: shutil.rmtree(doc / "sub" / "report"), lambda: _make(doc), edit]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert min(counts) > 0, counts.report
+
+
+def test_an_empty_source_directory_that_is_made_again_is_watched_again(tmp_path: Path, monkeypatch, caplog):
+    doc, edits = _source_made_removed_and_made_again(tmp_path)
+    (doc / "sub" / "report").mkdir(parents=True)
+    counts = _rebuilds_after(doc, monkeypatch, caplog, edits[3], edits[4], edits[5])
+    assert counts[0] == 0 and min(counts[1:]) > 0, counts.report
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_the_loop_ends_at_once_and_leaves_no_task(edited):
+    async def scenario():
+        pending = asyncio.Event()
+        args = (pending, None, None, None, None, lambda: None)
+        loop = asyncio.create_task(dev._rebuild_loop(*args, debounce_ms=100, last_event_at_ref=lambda: 0.0))
+        await asyncio.sleep(0.05)
+        if edited:
+            pending.set()
+            await asyncio.sleep(0)
+        loop.cancel()
+        await asyncio.wait({loop}, timeout=5)
+        assert loop.cancelled()
+        await asyncio.sleep(0)
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(scenario())
 
 
 def test_a_folder_that_cannot_be_watched_is_named_once(tmp_path: Path, monkeypatch, caplog):
@@ -1126,7 +1278,8 @@ def test_a_folder_that_cannot_be_watched_is_named_once(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(observers.Observer, "schedule", fail)
     edits = [lambda: (doc / "tasks.py").write_text("# 1"), lambda: (doc / "tasks.py").write_text("# 22")]
-    assert _rebuilds_after(doc, monkeypatch, caplog, *edits) == [1, 1]
+    counts = _rebuilds_after(doc, monkeypatch, caplog, *edits)
+    assert counts == [1, 1], counts.report
     assert caplog.text.count("are not seen: too many watches") == 1
 
 

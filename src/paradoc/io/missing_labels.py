@@ -11,8 +11,8 @@ import json
 import re
 import unicodedata
 import urllib.parse
-from collections import Counter
-from typing import TYPE_CHECKING, Any, Iterator, NamedTuple
+from collections import Counter, defaultdict
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, NamedTuple
 
 from paradoc.exceptions import BlockError
 from paradoc.io.file_names import _LETTERS, read_markdown
@@ -24,12 +24,24 @@ if TYPE_CHECKING:
 _LABEL = r"(?:[Ff]ig|[Tt]bl|[Ee]q|[Ss]ec|[Ll]st):.+"
 #: What pandoc-crossref writes, in bold, for a label without a number.
 _UNRESOLVED_RE = re.compile(rf"¿({_LABEL})\?", re.DOTALL)
+#: The same where the author wrote it out.
+_WRITTEN_OUT_RE = re.compile("¿(?=(?:fig|tbl|eq|sec|lst):)", re.IGNORECASE)
 _LINK_RE = re.compile(rf"#({_LABEL})", re.DOTALL)
 #: A letter for each reference that pandoc is asked about at once, all as wide as a Latin one.
 _MARKS = [chr(c) for c in itertools.chain(*_LETTERS[:3]) if unicodedata.category(chr(c)) == "Lo"]
 _SIGN_RE = re.compile("[@#]")
 #: What raw HTML, LaTeX or maths gives a label to.
-_RAW_LABEL_RE = re.compile(r"""\b(?:id|name)\s*=\s*["']?([^\s"'>]+)|\\(?:label|hypertarget)\s*\{([^{}]+)\}""")
+_RAW_LABEL_RE = re.compile(r"""(?<![\w-])(?:id|name)\s*=\s*["']?([^\s"'>]+)|\\(?:label|hypertarget)\s*\{([^{}]+)\}""")
+
+
+def hide_written_out(text: str) -> tuple[str, str]:
+    """``text`` with another character for the "¿" of each "¿fig:name?" in it, and that character. What has a "¿"
+    after pandoc-crossref is then its own. Without any, the text as it is and "¿"."""
+    if not _WRITTEN_OUT_RE.search(text):
+        return text, "¿"
+    # Punctuation too, as wide, so that pandoc reads the text the same.
+    other = next(c for c in map(chr, range(0x2E18, 0x2E50)) if unicodedata.category(c) == "Po" and c not in text)
+    return _WRITTEN_OUT_RE.sub(other, text), other
 
 
 def report_missing_labels(one: OneDoc, ast: dict) -> None:
@@ -51,21 +63,32 @@ def report_missing_labels(one: OneDoc, ast: dict) -> None:
         if not places:
             continue
         # A reference that a table or a value brings has no line of its own.
-        in_source = [m.start for m in search.matches(one._desugared_md_cache[md.path])]
-        source = {m.start: pos for m, pos in zip(matches, in_source)} if len(matches) == len(in_source) else {}
+        in_source = _by_label(search.matches(one._desugared_md_cache[md.path]))
+        source = {}
+        for key, built in _by_label(matches).items():
+            if len(built) == len(in_source[key]):
+                source.update(zip(built, in_source[key]))
         lines = one._source_lines(md, source.values())
         where = Counter()
         for m in places:
             found.add((m.label, m.sign))
-            line = f", line {lines[source[m.start]]}" if source else ""
+            line = f", line {lines[source[m.start]]}" if m.start in source else ""
             where[m.label, f"{one._source_name(md.path)}{line}"] += 1
         for (label, place), count in where.items():
             errors.append(_error(label, f"in {place}" + (f" ({count} times)" if count > 1 else ""), label in given))
     for label, sign in missing:
-        # Without an "@" in the text, it is bold text of the author's that looks the same.
-        if sign == "#" and (label, sign) not in found:
-            errors.append(_error(label, "in a link", False))
+        # Such as in a footnote that only another file refers to: pandoc leaves it out of its own file.
+        if (label, sign) not in found:
+            errors.append(_error(label, "in a link" if sign == "#" else "in a reference", label in given))
     one._add_build_errors(errors)
+
+
+def _by_label(matches: Iterable[_Match]) -> dict[tuple[str, str], list[int]]:
+    """Where each label is, by how it is referred to."""
+    places = defaultdict(list)
+    for m in matches:
+        places[m.label, m.sign].append(m.start)
+    return places
 
 
 def _error(label: str, where: str, is_given: bool) -> BlockError:
@@ -94,7 +117,8 @@ def _labels(blocks: list) -> tuple[set[str], set[str], set[str]]:
             if m := _LINK_RE.fullmatch(urllib.parse.unquote(content[2][0])):
                 linked.add(m[1])
         elif kind in ("RawBlock", "RawInline", "Math"):
-            given.update(a or b for a, b in _RAW_LABEL_RE.findall(content[1]))
+            raw = re.sub(r"<!--.*?(?:-->|\Z)", "", content[1], flags=re.DOTALL)
+            given.update(a or b for a, b in _RAW_LABEL_RE.findall(raw))
     return given, unresolved, linked
 
 
@@ -111,6 +135,7 @@ class _Match(NamedTuple):
     start: int
     end: int
     label: str
+    letter: tuple[int, int]  # where its last letter or digit is, as it is written
     sign: str
 
 
@@ -123,7 +148,7 @@ class _Search:
     #: What may not follow a label in a citation, and what must follow one in a link.
     _GOES_ON = re.compile(r"\w|[-:.#$%&+?<>~/]\w")
     _LINK_ENDS = re.compile(r"[\s)>\]]|\Z")
-    _QUOTED = re.compile(r"(?:%[0-9A-F]{2}){1,4}")
+    _QUOTED = re.compile(r"(?:%[0-9A-Fa-f]{2}){1,4}")
 
     def __init__(self, labels: list[tuple[str, str]]) -> None:
         self._trees: dict[str, dict] = {"@": {}, "#": {}}
@@ -145,56 +170,56 @@ class _Search:
                 yield _Match(m.start(), *best, sign)
                 pos = best[0]
 
-    def _in_citation(self, text: str, pos: int) -> Iterator[tuple[int, str]]:
+    def _in_citation(self, text: str, pos: int) -> Iterator[tuple[int, str, tuple[int, int]]]:
         in_braces = text.startswith("{", pos)
         pos += in_braces
-        node = self._trees["@"]
+        node, last = self._trees["@"], (pos, pos)
         while node := node.get(text[pos : pos + 1]):
+            last = (pos, pos + 1) if text[pos].isalnum() else last
             pos += 1
             if "" in node and (text.startswith("}", pos) if in_braces else not self._GOES_ON.match(text, pos)):
-                yield pos, node[""]
+                yield pos, node[""], last
             if pos == len(text):
                 return
 
-    def _in_link(self, text: str, pos: int) -> Iterator[tuple[int, str]]:
+    def _in_link(self, text: str, pos: int) -> Iterator[tuple[int, str, tuple[int, int]]]:
         """Each letter as it is, behind a backslash or percent-encoded."""
-        ways = [(pos, self._trees["#"])]
+        ways = [(pos, self._trees["#"], (pos, pos))]
         while ways:
-            pos, node = ways.pop()
+            pos, node, last = ways.pop()
             if "" in node and self._LINK_ENDS.match(text, pos):
-                yield pos, node[""]
+                yield pos, node[""], last
             if pos == len(text):
                 continue
             steps = [(pos + 1, text[pos])]
             if text[pos] == "\\" and pos + 1 < len(text):
                 steps.append((pos + 2, text[pos + 1]))
             elif quoted := self._QUOTED.match(text, pos):
-                for end in range(pos + 3, quoted.end() + 1, 3):
-                    letter = urllib.parse.unquote(text[pos:end])
-                    if len(letter) == 1 and urllib.parse.quote(letter, safe="") == text[pos:end]:
-                        steps.append((end, letter))
-            ways += ((end, node[letter]) for end, letter in steps if letter in node)
+                steps += ((end, urllib.parse.unquote(text[pos:end])) for end in range(pos + 3, quoted.end() + 1, 3))
+            for end, letter in steps:
+                if letter in node:
+                    ways.append((end, node[letter], (pos, end) if letter.isalnum() else last))
 
 
 def _references(text: str, matches: list[_Match]) -> list[_Match]:
     """Those of the ``matches`` in ``text`` that are references, not code or an e-mail address.
 
-    Only pandoc can tell: it reads the text with another last letter in each, as wide as a Latin one.
+    Only pandoc can tell: it reads the text with another letter in each, as wide as a Latin one.
     """
     if not matches:
         return []
     marked = dict(zip(_MARKS, matches))
     parts, last = [], 0
     for letter, m in marked.items():
-        parts += [text[last : m.end - 1], letter]
-        last = m.end
+        parts += [text[last : m.letter[0]], letter]
+        last = m.letter[1]
     parts.append(text[last:])
     read = set()
     for node in _nodes(json.loads(read_markdown("".join(parts), "--quiet"))["blocks"]):
         if isinstance(node, dict):
             if node.get("t") == "Cite":
-                read.update(citation["citationId"][-1:] for citation in node["c"][0])
+                read.update(*(citation["citationId"] for citation in node["c"][0]))
             elif node.get("t") == "Link":
-                read.add(urllib.parse.unquote(node["c"][2][0])[-1:])
+                read.update(urllib.parse.unquote(node["c"][2][0]))
     found = [m for letter, m in marked.items() if letter in read]
     return found + _references(text, matches[len(marked) :])  # in turns when there are more than letters

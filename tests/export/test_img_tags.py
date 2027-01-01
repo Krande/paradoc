@@ -301,6 +301,30 @@ def test_markdown_pictures_in_one_line_of_a_group_keep_their_sizes(tmp_path, sho
     assert "paradoc-width" not in _written(one)
 
 
+@pytest.mark.parametrize("grid", [True, False], ids=["grid", "no grid"])
+@pytest.mark.parametrize("kind", ["tag", "markdown"])
+def test_pictures_in_paragraphs_of_their_own_in_a_group(tmp_path, shown, kind, grid):
+    if kind == "tag":
+        pictures = [f'<img src="{n}.png" id="fig:{n}" alt="{n}" width="60px">' for n in "pq"]
+    else:
+        pictures = [f"![{n}]({n}.png){{#fig:{n} width=60px}}" for n in "pq"]
+    text = '# A\n\n<div id="fig:g">\n' + "\n\n".join(pictures) + "\n\nBoth\n</div>\n"
+    texts = {"00-main/a.md": text, "metadata.yaml": f"subfigGrid: {str(grid).lower()}\n"}
+
+    found = shown(_doc(tmp_path, texts, {"00-main/p.png": RED, "00-main/q.png": GREEN}))
+
+    assert [color for color, _, _ in found] == [RED, GREEN]
+    for _, _, size in found:
+        if shown.route == "docx" and not grid:
+            assert size == (0.8, 0.4)  # pandoc halves every size there
+        elif shown.route in ("docx", "odt"):
+            assert size == (1.6, 0.8)
+        elif shown.route == "web":
+            assert size["width"] == "60px"
+        else:
+            assert ("width=0.625in" if shown.route == "latex" else 'width="60"') in size
+
+
 PLACES = {
     "text": 'Text <img src="{0}" alt="x"> text.',
     "p": '<p align="center"><img src="{0}" alt="x"></p>',

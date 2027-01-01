@@ -23,9 +23,9 @@ from paradoc.docstore.static_plots import (
 )
 from paradoc.io.file_names import join_with_own_names
 from paradoc.io.img_tags import img_tag_filters
-from paradoc.io.missing_labels import report_missing_labels
+from paradoc.io.missing_labels import hide_written_out, report_missing_labels
 from paradoc.numbering import crossref_args, crossref_filters
-from paradoc.utils import ImageNames
+from paradoc.utils import ImageNames, path_inside
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
@@ -255,6 +255,7 @@ class ASTExporter:
             return "\n\n".join(parts)
 
         combined_str, text_format = join_with_own_names([md_file.read_built_file() for md_file in md_files], join)
+        combined_str, opening = hide_written_out(combined_str)
 
         with _shelf_citation_env(one):
             ast_json = pypandoc.convert_text(
@@ -284,6 +285,8 @@ class ASTExporter:
             logger.error(f"Failed to parse Pandoc JSON AST: {e}")
             raise
         report_missing_labels(one, ast)
+        if opening != "¿":
+            ast = json.loads(ast_json.replace(opening, "¿"))
 
         # Parse the AST and map blocks to source files using the markers
         self._map_blocks_to_sources(ast, source_markers)
@@ -1311,7 +1314,7 @@ class ASTExporter:
         """
         import shutil
 
-        names = ImageNames()
+        names = ImageNames(output_dir)
         copied = skipped = 0
         for bundle in sections:
             for img_info in self._extract_images_with_source(bundle.get("doc", {}).get("blocks", [])):
@@ -1345,6 +1348,7 @@ class ASTExporter:
 
                 dest = output_dir / name
                 try:
+                    path_inside(output_dir, name)
                     if dest.resolve() != resolved.resolve():
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(resolved, dest)

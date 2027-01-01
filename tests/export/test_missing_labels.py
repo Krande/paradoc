@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import time
+import urllib.parse
 
 import pandas as pd
 import pytest
@@ -171,6 +172,52 @@ See [x](#eq:e), [x](#tbl:t), [x](#lst:code), [x](#fig:right), [x](#fig:group), [
     assert _build(_doc(tmp_path, {"00-main/a.md": one, "00-main/b.md": two}), tmp_path, fmt) == []
 
 
+def test_a_reference_that_only_the_whole_document_shows(tmp_path):
+    """The footnote belongs to a mark in the other file."""
+    texts = {"00-main/a.md": "# A\n\nText.[^1]\n", "00-main/b.md": "# B\n\n[^1]: See @fig:nope.\n"}
+    assert _places(_build(_doc(tmp_path, texts), tmp_path, "html")) == [("fig:nope", "in a reference")]
+
+
+def test_text_like_an_unresolved_reference_beside_a_valid_one(tmp_path):
+    text = f"# A\n\n**¿fig:there?** and @fig:there, `¿fig:there?`, **¿fig:nope?** and @fig:nope.\n\n{FIGURE}\n"
+    one = _doc(tmp_path, {"00-main/a.md": text})
+    assert _places(_build(one, tmp_path)) == [("fig:nope", "in 00-main/a.md, line 3")]
+    (section,) = (tmp_path / "site" / "sections").glob("*.json")
+    assert section.read_text(encoding="utf-8").count("¿") == 4
+
+
+@pytest.mark.parametrize("raw", ['<!-- <div id="fig:old"></div> -->', '<svg data-id="fig:old"></svg>'])
+def test_raw_html_that_gives_no_label(tmp_path, raw):
+    text = f"# A\n\nSee [it](#fig:old) and @fig:old.\n\n```{{=html}}\n{raw}\n```\n"
+    (error,) = _build(_doc(tmp_path, {"00-main/a.md": text}), tmp_path)
+    assert _places([error]) == [("fig:old", "in 00-main/a.md, line 3 (2 times)")]
+    assert "nothing in the document has this label" in error.message
+
+
+@pytest.mark.parametrize("target", ["fig:a(1)", "fig:a_", "fig:a%2D1", "fig:%c3%b8"])
+def test_the_place_of_a_link_however_its_target_is_written(tmp_path, target):
+    text = f"# A\n\n`[x](#{target})`\n\nSee [the chart](#{target}).\n"
+    found = _places(_build(_doc(tmp_path, {"00-main/a.md": text}), tmp_path))
+    assert found == [(urllib.parse.unquote(target), "in 00-main/a.md, line 5")]
+
+
+def test_one_label_written_in_two_ways(tmp_path):
+    text = "# A\n\nSee [one](#tbl:ø).\n\nSee [two](#tbl:%c3%b8).\n"
+    found = _places(_build(_doc(tmp_path, {"00-main/a.md": text}), tmp_path))
+    assert found == [("tbl:ø", "in 00-main/a.md, line 3"), ("tbl:ø", "in 00-main/a.md, line 5")]
+
+
+def test_lines_beside_a_reference_that_a_table_brings(tmp_path):
+    text = "# A\n\nSee @fig:one.\n\n{{memory}}\n\nSee @fig:two and @fig:three.\n"
+    one = _doc(tmp_path, {"00-main/a.md": text})
+    one.add_table("memory", pd.DataFrame({"a": ["@fig:three"]}), "In memory")
+    assert _places(_build(one, tmp_path)) == [
+        ("fig:one", "in 00-main/a.md, line 3"),
+        ("fig:three", "in 00-main/a.md (2 times)"),
+        ("fig:two", "in 00-main/a.md, line 7"),
+    ]
+
+
 @pytest.mark.parametrize("fmt", [*FORMATS, "static"])
 def test_labels_of_pictures_written_as_html_tags(tmp_path, fmt):
     """In a group they are subfigures with a letter. Elsewhere they have no number, but a link can lead to them."""
@@ -280,7 +327,8 @@ def test_more_references_than_pandoc_is_asked_about_at_once(tmp_path, monkeypatc
         ("@fig:ø", "fig:ø"),
         ("[x](#tbl:a\\_b)", "tbl:a_b"),
         ("[x](#tbl:%C3%B8)", "tbl:ø"),
-        ("[x](#tbl:%c3%b8)", None),
+        ("[x](#tbl:%c3%b8)", "tbl:ø"),
+        ("[x](#tbl:a%5fb)", "tbl:a_b"),
         ('[x](#tbl:ø "Title")', "tbl:ø"),
         ("[x](#tbl:øb)", None),
         ("[x](#Tbl:ø)", None),
