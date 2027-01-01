@@ -13,8 +13,11 @@ import re
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+import pypandoc
+
 from paradoc.io.ast.exporter import ASTExporter
 from paradoc.io.file_names import join_with_own_names, read_markdown
+from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import label_chapters, number_headings
 
 if TYPE_CHECKING:
@@ -86,7 +89,12 @@ def read_document(
     other.
     """
     text, text_format = join_files_with_own_names(one)
-    ast = json.loads(text if text_format == "json" else read_markdown(text))
+    filters = img_tag_filters(text)
+    if text_format == "json":
+        ast = json.loads(_filter_json(text, filters) if filters else text)
+    else:
+        ast = json.loads(read_markdown(text, *(f"--lua-filter={path}" for path in filters)))
+    one._add_html_only_pictures()
     finder = ImageFinder(one)
     current = 0
 
@@ -135,6 +143,12 @@ def read_document(
     return json.dumps(ast, ensure_ascii=False)
 
 
+def _filter_json(ast: str, filters: list[str]) -> str:
+    return pypandoc.convert_text(
+        ast, "json", format="json", extra_args=["+RTS", "-K64m", "-RTS"], filters=filters, verify_format=False
+    )
+
+
 def pandoc_log(md: MarkDownFile) -> pathlib.Path:
     """Where pandoc logs the conversion of ``md`` to its own DOCX (``--log``)."""
     return md.new_file.with_suffix(".pandoc.json")
@@ -142,7 +156,9 @@ def pandoc_log(md: MarkDownFile) -> pathlib.Path:
 
 def report_images_not_fetched(one: OneDoc) -> None:
     """Make a build error of each image that pandoc did not find while it converted the files one by one: it
-    writes the caption instead, and succeeds. Deletes the logs."""
+    writes the caption instead, and succeeds. Also of the pictures in raw HTML, which it leaves out. Deletes the
+    logs."""
+    one._add_html_only_pictures()
     for md in [*one.md_files_main, *one.md_files_app]:
         log = pandoc_log(md)
         for entry in json.loads(log.read_text(encoding="utf-8")):
