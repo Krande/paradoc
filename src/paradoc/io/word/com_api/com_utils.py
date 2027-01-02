@@ -4,6 +4,7 @@ import functools
 import multiprocessing as mp
 import pathlib
 import platform
+import warnings
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterable
 
@@ -18,8 +19,8 @@ def is_word_com_available() -> bool:
     """Return True if the Word COM server appears to be registered and usable.
 
     1) Fast path: check ProgID is registered (no process launch).
-    2) Fallback: very short COM instantiation with Dispatch if registry probe fails,
-       guarded to avoid noisy errors; immediately release if successful.
+    2) Fallback: start a Word instance of its own if the registry probe fails, and quit it at once.
+       A Word that already runs is not touched.
 
     Note: This function initializes COM if needed but does NOT uninitialize it.
     COM will be cleaned up automatically when the process exits. This avoids issues
@@ -39,11 +40,11 @@ def is_word_com_available() -> bool:
     except Exception:
         pass
 
-    # Fallback: try a minimal Dispatch to confirm availability.
-    # This may briefly instantiate a COM proxy, but we avoid touching the UI.
+    # Fallback: start an instance of its own to confirm availability.
     try:
         import pythoncom
-        import win32com.client
+
+        from .com_handler import start_own_word
 
         # Initialize COM if not already initialized
         # We don't uninitialize because:
@@ -52,7 +53,7 @@ def is_word_com_available() -> bool:
         # 3. COM will be cleaned up automatically when the process exits
         pythoncom.CoInitialize()
 
-        app = win32com.client.Dispatch("Word.Application")
+        app = start_own_word()
         try:
             # If we got here, COM server is available
             return True
@@ -84,12 +85,17 @@ def docx_update_isolated(docx_file: pathlib.Path, timeout_s: float = 120.0) -> b
             # `mp.TimeoutError`, not the builtin: `AsyncResult.get` raises multiprocessing's own,
             # which the builtin does not catch -- and then the "non-critical" update kills the build.
             pool.terminate()
-            logger.warning(f"Word COM update timed out after {timeout_s:.0f} s")
-            # Optionally: kill spawned WINWORD if it lingered; usually Word exits with the worker.
+            # Its Word can't be ended surely: Word tells its process id only through a document's window, and
+            # there is none while opening hangs. Ending processes by name would hit the user's Word.
+            logger.warning(
+                f"Word COM update timed out after {timeout_s:.0f} s. The hidden Word started for it may still run"
+            )
             return False
         except Exception as e:  # the worker's own exception, re-raised by `get`
             logger.warning(f"Word COM update failed in the worker: {e}")
             return False
+        if not ok:
+            logger.warning(f'Word COM update of "{docx_file}" failed: {msg}')
         return bool(ok)
 
 
@@ -98,14 +104,14 @@ def word_session_context() -> Iterable[WordSession | None]:
     """
     Context manager for Word COM automation that properly manages WordSession lifecycle.
 
-    Yields the Word Application COM object if available, None otherwise.
+    Yields a WordSession with a Word instance of its own if available, None otherwise. Its ``app`` is
+    the Word Application COM object. A Word that already runs is not touched.
     Ensures proper cleanup of COM handles on exit.
 
     Usage:
         with word_session_context() as word:
             if word is not None:
-                # Use word application object
-                doc = word.Documents.Open(path)
+                doc = word.app.Documents.Open(path)
                 # ... work with document ...
     """
     import sys
@@ -118,7 +124,6 @@ def word_session_context() -> Iterable[WordSession | None]:
     try:
         from .com_handler import WordSession
 
-        # Use early binding to avoid some COM issues
         session = WordSession(visible=False)
         yield session
     except (ModuleNotFoundError, ImportError):
@@ -154,26 +159,10 @@ def docx_update(docx_file) -> bool:
 
 
 def close_word_docs_by_name(names: list) -> None:
-    """
-    Close Word documents by name using COM automation.
-    This is optional - if it fails, documents will remain open which is non-critical.
-    """
-    with word_session_context() as word:
-        if word is None:
-            logger.debug("Skipping Word document close - COM automation not available")
-            return
-
-        try:
-            if len(word.Documents) > 0:
-                for doc in word.Documents:
-                    try:
-                        doc_name = doc.Name
-                        if doc_name in names:
-                            logger.info(f'Closing "{doc_name}"')
-                            doc.Close()
-                    except Exception as e:
-                        logger.warning(f"Failed to close document: {e}")
-            else:
-                logger.debug(f"No Word docs named {names} found to be open")
-        except Exception as e:
-            logger.warning(f"Failed to access Word documents: {e}")
+    """Deprecated: does nothing. The documents open in the user's Word are not paradoc's to close."""
+    warnings.warn(
+        "close_word_docs_by_name does nothing any more and will be removed: paradoc doesn't close documents "
+        "in a Word that it hasn't started.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
