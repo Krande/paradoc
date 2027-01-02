@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -8,6 +9,7 @@ import sys
 import pypandoc
 
 from paradoc import OneDoc
+from paradoc.config import logger
 from paradoc.exceptions import LatexNotInstalled
 from paradoc.io.images import read_document
 from paradoc.io.pdf.config import PdfExportConfig
@@ -100,6 +102,33 @@ _SYSTEM_FONTS = {
 _SYSTEM_FONTS_OTHER = ("DejaVu Serif", "DejaVu Sans Mono")
 
 
+#: The metadata entry that carries the preamble lines of :func:`pandoc_args` to the table filter.
+_LAYOUT_KEY = "paradoc-pdf-layout"
+
+
+#: The attribute that carries the width of a picture in a group past pandoc-crossref, which drops it for LaTeX.
+_WIDTH_KEY = "paradoc-width"
+
+#: LaTeX around a group of subfigures, put there by :func:`prepare_groups`: no picture is higher than the
+#: argument, a share of the text height, or wider than figure_max_width of its share of the line (the whole
+#: share, if the author gave a size). The "long" form is no float, so it can run over several pages.
+#: pandoc-crossref leaves no place to break the line between two pictures, which four of 50% width need.
+_GROUP_LAYOUT = r"""
+\AddToHook{env/subfigure/after}{\allowbreak}
+\newsavebox\paradoc@picture
+\newcommand\paradoc@within[3]{\centering\sbox\paradoc@picture{#3}%
+  \ifdim\wd\paradoc@picture>#1\sbox\paradoc@picture{\resizebox{#1}{!}{\usebox\paradoc@picture}}\fi
+  \ifdim\ht\paradoc@picture>#2\sbox\paradoc@picture{\resizebox{!}{#2}{\usebox\paradoc@picture}}\fi
+  \usebox\paradoc@picture}
+\newenvironment{paradocsubfigures}[1]{\let\paradoc@graphics\includegraphics
+  \def\pandocbounded##1{%
+    \paradoc@within{\paradoc@maxwidth\linewidth}{#1\textheight}{\let\includegraphics\paradoc@graphics##1}}%
+  \renewcommand\includegraphics[2][]{\paradoc@within{\linewidth}{#1\textheight}{\paradoc@graphics[##1]{##2}}}}{}
+\newenvironment{paradoclongsubfigures}[1]{\paradocsubfigures{#1}\par\addvspace\intextsep
+  \renewenvironment{figure}[1][]{\par\captionsetup{type=figure}}{\par}}{\par\addvspace\intextsep}
+"""
+
+
 def _metadata_keys(metadata_file) -> set[str]:
     """Top-level keys the document's metadata file sets. (Read as ``key:`` lines rather than
     parsed: pyyaml is not a paradoc dependency.)"""
@@ -138,12 +167,14 @@ def pandoc_args(
         args.append("--number-sections")
 
     # Figures: where they go, and how large they may be. pandoc's template has no variables for
-    # either, so a header file does it (added to, not replacing, the document's header-includes).
-    # \maxwidth / \maxheight are the macros pandoc's template feeds \includegraphics; defined
-    # again here, after the template's, they cap figures at a fraction of the text block.
+    # either, so preamble lines do it. \maxwidth / \maxheight are what the template of older pandoc
+    # versions feeds \includegraphics; later ones (\pandocbounded) do not use them, and there a
+    # single figure is only kept within the text block. Groups of subfigures have both limits.
+    # Not by --include-in-header: with it pandoc ignores the metadata's header-includes, and with
+    # them the document's own lines and the environments pandoc-crossref defines for groups of
+    # subfigures and for listings. The table filter adds the layout to those lines instead.
     placement = cfg.figure_placement
-    header = out_dir / "paradoc-pdf-layout.tex"
-    header.write_text(
+    layout = (
         "\\usepackage{float}\n"
         f"\\floatplacement{{figure}}{{{placement}}}\n"
         "\\makeatletter\n"
@@ -151,17 +182,25 @@ def pandoc_args(
         f"{cfg.figure_max_width}\\linewidth\\else\\Gin@nat@width\\fi}}\n"
         f"\\def\\maxheight{{\\ifdim\\Gin@nat@height>{cfg.figure_max_height}\\textheight "
         f"{cfg.figure_max_height}\\textheight\\else\\Gin@nat@height\\fi}}\n"
+        # Table captions keep the size of the table and longtable's width. The caption package, which
+        # pandoc-crossref's definitions load, would print them larger and across the whole line.
+        # (Where pandoc's template loads it already, they were like that before.) Older versions of
+        # the package declare no font "tiny".
+        "\\@ifpackageloaded{caption}{}{\\AddToHook{package/caption/after}"
+        "{\\DeclareCaptionFont{tiny}{\\tiny}"
+        f"\\captionsetup[longtable]{{font+={cfg.table_font_size},width=\\LTcapwidth}}}}}}\n"
+        f"\\def\\paradoc@maxwidth{{{cfg.figure_max_width}}}\n"
+        f"{_GROUP_LAYOUT}"
         "\\makeatother\n"
         # Figure / table / equation numbers per top-level heading ("Figure 3.2", "Table A.1"), and
         # "Appendix A" on a top-level appendix heading, as in the other formats.
-        + latex_numbering_header(chapter_numbering),
-        encoding="utf-8",
+        + latex_numbering_header(chapter_numbering)
     )
-    args.append(f"--include-in-header={header}")
+    args.append(f"--metadata={_LAYOUT_KEY}:{layout}")
     return args
 
 
-_TABLE_FILTER = """-- Generated by paradoc for this PDF export: how tables are set.
+_TABLE_FILTER = """-- Generated by paradoc for this PDF export: the preamble, and how tables are set.
 local MODE, SHORT, SIZE, SEP = "{mode}", {short}, "{size}", "{sep}"
 
 -- The longest cell text in the table, in characters.
@@ -203,11 +242,38 @@ function Table(t)
   end
   return blocks
 end
+
+-- The width the author gave a picture of a group, which pandoc-crossref has dropped.
+function Image(image)
+  local width = image.attributes["{width}"]
+  if width == nil then return nil end
+  image.attributes["{width}"] = nil
+  image.attributes.width = width
+  return image
+end
+
+-- paradoc's layout goes first, after the definitions of pandoc's template: what the document's own
+-- header-includes set then wins. pandoc-crossref has put its definitions after the document's.
+function Meta(meta)
+  if meta["{layout}"] == nil then return nil end
+  local includes = meta["header-includes"]
+  if includes == nil then
+    includes = {{}}
+  elseif pandoc.utils.type(includes) ~= "List" then
+    includes = {{includes}}
+  end
+  local layout = pandoc.RawBlock("latex", pandoc.utils.stringify(meta["{layout}"]))
+  table.insert(includes, 1, pandoc.MetaBlocks({{layout}}))
+  meta["header-includes"] = includes
+  meta["{layout}"] = nil
+  return meta
+end
 """
 
 
 def table_filter(cfg: PdfExportConfig, out_dir: pathlib.Path) -> pathlib.Path:
-    """Write the Lua filter that sets tables per ``cfg`` and return its path."""
+    """Write the Lua filter that sets tables per ``cfg`` and adds the layout of :func:`pandoc_args` to the
+    preamble, and return its path. It must run after pandoc-crossref."""
     path = out_dir / "paradoc-pdf-tables.lua"
     path.write_text(
         _TABLE_FILTER.format(
@@ -215,6 +281,8 @@ def table_filter(cfg: PdfExportConfig, out_dir: pathlib.Path) -> pathlib.Path:
             short=cfg.table_short_cell_chars,
             size=cfg.table_font_size,
             sep=cfg.table_col_sep,
+            layout=_LAYOUT_KEY,
+            width=_WIDTH_KEY,
         ),
         encoding="utf-8",
     )
@@ -316,6 +384,83 @@ def prepare_images(one: OneDoc, out_dir: pathlib.Path, cfg: PdfExportConfig) -> 
     return read_document(one, crop)
 
 
+def prepare_groups(document: str, cfg: PdfExportConfig) -> str:
+    """``document``, pandoc's JSON, with a limit for the height of the pictures in each group of subfigures, so that
+    its rows and captions fit one page; and with the widths of those pictures kept from pandoc-crossref.
+
+    A group of too many rows for a readable size runs over several pages, with a warning."""
+    if '"Div"' not in document or '"fig:' not in document:
+        return document
+    ast = json.loads(document)
+
+    def images(node) -> list[dict]:
+        if isinstance(node, dict):
+            return [node] if node.get("t") == "Image" else images(node.get("c"))
+        return [image for item in node for image in images(item)] if isinstance(node, list) else []
+
+    def environment(ident: str, blocks: list[dict]) -> tuple[str, float]:
+        rows, lines = [], 0  # the lines of text beyond one: of each row's highest caption, of the group's
+        for block in blocks:
+            pictures, alone, taken = images(block), block["t"] == "Figure", 0.0
+            if pictures:
+                rows.append(0)
+            else:
+                lines += len(_plain_text(block)) // 80
+            for image in pictures:
+                attributes = image["c"][0][2]
+                width = next((value for key, value in attributes if key == "width"), None)
+                if width is not None:
+                    # In a paragraph, a percentage is the share of the line, which the picture then fills.
+                    attributes.append([_WIDTH_KEY, width if alone or not width.endswith("%") else "100%"])
+                percent = None if alone else re.fullmatch(r"(\d+(?:\.\d+)?)%", width or "")
+                # 0% counts as no width, as in pandoc-crossref.
+                share = (float(percent[1]) / 100 if percent else 0) or 1 / len(pictures)
+                if taken and taken + share > 1.001:  # the next line, also within a paragraph: four pictures of 50%
+                    rows.append(0)
+                    taken = 0.0
+                taken += share
+                rows[-1] = max(rows[-1], int(len(_plain_text(image["c"][1])) / (80 * share)))
+        # Of the text height, 0.15 is for headings above and the group's caption, 0.05 for a row's caption
+        # and the space around it, 0.02 for each further line.
+        limit = (0.85 - 0.02 * (sum(rows) + lines)) / len(rows) - 0.05
+        if limit >= 0.1:
+            return "paradocsubfigures", min(cfg.figure_max_height, limit)
+        logger.warning(
+            f'The group of subfigures "{ident}" runs over several pages of the PDF: with {len(rows)} rows of pictures '
+            "and their captions on one page, the pictures would be too small to read. Write several pictures on one "
+            "line, which sets them side by side, or split the group."
+        )
+        return "paradoclongsubfigures", min(cfg.figure_max_height, 0.7)
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            walk(node.get("c"))
+        elif isinstance(node, list):
+            for i in reversed(range(len(node))):
+                item = node[i]
+                group = isinstance(item, dict) and item.get("t") == "Div" and item["c"][0][0].startswith("fig:")
+                if group and images(item):
+                    name, limit = environment(item["c"][0][0], item["c"][1])
+                    node[i : i + 1] = [
+                        {"t": "RawBlock", "c": ["latex", f"\\begin{{{name}}}{{{limit:.3f}}}"]},
+                        item,
+                        {"t": "RawBlock", "c": ["latex", f"\\end{{{name}}}"]},
+                    ]
+                else:
+                    walk(item)
+
+    walk(ast["blocks"])
+    return json.dumps(ast, ensure_ascii=False)
+
+
+def _plain_text(node) -> str:
+    if isinstance(node, list):
+        return "".join(map(_plain_text, node))
+    if not isinstance(node, dict):
+        return ""
+    return node["c"] if node.get("t") == "Str" else _plain_text(node.get("c", [])) or " "
+
+
 class PdfExporter:
     def __init__(self, one_doc: OneDoc, config: PdfExportConfig | None = None):
         self.one_doc = one_doc
@@ -328,7 +473,7 @@ class PdfExporter:
 
         copy_figures_to_dist(one, out_dir)
 
-        document = prepare_images(one, out_dir, cfg)
+        document = prepare_groups(prepare_images(one, out_dir, cfg), cfg)
         remove_unused_crops(path_inside(out_dir, "_pdf_images"), document)
 
         engine = resolve_pdf_engine()

@@ -82,7 +82,14 @@ def latex_numbering_header(chapter_numbering: bool) -> str:
             "\\counterwithin{table}{section}",
             "\\counterwithin{equation}{section}",
         ]
+    # pandoc-crossref sets up listings and groups of subfigures later in the preamble, after the document's own
+    # header-includes. So listings wait for its end, where a document can still say otherwise with \AtBeginDocument.
+    if chapter_numbering:
+        lines.append("\\AtBeginDocument{\\@ifundefined{c@codelisting}{}{\\counterwithin{codelisting}{section}}}")
     lines += [
+        # A reference to one picture of a group reads "1.2 (a)", unless the document sets it after loading subcaption.
+        "\\def\\paradoc@picturelabel{\\labelformat{subfigure}{\\thefigure~(##1)}}",
+        "\\AddToHook{package/subcaption/after}{\\paradoc@picturelabel}",
         "\\def\\paradoc@secprefix@section{}",
         f"\\g@addto@macro\\appendix{{\\gdef\\paradoc@secprefix@section{{{APPENDIX_PREFIX}~}}}}",
         "\\renewcommand\\@seccntformat[1]{\\csname paradoc@secprefix@#1\\endcsname\\csname the#1\\endcsname\\quad}",

@@ -112,8 +112,7 @@ def test_pdf_settings_come_from_the_config_but_the_documents_own_metadata_wins(t
     assert "fontsize" not in variables  # the document says 11pt itself
     assert variables["mainfont"] == "Georgia"
     assert "--variable=block-headings" not in args
-    header = next(a for a in args if a.startswith("--include-in-header=")).split("=", 1)[1]
-    text = open(header, encoding="utf-8").read()
+    text = next(a for a in args if a.startswith("--metadata="))
     assert "\\floatplacement{figure}{H}" in text and "0.3\\textheight" in text
 
 
