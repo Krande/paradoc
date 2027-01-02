@@ -4,6 +4,7 @@ import pathlib
 import re
 import shutil
 import sys
+import tempfile
 
 import pypandoc
 
@@ -12,7 +13,7 @@ from paradoc.exceptions import LatexNotInstalled
 from paradoc.io.images import read_document
 from paradoc.io.pdf.config import PdfExportConfig
 from paradoc.numbering import CROSSREF_FILTERS, crossref_args, latex_numbering_header
-from paradoc.utils import copy_figures_to_dist, path_inside
+from paradoc.utils import path_inside
 
 #: PDF engines pandoc can drive, in the order they are tried. xelatex first because it is what
 #: paradoc has always used; tectonic next because it is one self-contained binary on conda-forge for
@@ -325,38 +326,39 @@ class PdfExporter:
         one = self.one_doc
         cfg = self.config
         out_dir = dest_file.parent
-
-        copy_figures_to_dist(one, out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         document = prepare_images(one, out_dir, cfg)
         remove_unused_crops(path_inside(out_dir, "_pdf_images"), document)
 
         engine = resolve_pdf_engine()
-        try:
-            pypandoc.convert_text(
-                document,
-                one.FORMATS.PDF,
-                outputfile=str(dest_file),
-                format="json",
-                verify_format=False,
-                extra_args=[
-                    "-M2GB",
-                    "+RTS",
-                    "-K64m",
-                    "-RTS",
-                    f"--pdf-engine={engine}",
-                    f"--resource-path={out_dir}",
-                    f"--metadata-file={one.metadata_file}",
-                    *crossref_args(one.chapter_numbering),
-                    *pandoc_args(cfg, one.metadata_file, out_dir, one.chapter_numbering),
-                ],
-                # The same pandoc-crossref pass as the HTML and the web reader (chapter labels first).
-                # The table filter runs after pandoc-crossref, which numbers the table captions.
-                filters=[*CROSSREF_FILTERS, str(table_filter(cfg, out_dir))],
-            )
-        except RuntimeError as e:
-            # 43 is pandoc's exit code for a failed PDF engine; anything else is not the engine's.
-            if not str(e).startswith('Pandoc died with exitcode "43"'):
-                raise
-            raise RuntimeError(describe_engine_failure(engine, str(e))) from e
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            try:
+                pypandoc.convert_text(
+                    document,
+                    one.FORMATS.PDF,
+                    outputfile=str(dest_file),
+                    format="json",
+                    verify_format=False,
+                    extra_args=[
+                        "-M2GB",
+                        "+RTS",
+                        "-K64m",
+                        "-RTS",
+                        f"--pdf-engine={engine}",
+                        f"--resource-path={out_dir}",
+                        f"--metadata-file={one.metadata_file}",
+                        *crossref_args(one.chapter_numbering),
+                        *pandoc_args(cfg, one.metadata_file, tmp_dir, one.chapter_numbering),
+                    ],
+                    # The same pandoc-crossref pass as the HTML and the web reader (chapter labels first).
+                    # The table filter runs after pandoc-crossref, which numbers the table captions.
+                    filters=[*CROSSREF_FILTERS, str(table_filter(cfg, tmp_dir))],
+                )
+            except RuntimeError as e:
+                # 43 is pandoc's exit code for a failed PDF engine; anything else is not the engine's.
+                if not str(e).startswith('Pandoc died with exitcode "43"'):
+                    raise
+                raise RuntimeError(describe_engine_failure(engine, str(e))) from e
         print(f'Successfully exported PDF to "{dest_file}"')

@@ -9,6 +9,7 @@ from typing import Iterable
 
 MARKER = ".paradoc-work.json"
 PLOT_CACHE = ".paradoc_cache"
+PLOT_PICTURES = "rendered_plots"  # in it
 # What paradoc writes in a work directory beside data.db, the marker and the list of documents.
 OUTPUTS = ("_build", "_dist", PLOT_CACHE)
 SQLITE_FILES = ("", "-journal", "-wal", "-shm")

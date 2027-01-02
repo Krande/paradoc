@@ -7,13 +7,13 @@ references are numbered as in the other formats (see :mod:`paradoc.numbering`).
 """
 
 import pathlib
+import tempfile
 
 import pypandoc
 
 from paradoc import OneDoc
 from paradoc.io.images import read_document
 from paradoc.numbering import CROSSREF_FILTERS, crossref_args
-from paradoc.utils import copy_figures_to_dist
 
 #: Text width of pandoc's default ODT page: US Letter less its 1 in margins.
 TEXT_WIDTH_IN = 6.5
@@ -55,28 +55,28 @@ class OdtExporter:
     def export(self, dest_file: pathlib.Path):
         one = self.one_doc
         out_dir = dest_file.parent
-
-        copy_figures_to_dist(one, out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         # pandoc's ODT writer cannot number headings: the numbers are written into them, letters after the raw
         # LaTeX \appendix marker ("Appendix A", "A.1", "Figure A.1"), which the writer then drops.
         document = read_document(one, heading_numbers=True)
 
-        pypandoc.convert_text(
-            document,
-            one.FORMATS.ODT,
-            outputfile=str(dest_file),
-            format="json",
-            verify_format=False,
-            extra_args=[
-                "-M2GB",
-                "+RTS",
-                "-K64m",
-                "-RTS",
-                f"--resource-path={out_dir}",
-                f"--metadata-file={one.metadata_file}",
-                *crossref_args(one.chapter_numbering),
-            ],
-            filters=[*CROSSREF_FILTERS, str(image_width_filter(out_dir))],
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pypandoc.convert_text(
+                document,
+                one.FORMATS.ODT,
+                outputfile=str(dest_file),
+                format="json",
+                verify_format=False,
+                extra_args=[
+                    "-M2GB",
+                    "+RTS",
+                    "-K64m",
+                    "-RTS",
+                    f"--resource-path={out_dir}",
+                    f"--metadata-file={one.metadata_file}",
+                    *crossref_args(one.chapter_numbering),
+                ],
+                filters=[*CROSSREF_FILTERS, str(image_width_filter(pathlib.Path(tmp)))],
+            )
         print(f'Successfully exported ODT to "{dest_file}"')

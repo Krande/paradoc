@@ -1,6 +1,7 @@
 """A build prints only data of its own source directory that something still produces."""
 
 import os
+import pathlib
 import shutil
 
 import pandas as pd
@@ -253,17 +254,34 @@ def test_a_file_that_is_no_database_is_kept(tmp_path):
     assert (work / "data.db.old").read_text() == "something else"
 
 
-def test_the_plot_cache_is_cleared_for_a_placed_database(tmp_path):
+def _cache_files(work: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A plot's picture and another file in the cache of the work directory."""
+    picture, other = work / ".paradoc_cache" / "rendered_plots" / "plt.png", work / ".paradoc_cache" / "other.json"
+    picture.parent.mkdir(parents=True, exist_ok=True)
+    for path in (picture, other):
+        path.write_bytes(b"old")
+    return picture, other
+
+
+def test_a_placed_database_clears_the_cache_except_the_plot_pictures(tmp_path):
     src, work = _source(tmp_path / "a"), tmp_path / "work"
     OneDoc(src, work_dir=work)
-    cached = work / ".paradoc_cache" / "rendered_plots" / "plt_800x600.png"
-    cached.parent.mkdir(parents=True)
-    cached.write_bytes(b"old")
+    picture, other = _cache_files(work)
     _write_db(work / "data.db", _table("tbl", "placed"))
 
     OneDoc(src, work_dir=work)
 
-    assert not cached.exists()
+    assert picture.exists() and not other.exists()
+
+
+def test_another_document_clears_the_whole_cache(tmp_path):
+    work = tmp_path / "work"
+    OneDoc(_source(tmp_path / "a"), work_dir=work)
+    picture, other = _cache_files(work)
+
+    OneDoc(_source(tmp_path / "b"), work_dir=work)
+
+    assert not picture.exists() and not other.exists()
 
 
 def test_paradocs_own_databases_are_not_set_aside(tmp_path):
@@ -295,19 +313,16 @@ def test_a_source_database_with_an_older_file_time_is_read(tmp_path):
     assert "second" in html and "first" not in html
 
 
-def test_a_plot_of_an_older_source_database_is_rendered_again(tmp_path):
-    src = _source(tmp_path / "a", "{{__plt__}}")
-    cached = tmp_path / "work" / ".paradoc_cache" / "rendered_plots" / "plt_800x600.png"
-    with DbManager(src / "data.db") as db:
-        db.add_table(_table("tbl", "first"))
-    OneDoc(src, work_dir=tmp_path / "work")
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    cached.write_bytes(b"old")
+def test_a_changed_source_database_clears_the_cache_except_the_plot_pictures(tmp_path):
+    src, work = _source(tmp_path / "a"), tmp_path / "work"
+    _write_db(src / "data.db", _table("tbl", "first"))
+    OneDoc(src, work_dir=work)
+    picture, other = _cache_files(work)
 
     _write_db(src / "data.db", _table("tbl", "second"))
-    OneDoc(src, work_dir=tmp_path / "work")
+    OneDoc(src, work_dir=work)
 
-    assert not cached.exists()
+    assert picture.exists() and not other.exists()
 
 
 def test_a_removed_source_database_leaves_no_rows(tmp_path):
