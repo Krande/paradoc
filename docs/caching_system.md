@@ -77,14 +77,20 @@ Two more kinds of file are reused between builds. Both are named by what decides
 time, so an existing file is always the right one:
 
 - **Plot pictures** (`{work_dir}/.paradoc_cache/rendered_plots/{key}_{width}x{height}_{hash}.png`, from
-  `OneDoc._plot_png`). The hash is of the finished Plotly figure, the plotly version and its export defaults.
+  `OneDoc._plot_png`). The hash is of the finished Plotly figure, the plotly version and its export defaults,
+  the versions of kaleido, choreographer and the browser, and the fonts the system finds.
   The picture of a custom plot function is rendered again in every build, once per build.
+  Where the hash can't tell everything (maps, images given by their address, maths in `$`, a kaleido server or
+  script set up by the caller, a browser without a version), the picture is only reused by the next build, and
+  not after a change of the source's `data.db`.
+  Unused pictures are deleted after 30 days, and the oldest first when all together take more than 256 MB
+  (`MAX_AGE` and `MAX_BYTES` in `paradoc.plot_cache`), but not within an hour of their last use.
 - **Images cropped for a PDF** (`_pdf_images/{hash}.png` beside the PDF, from
   `paradoc.io.pdf.exporter.cropped_image`). The hash is of the image's bytes, the crop padding and the
   way of cropping, so a version that crops differently does not use the crops of an earlier one.
 
-They are written under a temporary name and moved into place when complete, and those the current build does
-not use are deleted.
+They are written under a temporary name and moved into place when complete. Cropped images the current build
+does not use are deleted.
 
 ## Integration Points
 

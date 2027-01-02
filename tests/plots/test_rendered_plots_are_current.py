@@ -1,6 +1,7 @@
 """The picture of a plot in a build is that of the plot as it is then, not of an earlier build."""
 
 import pathlib
+import re
 
 import plotly.graph_objects as go
 import pytest
@@ -77,7 +78,7 @@ def test_a_changed_plot_is_rendered_again_whatever_its_time(tmp_path, rendered, 
     _store(one, "green", updated_at)
     one.get_ast()
     assert _pixel(one) == GREEN
-    assert len(_cached(one)) == 1  # the picture no longer used is gone
+    assert len(_cached(one)) == 2  # the picture no longer used stays for a while
 
 
 def test_a_changed_plot_is_rendered_again_by_the_browser(tmp_path):
@@ -157,3 +158,27 @@ def test_a_failed_render_is_an_error_not_the_earlier_picture(tmp_path, rendered,
     monkeypatch.setattr("plotly.io._kaleido.get_chrome", lambda: None)
     with pytest.raises(BuildFailed, match="no picture"):
         one.compile("out", export_format="html")
+
+
+@pytest.mark.parametrize("key", ["../../../../x", "{tmp}/x"], ids=["relative", "absolute"])
+def test_a_key_that_leads_out_of_the_work_directory_writes_nothing_there(tmp_path, rendered, key):
+    key = key.format(tmp=tmp_path.as_posix())
+    main = tmp_path / "doc" / "00-main"
+    main.mkdir(parents=True)
+    (main / "main.md").write_text(f"# A\n\n{{{{__{key}__}}}}\n\n{{{{__plot__}}}}\n", encoding="utf-8")
+    one = OneDoc(main.parent, work_dir=tmp_path / "out" / "work")
+    figure = {"data": [], "layout": {"paper_bgcolor": "red"}}
+    for name in (key, "plot"):
+        one.db_manager.add_plot(PlotData(key=name, plot_type="plotly", data=figure, caption=name, **SIZE))
+
+    def outside():
+        return {path for path in tmp_path.rglob("*") if one.work_dir not in path.parents}
+
+    before = outside()
+    with pytest.raises((BuildFailed, OSError)) as failed:
+        one.compile("out", export_format="html")
+    assert outside() == before
+    assert re.search(rf'"{re.escape(key)}_120x80_\w+\.png" leads out of', str(failed.value))
+    assert [(error.kind, error.name) for error in failed.value.errors] == [("plot", key)]
+    assert _pixel(one) == RED  # the other plot is shown
+    assert [path.name.rsplit("_", 1)[0] for path in _cached(one)] == ["plot_120x80"]

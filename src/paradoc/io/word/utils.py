@@ -127,19 +127,25 @@ def request_field_update_on_open(docx_path, request: bool = True) -> None:
     before it updates. ``request=False`` removes the flag again, once the fields have been updated.
     """
     from docx import Document
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
 
     with explain_file_in_use(docx_path):
         doc = Document(str(docx_path))
+    if set_field_update_on_open(doc, request):
+        with explain_file_in_use(docx_path):
+            doc.save(str(docx_path))
+
+
+def set_field_update_on_open(doc, request: bool = True) -> bool:
+    """The same for an open document, which is not saved. Whether there is something to save."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
     settings = doc.settings.element
     flag = settings.find(qn("w:updateFields"))
     if not request:
         if flag is not None:
             settings.remove(flag)
-            with explain_file_in_use(docx_path):
-                doc.save(str(docx_path))
-        return
+        return flag is not None
     if flag is None:
         flag = OxmlElement("w:updateFields")
         successor = next(
@@ -150,8 +156,7 @@ def request_field_update_on_open(docx_path, request: bool = True) -> None:
         else:
             successor.addprevious(flag)
     flag.set(qn("w:val"), "true")
-    with explain_file_in_use(docx_path):
-        doc.save(str(docx_path))
+    return True
 
 
 def delete_paragraph(paragraph):
