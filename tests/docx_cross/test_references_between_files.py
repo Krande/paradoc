@@ -1,5 +1,6 @@
 """A reference to an item of another markdown file prints in DOCX what it prints in HTML, as a Word field."""
 
+import contextlib
 import html
 import pathlib
 import re
@@ -13,6 +14,7 @@ from docx.oxml.ns import qn
 from paradoc import OneDoc
 from paradoc.exceptions import BuildFailed
 from paradoc.io.html.exporter import HTMLExporter
+from paradoc.numbering import CROSSREF_FILTERS
 
 from .test_numbers_match_html import _norm, _png, _table, _Word
 
@@ -82,8 +84,8 @@ class _FieldReader(_Word):
 
 @pytest.fixture
 def export(tmp_path):
-    def _export(files: dict[str, str], metadata: "str | None" = LINKS, **kwargs):
-        """The paragraphs with "See" in DOCX and in HTML, and the DOCX."""
+    def _export(files: dict[str, str], metadata: "str | None" = LINKS, missing: tuple[str, ...] = (), **kwargs):
+        """The paragraphs with "See" in DOCX and in HTML, and the DOCX. The build fails for the ``missing`` labels."""
         for name, text in files.items():
             path = tmp_path / "doc" / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +94,9 @@ def export(tmp_path):
         if metadata is not None:
             (tmp_path / "doc" / "metadata.yaml").write_text(metadata, encoding="utf-8")
         one = OneDoc(tmp_path / "doc", work_dir=tmp_path / "work", **kwargs)
-        one.compile("doc", export_format="docx", update_docx_with_com=False)
+        with pytest.raises(BuildFailed) if missing else contextlib.nullcontext():
+            one.compile("doc", export_format="docx", update_docx_with_com=False)
+        assert [(e.kind, e.name) for e in one.build_errors] == [("reference", label) for label in missing]
         word = _FieldReader(one.dist_dir / "doc.docx")
 
         body = HTMLExporter(one).render_body()
@@ -237,7 +241,9 @@ def test_any_text_in_a_prefix(export, monkeypatch):
     convert = pypandoc.convert_file
 
     def read_scripts(*args, filters, **kwargs):
-        scripts.extend(pathlib.Path(f).read_bytes() for f in filters if f.endswith(".lua"))
+        scripts.extend(
+            pathlib.Path(f).read_bytes() for f in filters if f.endswith(".lua") and f not in CROSSREF_FILTERS
+        )
         return convert(*args, filters=filters, **kwargs)
 
     monkeypatch.setattr(pypandoc, "convert_file", read_scripts)
@@ -252,9 +258,9 @@ def test_any_text_in_a_prefix(export, monkeypatch):
     assert all(script.isascii() and b"io.open" not in script for script in scripts)
 
 
-def test_unknown_label_stays_visible(export):
+def test_unknown_label_stays_visible_and_fails_the_build(export):
     two = "# Two\n\nSee @fig:none, @sec:none and [@fig:a2; @fig:none].\n"
-    docx, web, _ = export({"00-main/1.md": ITEMS, "00-main/2.md": two})
+    docx, web, _ = export({"00-main/1.md": ITEMS, "00-main/2.md": two}, missing=("fig:none", "sec:none"))
 
     assert docx == web == ["Figure ¿fig:none?, sec. ¿sec:none? and Figure ¿fig:none?, 1.2."]
 
@@ -264,6 +270,14 @@ def test_item_without_a_number_in_word_gives_plain_text(export):
     docx, web, word = export({"00-main/1.md": group, "00-main/2.md": "# Two\n\nSee @fig:right.\n"})
 
     assert docx == web and word.stored == []
+
+
+def test_subfigures_written_as_html_tags(export):
+    tags = '<img src="image.png" id="fig:left" alt="L" width="60">\n<img src="image.png" id="fig:right" alt="R">'
+    group = f'# One\n\n<div id="fig:group">\n{tags}\n\nBoth\n</div>\n'
+    docx, web, _ = export({"00-main/1.md": group, "00-main/2.md": "# Two\n\nSee @fig:left and @fig:right.\n"})
+
+    assert docx == web == ["Figure 1.1 (a) and Figure 1.1 (b)."]
 
 
 def test_together_with_a_listing_which_has_no_number_in_word(export):

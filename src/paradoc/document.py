@@ -1719,9 +1719,10 @@ class OneDoc:
 
     def _add_build_error(self, kind: str, name: str, message: str) -> None:
         """Collect an error of the current build, once however many passes find it."""
-        error = BlockError(kind, name, " ".join(message.split()))
-        if error not in self.build_errors:
-            self.build_errors.append(error)
+        self._add_build_errors([BlockError(kind, name, " ".join(message.split()))])
+
+    def _add_build_errors(self, errors: Iterable[BlockError]) -> None:
+        self.build_errors[:] = dict.fromkeys([*self.build_errors, *errors])
 
     def _add_web_error(self, name: str, exc) -> None:
         if duplicate := re.search(r"pandoc-crossref: Duplicate label: (\S+)", str(exc)):
@@ -1819,9 +1820,17 @@ class OneDoc:
 
     def _source_line(self, mdf: MarkDownFile, pos: int) -> int:
         """The line of the source file that ``pos`` of the text rewritten so far comes from."""
+        return self._pre_desugar_md_cache[mdf.path].count("\n", 0, self._source_position(mdf, pos)) + 1
+
+    def _source_lines(self, mdf: MarkDownFile, positions: Iterable[int]) -> Dict[int, int]:
+        """:meth:`_source_line` of many positions, in one pass over the file."""
+        ends = [m.start() for m in re.finditer("\n", self._pre_desugar_md_cache[mdf.path])]
+        return {pos: bisect_left(ends, self._source_position(mdf, pos)) + 1 for pos in positions}
+
+    def _source_position(self, mdf: MarkDownFile, pos: int) -> int:
         for origins in reversed(self._origins.get(mdf.path, [])):
             pos = origins.source(pos)
-        return self._pre_desugar_md_cache[mdf.path].count("\n", 0, pos) + 1
+        return pos
 
     def _name_lines(self, mdf: MarkDownFile, positions: Iterable[int]) -> str:
         lines = sorted({self._source_line(mdf, pos) for pos in positions})

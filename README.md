@@ -83,6 +83,9 @@ A build that lost content still writes every output, then lists what is missing 
 - a figure block or plot that fails: a visible `[paradoc build error]` placeholder stands where it would be;
 - a `${ name }` or `{{name}}` that resolves to nothing: it stays in the output as written. In formulas, code,
   comments and raw LaTeX these are plain text and do not fail; elsewhere, put it in backticks or write `\${name}`;
+- a reference to a label that nothing in the document has, as `@fig:name` or `[text](#fig:name)` (`fig`, `tbl`, `eq`,
+  `sec` and `lst`), or `@fig:name` to something without a number, such as a figure without a caption. The output shows
+  `¿fig:name?` there; before, the build succeeded with that. To write it as plain text, use `\@fig:name` or backticks;
 - a `filters.py` that raises when it is loaded;
 - a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked. An HTML
   `<img src="...">` is a picture in every format, with its `alt`, `width` and `height`; one without `src` fails;

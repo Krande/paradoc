@@ -18,6 +18,7 @@ from paradoc.document import OneDoc
 from paradoc.io.images import pandoc_log, report_images_not_fetched
 from paradoc.io.img_tags import img_tag_filters
 from paradoc.io.word.com_api.com_utils import docx_update
+from paradoc.numbering import CROSSREF_FILTERS
 
 from .file_references import FileReferences, complete_fields
 from .formatting import fix_headers_after_compose, format_paragraphs_and_headings
@@ -450,5 +451,5 @@ class WordExporter:
                 f"--metadata-file={one.metadata_file}",
                 # f"--reference-doc={MY_DOCX_TMPL}",
             ],
-            filters=[*img_tag_filters(combined_str), "pandoc-crossref"],
+            filters=[*img_tag_filters(combined_str), *CROSSREF_FILTERS],
         )

@@ -44,6 +44,11 @@ from .filter import (
 FILTER_PATH = pathlib.Path(__file__).resolve().parent / "filter.py"
 """Absolute path to the pandoc JSON filter. Must run *before* pandoc-crossref."""
 
+_FOLDER = pathlib.Path(__file__).resolve().parent
+
+#: pandoc-crossref as every conversion runs it: between two filters that keep the widths it does not accept.
+CROSSREF_FILTERS = (str(_FOLDER / "widths_aside.lua"), "pandoc-crossref", str(_FOLDER / "widths_back.lua"))
+
 #: pandoc ``-M`` arguments that switch pandoc-crossref to chapter-prefixed numbering.
 CROSSREF_CHAPTER_ARGS = ("-M", "chapters=true", "-M", "chaptersDepth=1")
 
@@ -52,11 +57,11 @@ NUMBER_HEADINGS_ARGS = ("-M", f"{NUMBER_HEADINGS_KEY}=true")
 
 
 def crossref_filters(chapter_numbering: bool, number_headings: bool = False) -> list[str]:
-    """The filter chain up to and including pandoc-crossref. ``number_headings``: the export
+    """The filter chain up to and including :data:`CROSSREF_FILTERS`. ``number_headings``: the export
     also needs the filter for its heading numbers (with :data:`NUMBER_HEADINGS_ARGS`)."""
     if chapter_numbering or number_headings:
-        return [str(FILTER_PATH), "pandoc-crossref"]
-    return ["pandoc-crossref"]
+        return [str(FILTER_PATH), *CROSSREF_FILTERS]
+    return [*CROSSREF_FILTERS]
 
 
 def crossref_args(chapter_numbering: bool) -> list[str]:
@@ -100,6 +105,7 @@ __all__ = [
     "appendix_letter",
     "chapter_labels",
     "crossref_args",
+    "CROSSREF_FILTERS",
     "crossref_filters",
     "heading_numbers",
     "label_chapters",

@@ -28,6 +28,7 @@ def test_runtime_data_files_are_in_the_manifest():
         *(ROOT / "src/paradoc/io/word/compose/templates").glob("*.xml"),
         *(ROOT / "src/paradoc/serve/migrations").glob("*.sql"),
         *(ROOT / "src/paradoc/io").glob("*.lua"),
+        *(ROOT / "src/paradoc/numbering").glob("*.lua"),
     ]
     assert data
     for path in data:

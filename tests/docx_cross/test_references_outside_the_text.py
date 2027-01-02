@@ -127,7 +127,7 @@ def test_reference_without_a_number_in_word_is_reported_and_stays(export, caplog
 
 def test_unknown_label_is_reported(export, capfd, caplog):  # noqa: F811
     main = f"{ITEMS}\n| x |\n|---|\n| See [@fig:cell] |\n\nSee [@fig:text].[^1]\n\n[^1]: See [@fig:note]\n"
-    docx, web, _ = export({"00-main/1.md": main})
+    docx, web, _ = export({"00-main/1.md": main}, missing=("fig:cell", "fig:text", "fig:note"))
 
     _, err = capfd.readouterr()
     for label in ("fig:cell", "fig:text", "fig:note"):

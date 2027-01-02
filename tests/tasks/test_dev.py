@@ -994,8 +994,8 @@ def _listing_document(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     return doc, package
 
 
-async def _problem(loop: _Loop, text: str) -> None:
-    """Wait until an open page is told of a failed build with this text."""
+async def _problem(loop: _Loop, text: str, failed: bool = True) -> None:
+    """Wait until an open page is told of a problem with this text, in a build that failed or that it shows."""
     import websocket
 
     def told() -> dict:
@@ -1010,9 +1010,26 @@ async def _problem(loop: _Loop, text: str) -> None:
     while True:
         await asyncio.sleep(0.1)
         status = await asyncio.to_thread(told)
-        if status["failed"] and text in status["problem"]:
+        if status["failed"] is failed and text in status["problem"]:
             return
         assert time.monotonic() < end, status
+
+
+def test_a_missing_label_is_told_in_the_page_that_shows_the_document(doc: Path, tmp_path: Path, caplog):
+    pytest.importorskip("websocket")
+    pytest.importorskip("watchdog")
+    (doc / "report" / "00-main" / "main.md").write_text("# Title\n\nThe text.\n\nSee @fig:nope.\n")
+    caplog.set_level(logging.INFO)
+
+    async def scenario():
+        loop = _Loop(doc, tmp_path / "work", caplog)
+        try:
+            await _problem(loop, "reference 'fig:nope': in 00-main/main.md, line 5", failed=False)
+            assert loop.shows("¿fig:nope?")
+        finally:
+            await loop.stop()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("name", ["numbers.py", "words.py"])

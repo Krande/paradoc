@@ -190,17 +190,17 @@ def _assert_parts_are_clean(path) -> None:
 
 
 NOTES = {
-    "link-to-an-equation": ("[the balance](#eq:a)", "the balance"),
-    "link-to-a-figure": ("[the chart](#fig:a)", "the chart"),
-    "group": ("[cf. @fig:group]", "cf. 1.2"),
-    "unknown-label": ("[cf. @fig:none]", "cf. ¿fig:none?"),
+    "link-to-an-equation": ("[the balance](#eq:a)", "the balance", ()),
+    "link-to-a-figure": ("[the chart](#fig:a)", "the chart", ()),
+    "group": ("[cf. @fig:group]", "cf. 1.2", ()),
+    "unknown-label": ("[cf. @fig:none]", "cf. ¿fig:none?", ("fig:none",)),
 }
 
 
-@pytest.mark.parametrize("note, shown", NOTES.values(), ids=NOTES)
-def test_notes_without_a_field_are_complete(export, tmp_path, note, shown):  # noqa: F811
+@pytest.mark.parametrize("note, shown, missing", NOTES.values(), ids=NOTES)
+def test_notes_without_a_field_are_complete(export, tmp_path, note, shown, missing):  # noqa: F811
     text = f"# One\n\n{_items('a')}\n{GROUP}\nText.[^n]\n\n[^n]: See {note}\n"
-    docx, _, _ = export({"00-main/1.md": text}, f"chapters: true\n{LINKS}")
+    docx, _, _ = export({"00-main/1.md": text}, f"chapters: true\n{LINKS}", missing)
 
     assert docx == [shown]
     _assert_parts_are_clean(tmp_path / "work" / "_dist" / "doc.docx")

@@ -12,7 +12,7 @@ from paradoc import OneDoc
 from paradoc.exceptions import LatexNotInstalled
 from paradoc.io.images import read_document
 from paradoc.io.pdf.config import PdfExportConfig
-from paradoc.numbering import crossref_args, latex_numbering_header
+from paradoc.numbering import CROSSREF_FILTERS, crossref_args, latex_numbering_header
 from paradoc.utils import path_inside
 
 #: PDF engines pandoc can drive, in the order they are tried. xelatex first because it is what
@@ -354,7 +354,7 @@ class PdfExporter:
                     ],
                     # The same pandoc-crossref pass as the HTML and the web reader (chapter labels first).
                     # The table filter runs after pandoc-crossref, which numbers the table captions.
-                    filters=["pandoc-crossref", str(table_filter(cfg, tmp_dir))],
+                    filters=[*CROSSREF_FILTERS, str(table_filter(cfg, tmp_dir))],
                 )
             except RuntimeError as e:
                 # 43 is pandoc's exit code for a failed PDF engine; anything else is not the engine's.
