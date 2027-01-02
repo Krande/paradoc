@@ -39,6 +39,9 @@ class BlockError:
             other.message,
         )
 
+    def __hash__(self) -> int:
+        return hash((self.kind, self.name, self.message))
+
 
 def error_placeholder(kind: str, name: str, message: str) -> str:
     """Markdown that stays visible in every output format (docx, pdf, html, odt) for a failed block.

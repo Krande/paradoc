@@ -227,6 +227,104 @@ def test_a_width_in_percent_is_that_of_the_text(tmp_path, monkeypatch, value):
     assert "width=0.5\\linewidth" in _latex(one, monkeypatch)[0][2]
 
 
+def _written(one) -> str:
+    """Everything the build wrote, also inside of a DOCX or an ODT."""
+    found = []
+    for path in one.work_dir.rglob("*"):
+        if path.suffix in (".docx", ".odt"):
+            with zipfile.ZipFile(path) as archive:
+                found += [archive.read(name) for name in archive.namelist()]
+        elif path.is_file():
+            found.append(path.read_bytes())
+    return b"\n".join(found).decode("utf-8", "replace")
+
+
+#: What is written; the size in cm; and how LaTeX, HTML and the web bundle give it.
+GROUP_SIZES = {
+    "px": ('width="60px"', (1.6, 0.8), "width=0.625in", 'width="60"', {"width": "60px"}),
+    "no unit": ('width="60"', (1.6, 0.8), "width=0.625in", 'width="60"', {"width": "60"}),
+    "cm by style": ('style="width:2cm"', (2.0, 1.0), "width=2cm", 'style="width:2cm"', {"width": "2cm"}),
+    "both": ('width="60" height="60"', (1.6, 1.6), "height=0.625in", 'width="60"', {"width": "60", "height": "60"}),
+    "height only": ('height="60"', (3.2, 1.6), "height=0.625in", 'height="60"', {"height": "60"}),
+    # LaTeX gives the share of the text to the box around the picture.
+    "percent": ('width="20%"', ANY, "keepaspectratio,alt={First}", 'style="width:20.0%"', {"width": "20%"}),
+}
+
+
+def _assert_sizes(found, route, expected) -> None:
+    """The first picture has the ``expected`` size, and the second one, of 48 px, its own."""
+    _, cm, latex, html, web = expected
+    second = {"docx": (1.3, 0.6), "odt": (1.3, 0.6), "latex": "width=0.5in", "web": {"width": "48"}}
+    first = {"docx": cm, "odt": cm, "latex": latex, "web": web}
+    assert [color for color, _, _ in found] == [RED, GREEN]
+    for (_, _, size), wanted in zip(found, [first.get(route, html), second.get(route, 'width="48"')]):
+        if route == "docx" and wanted == cm and expected is GROUP_SIZES["height only"]:
+            # In DOCX, pandoc 3.13 gives a picture of a group that has no width the full width of the text.
+            assert size in (wanted, (14.8, 7.4))
+        elif route in ("docx", "odt"):
+            assert size == wanted
+        elif route == "web":
+            assert {key: value for key, value in size.items() if key != "style"} == wanted
+        else:
+            assert wanted in size
+
+
+@pytest.mark.parametrize("expected", GROUP_SIZES.values(), ids=GROUP_SIZES)
+def test_pictures_in_one_paragraph_of_a_group_keep_their_sizes(tmp_path, shown, expected):
+    """pandoc-crossref takes nothing but a percentage for the width of such a picture, as 48 px is not."""
+    text = (
+        f'# A\n\n<div id="fig:g">\n<img src="p.png" id="fig:a" alt="First" {expected[0]}>\n'
+        '<img src="q.png" id="fig:b" alt="Second" width="48">\n\nBoth\n</div>\n\nSee @fig:a and @fig:b.\n'
+    )
+    one = _doc(tmp_path, {"00-main/a.md": text}, {"00-main/p.png": RED, "00-main/q.png": GREEN})
+
+    found = shown(one)
+
+    _assert_sizes(found, shown.route, expected)
+    # The letters of the pictures, in LaTeX given by the class of the document.
+    assert [alt for _, alt, _ in found] == (["First", "Second"] if shown.route == "latex" else ["a", "b"])
+    written = _written(one)
+    assert "paradoc-width" not in written and "¿fig" not in written
+
+
+def test_markdown_pictures_in_one_line_of_a_group_keep_their_sizes(tmp_path, shown):
+    pictures = "![First](p.png){#fig:a width=60px} ![Second](q.png){#fig:b width=48px}"
+    text = f'# A\n\n<div id="fig:g">\n{pictures}\n\nBoth\n</div>\n'
+    one = _doc(tmp_path, {"00-main/a.md": text}, {"00-main/p.png": RED, "00-main/q.png": GREEN})
+
+    found = shown(one)
+
+    if shown.route == "web":
+        assert [size for _, _, size in found] == [{"width": "60px"}, {"width": "48px"}]
+    else:
+        _assert_sizes(found, shown.route, GROUP_SIZES["px"])
+    assert "paradoc-width" not in _written(one)
+
+
+@pytest.mark.parametrize("grid", [True, False], ids=["grid", "no grid"])
+@pytest.mark.parametrize("kind", ["tag", "markdown"])
+def test_pictures_in_paragraphs_of_their_own_in_a_group(tmp_path, shown, kind, grid):
+    if kind == "tag":
+        pictures = [f'<img src="{n}.png" id="fig:{n}" alt="{n}" width="60px">' for n in "pq"]
+    else:
+        pictures = [f"![{n}]({n}.png){{#fig:{n} width=60px}}" for n in "pq"]
+    text = '# A\n\n<div id="fig:g">\n' + "\n\n".join(pictures) + "\n\nBoth\n</div>\n"
+    texts = {"00-main/a.md": text, "metadata.yaml": f"subfigGrid: {str(grid).lower()}\n"}
+
+    found = shown(_doc(tmp_path, texts, {"00-main/p.png": RED, "00-main/q.png": GREEN}))
+
+    assert [color for color, _, _ in found] == [RED, GREEN]
+    for _, _, size in found:
+        if shown.route == "docx" and not grid:
+            assert size == (0.8, 0.4)  # pandoc halves every size there
+        elif shown.route in ("docx", "odt"):
+            assert size == (1.6, 0.8)
+        elif shown.route == "web":
+            assert size["width"] == "60px"
+        else:
+            assert ("width=0.625in" if shown.route == "latex" else 'width="60"') in size
+
+
 PLACES = {
     "text": 'Text <img src="{0}" alt="x"> text.',
     "p": '<p align="center"><img src="{0}" alt="x"></p>',

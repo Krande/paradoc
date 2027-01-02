@@ -28,7 +28,8 @@ from docx.oxml.ns import qn
 
 from paradoc.config import logger
 from paradoc.io.images import FILE_COMMENT, join_files
-from paradoc.numbering import crossref_args, label_chapters
+from paradoc.io.img_tags import img_tag_filters
+from paradoc.numbering import CROSSREF_FILTERS, crossref_args, label_chapters
 
 from .fields import split_run
 from .pandoc_bookmarks import identifiers_in_markdown
@@ -452,7 +453,7 @@ class FileReferences:
         return [
             *self._before.get(index, []),
             str(self._mark),
-            "pandoc-crossref",
+            *CROSSREF_FILTERS,
             *unlink,
             *self._after.get(index, []),
         ]
@@ -510,7 +511,7 @@ class FileReferences:
                 "json",
                 format="json",
                 extra_args=[*_MEMORY, *crossref_args(getattr(self._one, "chapter_numbering", True))],
-                filters=["pandoc-crossref"],
+                filters=[*img_tag_filters(*self._texts), *CROSSREF_FILTERS],
                 verify_format=False,
             )
         )
