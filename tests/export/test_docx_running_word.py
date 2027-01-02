@@ -229,8 +229,10 @@ def test_closing_by_name_does_nothing(world, monkeypatch):
 
 @pytest.mark.parametrize("denied_save", [1, 2], ids=["save", "field update"])
 def test_file_open_in_another_program(one, monkeypatch, denied_save):
-    """The export saves the file twice: the document, then the request to update the fields."""
+    """The export saves the file once, and again with the request to update the fields when Word failed to."""
     from docx.document import Document as DocxDocument
+
+    monkeypatch.setattr("paradoc.io.word.exporter.docx_update", lambda path: False)
 
     save, saves = DocxDocument.save, []
 
@@ -243,7 +245,8 @@ def test_file_open_in_another_program(one, monkeypatch, denied_save):
 
     monkeypatch.setattr(DocxDocument, "save", save_or_deny)
     with pytest.raises(PermissionError, match="open in another program") as raised:
-        one.compile("out", update_docx_with_com=False)
+        one.compile("out", update_docx_with_com=False, enable_word_com_automation=denied_save == 2)
+    assert len(saves) == denied_save
     assert raised.value.filename == str(one.dist_dir.resolve() / "out.docx")
 
 

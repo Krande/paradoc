@@ -21,7 +21,7 @@ import sqlite3
 
 from .config import logger
 from .db import DbManager
-from .own_output import MARKER, OUTPUTS, PLOT_CACHE, SQLITE_FILES
+from .own_output import MARKER, OUTPUTS, PLOT_CACHE, PLOT_PICTURES, SQLITE_FILES
 
 
 class WorkDir:
@@ -69,7 +69,7 @@ class WorkDir:
         # A database of the caller's that is used for the first time.
         placed = not fresh and present not in (own_id, _placed(own_id))
         if fresh or placed:
-            self._remove(PLOT_CACHE)  # cleared with the database its pictures were made from
+            self._clear_cache(keep_pictures=noted is not None and self._is_source(noted))
             own_id = own_id or 2 * (1 + secrets.randbelow(2**30 - 1))
             if self.db.is_file():
                 with DbManager(self.db) as db:
@@ -111,6 +111,14 @@ class WorkDir:
                 shutil.rmtree(path)
             else:
                 path.unlink(missing_ok=True)
+
+    def _clear_cache(self, keep_pictures: bool) -> None:
+        """Clear what was made from the database. This document's plot pictures are named by all they show."""
+        cache = self.path / PLOT_CACHE
+        if keep_pictures and cache.is_dir() and not cache.is_symlink():
+            self._remove(*(f"{PLOT_CACHE}/{path.name}" for path in cache.iterdir() if path.name != PLOT_PICTURES))
+        else:
+            self._remove(PLOT_CACHE)
 
     def _set_db_aside(self) -> None:
         kept = self.db.with_name("data.db.old")
