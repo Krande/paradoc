@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+from paradoc.own_output import OwnOutput
 
 TEXT = "A sentence that is printed once."
 
@@ -20,7 +21,7 @@ TEXT = "A sentence that is printed once."
 @pytest.fixture(autouse=True)
 def limited_copies(monkeypatch):
     """A build that copies its own copies would fill the disk: every file it copies goes through here."""
-    copy, count = shutil.copy, Counter()
+    copy, count = shutil.copyfile, Counter()
 
     def limited(source, target, **kwargs):
         count["copies"] += 1
@@ -28,7 +29,7 @@ def limited_copies(monkeypatch):
             pytest.fail(f"the build copies its own output: {target}")
         return copy(source, target, **kwargs)
 
-    monkeypatch.setattr(shutil, "copy", limited)
+    monkeypatch.setattr(shutil, "copyfile", limited)
 
 
 def write_document(folder: pathlib.Path) -> pathlib.Path:
@@ -168,18 +169,18 @@ def test_static_export_of_another_document_is_a_source(doc, tmp_path):
 
 
 @pytest.mark.parametrize("command", ["compile", "publish", "build"])
-def test_commands_in_the_folder_of_the_document(doc, monkeypatch, command):
+def test_commands_in_the_folder_of_the_document(doc, monkeypatch, receiver, outside, command):
     if command == "compile":
         from paradoc.cli.compile import app
 
         args, work = [".", "report", "--export-format", "html"], doc / "temp"
     elif command == "publish":
-        from paradoc.cli import publish
+        from paradoc.cli.publish import app
 
-        monkeypatch.setenv("PARADOC_VIEWER_URL", "http://localhost:1")
+        receiver.info = b'{"max_upload_bytes": 1000000}'
+        monkeypatch.setenv("PARADOC_VIEWER_URL", receiver.url)
         monkeypatch.setenv("PARADOC_VIEWER_TOKEN", "paradoc_x")
-        monkeypatch.setattr(publish, "_put", lambda *args: None)
-        app, args, work = publish.app, ["."], doc / "temp"
+        args, work = ["."], doc / "temp"
     else:
         from paradoc.tasks.cli import app
 
@@ -190,9 +191,25 @@ def test_commands_in_the_folder_of_the_document(doc, monkeypatch, command):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 0, result.output
         after.append(files(doc))
+        if command == "publish":
+            assert sorted(receiver.got) == outside("docx")[0]
+            assert receiver.got == {name: (work / "_build" / name).stat().st_size for name in receiver.got}
+            receiver.got.clear()
         built = [name for name in files(work / "_build") if name.endswith((".md", ".txt"))]
         assert built == ["00-main/images/note.txt", "00-main/text.md"]
     assert after[0] == after[1]
+
+
+def test_a_document_that_lost_content_is_not_published(doc, monkeypatch, receiver):
+    from paradoc.cli.publish import app
+
+    (doc / "00-main" / "lost.md").write_text("<!-- paradoc:figure\nfigure_source: no_such_source\n-->\n")
+    monkeypatch.setenv("PARADOC_VIEWER_URL", receiver.url)
+    monkeypatch.setenv("PARADOC_VIEWER_TOKEN", "paradoc_x")
+    result = CliRunner().invoke(app, ["."])
+    assert result.exit_code == 1
+    assert (doc / "temp" / "_build" / "manifest.json").is_file()  # there was something to send
+    assert receiver.got == {}
 
 
 def test_folders_of_the_user_with_such_names_are_copied(doc, tmp_path):
@@ -241,13 +258,13 @@ def test_the_dev_loop_does_not_rebuild_for_what_the_build_writes(doc, monkeypatc
     write_tasks(doc, STATIC.replace("[build.default.static]\n", '[build.default.static]\ntarget = "site"\n'))
     builds = []
 
-    async def build(doc_root, **kwargs):
+    async def build(doc_root, *, preview_dir, **kwargs):
         _, one = dev.build_document(doc_root, **kwargs)
         table = dataframe_to_table_data("numbers", pd.DataFrame({"a": [len(builds)]}), "Numbers")
         one.db_manager.add_table(table)
         one.db_manager.close()
         builds.append(1)
-        return one.work_dir, set()
+        return dev._Built(one.work_dir, set(), "")
 
     monkeypatch.setattr(dev, "_build", build)
 
@@ -274,3 +291,20 @@ def test_the_dev_loop_does_not_rebuild_for_what_the_build_writes(doc, monkeypatc
 
     asyncio.run(scenario())
     assert os.path.isfile(doc / "site" / "manifest.json")
+
+
+def test_a_path_that_refuses_every_look_is_judged_by_its_place(tmp_path, monkeypatch):
+    """As one on Windows does that is just being deleted, but still open somewhere."""
+    source = write_document(tmp_path / "doc")
+    own_output = OwnOutput(source, source / "work")
+    stat = pathlib.Path.stat
+
+    def refused(self, **options):
+        if "gone" in self.parts:
+            raise PermissionError(13, "Access is denied", str(self))
+        return stat(self, **options)
+
+    monkeypatch.setattr(pathlib.Path, "stat", refused)
+    assert not own_output.covers(source / "gone")
+    assert not own_output.covers(source / "gone" / "_build" / "text.md")
+    assert own_output.covers(source / "work" / "gone")

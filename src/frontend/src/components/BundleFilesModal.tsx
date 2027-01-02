@@ -1,7 +1,8 @@
 import React from 'react'
 import { Modal } from './Modal'
 import { getRuntimeConfig } from '../transport'
-import { authedFetch } from '../services/auth/oidc'
+import { encodePathSegments } from '../ast/utils'
+import { docFetch } from '../transport/docFetch'
 import { docApiPath } from '../transport/docScope'
 
 interface BundleFileEntry {
@@ -54,6 +55,7 @@ export function BundleFilesModal({ open, onClose, docId }: BundleFilesModalProps
     let canceled = false
     setLoading(true)
     setError(null)
+    setData(null) // of another version perhaps, and the links are to the one that is open
     ;(async () => {
       try {
         let url: string
@@ -78,7 +80,7 @@ export function BundleFilesModal({ open, onClose, docId }: BundleFilesModalProps
         }
         const res =
           cfg.transport === 'rest'
-            ? await authedFetch(url, { cache: 'no-store' })
+            ? await docFetch(url, { cache: 'no-store' })
             : await fetch(url, { cache: 'no-store' })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const body = (await res.json()) as BundleFilesResponse
@@ -111,7 +113,7 @@ export function BundleFilesModal({ open, onClose, docId }: BundleFilesModalProps
     if (cfg.transport === 'rest') {
       return joinUrl(
         cfg.apiBase || '',
-        docApiPath(docId || '', `/files/${rel}`),
+        docApiPath(docId || '', `/files/${encodePathSegments(rel)}`),
       )
     }
     const w = window as any

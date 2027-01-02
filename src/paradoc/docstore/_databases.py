@@ -64,6 +64,10 @@ class FileVersion:
             st = os.stat(path)
         except (FileNotFoundError, NotADirectoryError):
             return None
+        return cls.from_stat(st)
+
+    @classmethod
+    def from_stat(cls, st: os.stat_result) -> "FileVersion":
         return cls(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
     def is_settled(self) -> bool:

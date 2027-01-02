@@ -77,13 +77,30 @@ default is named after the source folder alone), paradoc first deletes what it w
 `_dist`, `.paradoc_cache` and `data.db` (one you put there yourself is kept as `data.db.old`). Copy finished
 outputs out of `_dist`, or give each document its own `--work-dir`, to keep them.
 
-If a figure, plot or filter call fails, the build still writes every output, with a visible
-`[paradoc build error]` placeholder where the block would be, and then exits with status 1.
+A build that lost content still writes every output, then lists what is missing and exits with status 1
+(`OneDoc.compile()` and `OneDoc.export_static()` raise `BuildFailed`). What fails a build:
 
-Other commands: `paradoc dev <doc_dir>` (build, serve on this computer and live-reload; `--host 0.0.0.0` opens it to
-the network), `paradoc publish <doc_dir>`
+- a figure block or plot that fails: a visible `[paradoc build error]` placeholder stands where it would be;
+- a `${ name }` or `{{name}}` that resolves to nothing: it stays in the output as written. In formulas, code,
+  comments and raw LaTeX these are plain text and do not fail; elsewhere, put it in backticks or write `\${name}`;
+- a `filters.py` that raises when it is loaded;
+- a local image that an output cannot show. Remote images (`https:`, `data:`) are not checked. An HTML
+  `<img src="...">` is a picture in every format, with its `alt`, `width` and `height`; one without `src` fails;
+- a web bundle, or a part of it, that cannot be written; in `export_static` also a 3D model that the document
+  shows and that is not found.
+
+Other commands: `paradoc dev <doc_dir>` (build the web page, serve it on this computer and live-reload; `--also docx`
+builds that format too, `--host 0.0.0.0` opens the page to the network), `paradoc publish <doc_dir>`
 (compile and upload to a running `paradoc-serve`), `paradoc record-glb <source>` (see
 [3D models](docs/3d_models.md)).
+
+`paradoc-serve` takes files of up to 200 MB each. `PARADOC_MAX_UPLOAD_MB` in its environment changes that, and
+`paradoc publish` checks every file against it before it sends the first. A proxy in front of the server can have a
+lower limit of its own.
+
+A publish goes live in one step, when all its files have arrived; until then readers get the version before, which
+stays for another 24 hours. A document published this way doesn't open on an older server: to go back to one, publish
+it again with the older `paradoc publish`. [More on this](deploy/helm/paradoc-frontend/README.md#uploads).
 
 The `paradoc-serve` container image (`ghcr.io/krande/paradoc`) runs as uid and gid 10001. A folder mounted at
 `/data/bundle` must be readable for that user, and writable for uploads (`chown -R 10001:10001 <folder>`); the Helm

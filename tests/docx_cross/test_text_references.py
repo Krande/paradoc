@@ -1,7 +1,4 @@
-"""References that pandoc wrote as plain text become fields; all other text stays as pandoc wrote it.
-
-A document without reference links is searched for "Figure 1", "Table 2" and "Eq. 3" instead.
-"""
+"""References become fields, with and without reference links; all other text stays as pandoc wrote it."""
 
 import re
 
@@ -79,7 +76,7 @@ def test_plain_text_reference_becomes_a_field_and_the_rest_keeps_its_formatting(
 
     assert _targets(after, "Start") == ["First", "Second"]
     pieces = _pieces(after, "Start")
-    kept = [p for p in _pieces(before, "Start") if p[1] or p[3] or p[2] != "Default Paragraph Font"]
+    kept = [p for p in _pieces(before, "Start") if p[1] or p[3] or p[2] == "Verbatim Char"]
     assert len(kept) == 3 and [p for p in pieces if p in kept] == kept
     text = "".join(p[0] for p in pieces)
     assert re.fullmatch(r"Start bold link, Figure 1.1, figure 7, code  and Figure 1.1\.", text), text

@@ -85,7 +85,9 @@ class OwnOutput:
         """Whether the file or folder is output, or lies in a folder that is."""
         path = pathlib.Path(path)
         # A link to a file is judged by where it is: it can be a file of the document that shows a result.
-        place = path.resolve() if path.is_dir() else _place(path)
+        # Asked of os.path, not of Path: on Windows a folder that is just being deleted refuses every look, and
+        # Path.is_dir() raises that. It counts as not there.
+        place = path.resolve() if os.path.isdir(path) else _place(path)
         if self._is_file(place):
             return True
         for folder in (place, *place.parents):
@@ -100,9 +102,13 @@ class OwnOutput:
         found = []
         for folder, folders, names in os.walk(self._source_dir):
             folders[:] = [name for name in folders if not self.covers(os.path.join(folder, name))]
-            path, real = pathlib.Path(folder), pathlib.Path(folder).resolve()
-            found += [path / name for name in names if not self._is_file(real / name)]
+            found += [pathlib.Path(folder, name) for name in self.not_written(folder, names)]
         return [path for path in found if path.is_file()]
+
+    def not_written(self, folder: pathlib.Path | str, names: Iterable[str]) -> list[str]:
+        """The names of files in a folder that is not output, without those that are output themselves."""
+        real = pathlib.Path(folder).resolve()
+        return [name for name in names if not self._is_file(real / name)]
 
     def _in_source(self, path: pathlib.Path) -> bool:
         return any(root in path.parents for root in self._roots)
@@ -134,4 +140,4 @@ def _place(path: pathlib.Path) -> pathlib.Path:
 def _is_left_build(folder: pathlib.Path) -> bool:
     if folder.name not in ("_build", "_dist"):
         return False
-    return (folder.parent / MARKER).is_file() or (folder.parent / PLOT_CACHE).is_dir()
+    return os.path.isfile(folder.parent / MARKER) or os.path.isdir(folder.parent / PLOT_CACHE)

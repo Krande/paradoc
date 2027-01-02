@@ -13,12 +13,16 @@ import re
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+import pypandoc
+
 from paradoc.io.ast.exporter import ASTExporter
 from paradoc.io.file_names import join_with_own_names, read_markdown
+from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import label_chapters, number_headings
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
+    from paradoc.common import MarkDownFile
 
 #: The comment before each markdown file but the first, with the file's index.
 FILE_COMMENT = r"<!-- paradoc-file:(?P<file>\d+) -->\n?"
@@ -58,14 +62,18 @@ class ImageFinder:
     """Finds the file of an image by its path and the index of the markdown file it stands in."""
 
     def __init__(self, one: OneDoc) -> None:
+        self._one = one
         self._files = [*one.md_files_main, *one.md_files_app]
         self._resolver = ASTExporter(one)
 
     def find(self, index: int, *paths: str) -> pathlib.Path | None:
-        """The file that the first of ``paths`` to exist names, or None (with a warning)."""
+        """The file that the first of ``paths`` to exist names, or None: a build error, with a warning."""
         md = self._files[index]
         origin = {"build_dir": str(md.build_file.parent), "source_dir": str(md.path.parent)}
-        return self._resolver._resolve_image(origin, paths)
+        file = self._resolver._resolve_image(origin, paths)
+        if file is None:
+            self._one._add_missing_image(paths[-1], md.path)
+        return file
 
 
 def read_document(
@@ -81,7 +89,12 @@ def read_document(
     other.
     """
     text, text_format = join_files_with_own_names(one)
-    ast = json.loads(text if text_format == "json" else read_markdown(text))
+    filters = img_tag_filters(text)
+    if text_format == "json":
+        ast = json.loads(_filter_json(text, filters) if filters else text)
+    else:
+        ast = json.loads(read_markdown(text, *(f"--lua-filter={path}" for path in filters)))
+    one._add_html_only_pictures()
     finder = ImageFinder(one)
     current = 0
 
@@ -128,3 +141,29 @@ def read_document(
     if heading_numbers:
         number_headings(ast)
     return json.dumps(ast, ensure_ascii=False)
+
+
+def _filter_json(ast: str, filters: list[str]) -> str:
+    return pypandoc.convert_text(
+        ast, "json", format="json", extra_args=["+RTS", "-K64m", "-RTS"], filters=filters, verify_format=False
+    )
+
+
+def pandoc_log(md: MarkDownFile) -> pathlib.Path:
+    """Where pandoc logs the conversion of ``md`` to its own DOCX (``--log``)."""
+    return md.new_file.with_suffix(".pandoc.json")
+
+
+def report_images_not_fetched(one: OneDoc) -> None:
+    """Make a build error of each image that pandoc did not find while it converted the files one by one: it
+    writes the caption instead, and succeeds. Also of the pictures in raw HTML, which it leaves out. Deletes the
+    logs."""
+    one._add_html_only_pictures()
+    for md in [*one.md_files_main, *one.md_files_app]:
+        log = pandoc_log(md)
+        for entry in json.loads(log.read_text(encoding="utf-8")):
+            if entry["type"] == "CouldNotFetchResource":
+                whole, path = (urllib.parse.unquote(p) for p in (entry["path"], re.split("[?#]", entry["path"])[0]))
+                # Pandoc takes a "?" for a part of the file's name: with the file there, that is what is wrong.
+                one._add_missing_image(whole if (md.build_file.parent / path).is_file() else path, md.path)
+        log.unlink()

@@ -22,9 +22,11 @@ import {
   normalizeScope,
   readDocSelection,
   setDocScope,
+  setDocVersion,
   writeDocSelection,
 } from './transport/docScope'
 import type { DocManifest, SectionBundle } from './ast/types'
+import { VersionNotice } from './components/VersionNotice'
 import { VirtualReader } from './components/VirtualReader'
 import { LandingPage } from './components/LandingPage'
 import { LibraryView } from './components/library/LibraryView'
@@ -302,6 +304,30 @@ function AppContent() {
     tryStaticLoad()
   }, [state.manifest])
 
+  // Put a loaded document on the screen, and every later request for it on the version it is of.
+  const showRestDoc = (data: LoadRestResult) => {
+    setDocVersion(docId, data.version)
+    // Register the plot index (data fetched per plot, on demand) and the tables so
+    // InteractiveFigure / InteractiveTable can offer the static/interactive toggle.
+    registerPlotSource(docId, data.plots.index, data.plots.fetch)
+    registerTables(docId, data.tables)
+    setManifest(data.manifest)
+    for (const bundle of data.sections) upsertSection(bundle)
+  }
+
+  // Load the open document anew, as whatever version is live now. The one on the screen stays until that
+  // has worked. `loads` gives the reader a new key, so that nothing of the old version stays mounted.
+  const [loads, setLoads] = React.useState(0)
+  const shownManifest = useRef(state.manifest)
+  shownManifest.current = state.manifest
+  const loadAnew = async () => {
+    const data = await loadRestData(getRuntimeConfig().apiBase || '', docId)
+    if (shownManifest.current !== state.manifest) return // another document was opened meanwhile
+    resetSections()
+    showRestDoc(data)
+    setLoads((n) => n + 1)
+  }
+
   // REST mode: when paradoc-serve is hosting the SPA, /config.js sets
   // window.__PARADOC_CONFIG__.transport = 'rest'. With a docId in hand
   // we fetch manifest + sections from the REST endpoints; without one
@@ -340,13 +366,7 @@ function AppContent() {
           } catch {}
         }
         if (canceled) return
-        // Register the plot index (data fetched per plot, on demand) and the tables so
-        // InteractiveFigure / InteractiveTable can offer the static/interactive toggle.
-        registerPlotSource(docId, data.plots.index, data.plots.fetch)
-        registerTables(docId, data.tables)
-        setManifest(data.manifest)
-        for (const bundle of data.sections) upsertSection(bundle)
-
+        showRestDoc(data)
       } catch (err) {
         console.warn('[paradoc] REST load failed', err)
       }
@@ -451,7 +471,10 @@ function AppContent() {
           workerRef={workerRef}
           onToggleSidebar={toggleSidebar} />
         {state.manifest ? (
-          <VirtualReader key={docId} docId={docId} manifest={state.manifest} sections={state.sections} />
+          <>
+            <VersionNotice docId={docId} onLoad={loadAnew} />
+            <VirtualReader key={`${docId}:${loads}`} docId={docId} manifest={state.manifest} sections={state.sections} />
+          </>
         ) : (() => {
           if (view === 'library') return <LibraryView onSelect={handleSelectDoc} />
           if (view === 'home') return <LandingPage onSelect={handleSelectDoc} onOpenLibrary={() => openLibrary()} />

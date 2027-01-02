@@ -10,7 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from paradoc.substitution import Substitution, find_substitutions
+from paradoc.substitution import (
+    Substitution,
+    find_broken_substitutions,
+    find_substitutions,
+)
 from paradoc.substitution.resolver import _suggest
 
 from .registry import FilterRegistry
@@ -31,7 +35,10 @@ def lint_unresolved_substitutions(
     registry: FilterRegistry,
     extra_known_names: list[str] | None = None,
 ) -> list[LintIssue]:
-    """Return all `${ name(.attr)? }` substitutions that don't resolve."""
+    """Return all `${ name(.attr)? }` substitutions that don't resolve, then those that can't be read.
+
+    The latter have the text in their braces as name, and no suggestions.
+    """
     extras = extra_known_names or []
     known = registry.known_names() + list(extras)
 
@@ -61,4 +68,7 @@ def lint_unresolved_substitutions(
                     suggestions=_suggest(sub.name, known),
                 )
             )
+        for broken in find_broken_substitutions(text):
+            sub = Substitution(name=broken.raw[2:-1].strip(), raw=broken.raw, span=broken.span)
+            issues.append(LintIssue(path=path, sub=sub, suggestions=[]))
     return issues

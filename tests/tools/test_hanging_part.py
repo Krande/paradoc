@@ -56,7 +56,10 @@ def run(tmp_path, monkeypatch, capsys):
     def _run(text: str, **limits) -> tuple[int, str, str]:
         made_up = tmp_path / "tests" / "made_up"
         made_up.mkdir(parents=True)
-        shutil.copy(TESTS / "conftest.py", tmp_path / "tests")
+        # conftest.py imports helper modules that lie beside it.
+        for module in TESTS.glob("*.py"):
+            if not module.name.startswith("test_"):
+                shutil.copy(module, tmp_path / "tests")
         (made_up / "test_made_up.py").write_text(text, encoding="utf-8")
         monkeypatch.setattr(run_test_parts, "ROOT", tmp_path)
         monkeypatch.setattr(run_test_parts, "selections", lambda: {"made_up": ["tests/made_up"]})

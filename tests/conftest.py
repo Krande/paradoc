@@ -7,6 +7,7 @@ import sys
 import time
 
 import pytest
+from upload_receiver import Receiver
 
 if os.environ.get("PARADOC_TEST_REQUIRE_IMPORTS"):
     # Set in CI where the environment has every optional dependency: a missing one then fails the
@@ -95,3 +96,11 @@ def top_dir() -> pathlib.Path:
 @pytest.fixture(scope="session")
 def files_dir(top_dir):
     return (top_dir / ".." / "files").resolve().absolute()
+
+
+@pytest.fixture
+def receiver():
+    """A server that ``paradoc publish`` can send to; ``receiver.got`` has what it was sent."""
+    receiver = Receiver()
+    yield receiver
+    receiver.close()

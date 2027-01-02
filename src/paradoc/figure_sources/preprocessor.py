@@ -22,57 +22,14 @@ import re
 from typing import Callable
 
 from ..exceptions import error_placeholder
+from ..substitution.origins import Origins
+from ..substitution.parser import _CODE_FENCE_RE
 from .models import FigureSourceSpec, create_figure_source
 
 FIGURE_SOURCE_RE = re.compile(
     r"<!--\s*paradoc:figure\s*\n(?P<body>.*?)\n\s*-->",
     re.DOTALL,
 )
-
-
-def _fenced_code_ranges(text: str) -> list[tuple[int, int]]:
-    """Return ``(start, end)`` offsets for every fenced-code block.
-
-    Pandoc-flavoured fences: a line of 3+ backticks or 3+ tildes opens,
-    and a closing line of *at least* as many of the same character on
-    its own (optionally trailing whitespace) closes. We walk line by
-    line and track open/close so a doc that documents paradoc's own
-    syntax can put a literal ``<!-- paradoc:figure ... -->`` inside a
-    code fence without the preprocessor trying to render it.
-    """
-    ranges: list[tuple[int, int]] = []
-    open_char: str | None = None
-    open_len: int = 0
-    open_offset: int = 0
-    cursor = 0
-    for line in text.splitlines(keepends=True):
-        stripped = line.lstrip(" ")
-        if open_char is None:
-            # Look for an opening fence: 3+ of `~` or 3+ of `` ` ``.
-            for ch in ("`", "~"):
-                if stripped.startswith(ch * 3):
-                    n = len(stripped) - len(stripped.lstrip(ch))
-                    open_char = ch
-                    open_len = n
-                    open_offset = cursor
-                    break
-        else:
-            # Inside a fence — look for a matching close (same char,
-            # at least as long, nothing but the fence char + optional
-            # trailing whitespace on the line).
-            line_no_ws = stripped.rstrip()
-            if line_no_ws and line_no_ws == open_char * len(line_no_ws) and len(line_no_ws) >= open_len:
-                ranges.append((open_offset, cursor + len(line)))
-                open_char = None
-                open_len = 0
-                open_offset = 0
-        cursor += len(line)
-    # Unclosed fence: treat the rest of the document as inside the
-    # fence — same way pandoc handles "missing close" (rendered as one
-    # big code block reaching EOF).
-    if open_char is not None:
-        ranges.append((open_offset, len(text)))
-    return ranges
 
 
 def _is_in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
@@ -89,7 +46,7 @@ def extract_figure_source_blocks(text: str) -> list[tuple[int, int, str]]:
     pages can show literal ``<!-- paradoc:figure ... -->`` examples
     without triggering rendering.
     """
-    code_ranges = _fenced_code_ranges(text)
+    code_ranges = [m.span() for m in _CODE_FENCE_RE.finditer(text)]
     out: list[tuple[int, int, str]] = []
     for m in FIGURE_SOURCE_RE.finditer(text):
         if _is_in_ranges(m.start(), code_ranges):
@@ -117,6 +74,7 @@ def preprocess_markdown(
     *,
     render_block: Callable[[FigureSourceSpec], str],
     on_error: Callable[[Exception, str], str] | None = None,
+    origins: Origins | None = None,
 ) -> str:
     """Rewrite each figure-source block by calling `render_block(spec)`.
 
@@ -126,11 +84,16 @@ def preprocess_markdown(
 
     A block whose body does not parse (or whose ``render_block`` raises) is replaced by a visible
     placeholder. ``on_error(exc, body)`` returns that placeholder, so the caller can also record the
-    failure; the default is the plain placeholder.
+    failure; the default is the plain placeholder. ``origins`` gets where each part of the result was.
     """
     out: list[str] = []
     last = 0
+    origins = Origins() if origins is None else origins
+    result = 0
     for start, end, body in extract_figure_source_blocks(text):
+        origins.add(result, last)
+        result += start - last
+        origins.add(result, start, copied=False)
         out.append(text[last:start])
         try:
             data = parse_spec_dict(body)
@@ -142,6 +105,8 @@ def preprocess_markdown(
             else:
                 replacement = error_placeholder("figure-source block", body.splitlines()[0] if body else "", str(exc))
         out.append(replacement)
+        result += len(replacement)
         last = end
+    origins.add(result, last)
     out.append(text[last:])
     return "".join(out)

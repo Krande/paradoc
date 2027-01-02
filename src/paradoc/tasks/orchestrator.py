@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from paradoc.exceptions import BuildFailed
 
@@ -96,6 +96,8 @@ def build_document(
     runner_hooks: Optional[dict] = None,
     pdf_overrides: Optional[dict] = None,
     fail_on_block_errors: bool = True,
+    preview_dir: Optional[Path] = None,
+    also: Iterable[Any] = (),
 ):
     """Run the task DAG and compile the document.
 
@@ -131,9 +133,14 @@ def build_document(
         paradoc.toml.
 
     fail_on_block_errors : bool
-        A block that fails (a figure source, a plot, a filter call) never stops the build: the output
-        shows a visible placeholder for it. With True (the default) `BuildFailed` is raised once every
+        A figure source or plot that fails, a reference that resolves to nothing, a missing image or an
+        incomplete web bundle does not stop the build. With True (the default) `BuildFailed` is raised once every
         output is written; pass False to get the result back anyway (the errors are on `OneDoc.build_errors`).
+    preview_dir : Path | None
+        Export the web page with its reader into this folder, whatever the profile's `outputs`, `target` and
+        `include_frontend` say, and none of the profile's outputs.
+    also : Iterable[ExportFormats | str]
+        With `preview_dir`: the formats to build beside the web page.
 
     Returns
     -------
@@ -153,9 +160,12 @@ def build_document(
 
         base = config.pdf.model_dump(exclude_unset=True) if config.pdf is not None else {}
         config.pdf = PdfExportConfig.model_validate(_deep_merge(base, pdf_overrides))
+    own_folders = generated_dirs(doc_root, config, cache_dir, export_format)
+    if preview_dir is not None:
+        own_folders.append(Path(preview_dir))
 
     registry = TaskRegistry()
-    discover_tasks(doc_root=doc_root, registry=registry)
+    discover_tasks(doc_root=doc_root, registry=registry, explicit_modules=config.task_modules)
     if not registry.all_tasks():
         raise RuntimeError(
             f"no tasks discovered under {doc_root}; expected `tasks.py` "
@@ -212,7 +222,7 @@ def build_document(
             runner=runner,
             doc_root=doc_root,
             chapter_numbering=config.chapter_numbering,
-            generated_dirs=generated_dirs(doc_root, config, cache_dir, export_format),
+            generated_dirs=own_folders,
         )
 
         # Pre-register filters from doc_root (not source_dir) so the
@@ -224,7 +234,7 @@ def build_document(
         # True` short-circuits OneDoc's lazy lookup against
         # `source_dir/filters.py` which would otherwise re-fire and
         # either find nothing or collide on duplicate names.
-        discover_filters(doc_root=doc_root, registry=one._filter_registry)
+        discover_filters(doc_root=doc_root, registry=one._filter_registry, explicit_modules=config.filter_modules)
         n_outcomes = dispatch_outcomes(runner, one)
         if n_outcomes:
             logger.info(f"registered {n_outcomes} task-produced outcome(s) on OneDoc")
@@ -251,19 +261,24 @@ def build_document(
         else:
             formats = []
 
+        static_cfg = config.static
+        if preview_dir is not None:
+            formats = [*also, "static"]
+            shown = {"target": str(Path(preview_dir).resolve()), "include_frontend": True}
+            static_cfg = (static_cfg or StaticExportConfig()).model_copy(update=shown)
+
         failed_blocks: list = []
         for fmt in formats:
-            if isinstance(fmt, str) and fmt == "static":
-                _dispatch_static(one, doc_root, config.static)
-                failed_blocks.extend(e for e in one.build_errors if e not in failed_blocks)
-                continue
             compile_kwargs: dict[str, Any] = {"auto_open": auto_open}
             if fmt is not None:
                 compile_kwargs["export_format"] = fmt
             if str(getattr(fmt, "value", fmt)) == "pdf" and config.pdf is not None:
                 compile_kwargs["pdf_config"] = config.pdf
             try:
-                one.compile(name, **compile_kwargs)
+                if fmt == "static":
+                    _dispatch_static(one, doc_root, static_cfg)
+                else:
+                    one.compile(name, **compile_kwargs)
             except BuildFailed as exc:
                 # Every output is still written (with visible placeholders); report the failure at the end.
                 for err in exc.errors:

@@ -4,10 +4,14 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
+import re
 import shutil
 import tempfile
 import unicodedata
 import urllib.parse
+from bisect import bisect_left
+from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, Optional
 
@@ -38,15 +42,28 @@ from .db.plot_renderer import PlotRenderer
 from .equations import Equation
 from .exceptions import BlockError, BuildFailed, error_placeholder
 from .io.ast.exporter import ASTExporter
+from .io.img_tags import ImgTag, find_tags, mark_tags
 from .own_output import OwnOutput, default_work_dir
 from .pandoc_helper import ensure_pandoc_path
+from .plot_drawing import draw
 from .substitution.legacy import (
     LegacyReference,
     blank_unprinted,
+    find_label,
     find_labels,
     find_legacy_references,
 )
-from .utils import get_list_of_files
+from .substitution.origins import Origins
+from .substitution.parser import broken_reason, scan_substitutions
+from .substitution.unresolved import (
+    MARK_RE,
+    as_text,
+    find_marks,
+    is_escaped,
+    mark,
+    names_something,
+)
+from .utils import get_list_of_files, leads_outside, path_inside
 from .work_dir import WorkDir
 
 # Used to be called from paradoc/__init__.py at import time. Moved here so the
@@ -57,7 +74,7 @@ ensure_pandoc_path()
 if TYPE_CHECKING:
     from .io.pdf.exporter import PdfExporter
     from .io.word.exporter import WordExporter
-    from .substitution import Substitution
+    from .substitution.maths import Braces
 
 
 def _md_image_path(path) -> str:
@@ -124,6 +141,27 @@ class _ReferenceText(str):
     """A `{{__key__}}` reference that `${...}` was translated to, as opposed to a value."""
 
 
+@dataclass
+class _Piece:
+    """A part of a markdown file: a `${...}` with its text once it has one, or other text (no ``braces``)."""
+
+    start: int
+    text: str | None
+    braces: Braces | None = None
+    is_maths: bool = False  # looks like a `{{name}}`, but starts maths
+
+
+@dataclass
+class _Left:
+    """A reference that stays in the text as it is written."""
+
+    raw: str
+    pos: int  # in the desugared text
+    reason: str | None  # why it is a loss, None if it is none
+    fix: str = "correct the name"
+    braces: Braces | None = None  # of one that is text, not the name of anything
+
+
 def _find_matching_brace(text: str, start: int) -> int:
     """Index of the `}` that closes the `{` at `text[start]`, or -1."""
     if start >= len(text) or text[start] != "{":
@@ -137,6 +175,10 @@ def _find_matching_brace(text: str, start: int) -> int:
             if depth == 0:
                 return i
     return -1
+
+
+#: Stands for the picture of a ThreeDView that has none.
+NO_3D_IMAGE = "MISSING_3D_IMAGE.png"
 
 
 class OneDoc:
@@ -265,11 +307,13 @@ class OneDoc:
         cache_dir = self.work_dir / ".paradoc_cache"
         self.plot_renderer = PlotRenderer(cache_dir=cache_dir)
 
-        # Filter registry — discovers `<source_dir>/filters.py` lazily during compile.
+        # Filter registry — discovers the document's filters lazily during compile.
         from paradoc.filters import FilterRegistry
 
         self._filter_registry = FilterRegistry()
         self._filters_discovered = False
+        self._filters_error: str | None = None  # why they could not be loaded
+        self._filters_from = "filters.py"
 
         # Track table key usage to ensure unique keys when tables are reused with different filters/sorts
         self._table_key_usage_count: Dict[str, int] = {}
@@ -288,13 +332,24 @@ class OneDoc:
 
         # The source files the current preparation has copied, with their time and size. See _copy_source_files.
         self._copied_files: Dict[pathlib.Path, tuple[int, int]] = {}
+        # The output files it has left out with a warning. See _left_out.
+        self._files_left_out: set[pathlib.Path] = set()
 
         # What the current preparation entered in `tables` and `figures` for database tables and plots:
         # (registry, key, entry, the entry it replaced or None). See _forget_generated.
         self._generated: list[tuple[dict, str, Table | Figure, Table | Figure | None]] = []
 
-        # Blocks that failed in the current build; compile() raises BuildFailed at the end if any.
+        # What failed in the current build; compile() raises BuildFailed at the end if any. Always this
+        # list: callers keep it.
         self.build_errors: list[BlockError] = []
+        # Of the current preparation, for each markdown file: the `${...}` it leaves as written, and where the
+        # text was before each step that rewrote it, down to the source file.
+        self._left: Dict[pathlib.Path, list[_Left]] = {}
+        # The pictures in raw HTML that only the HTML shows, each with the error for a format without it.
+        self._html_only_pictures: list[tuple[str, str]] = []
+        self._origins: Dict[pathlib.Path, list[Origins]] = {}
+        # Where the desugared text has a `${...}` without a value, also where no reader sees it.
+        self._without_value: Dict[pathlib.Path, list[int]] = {}
 
         self._setup(create_dirs, clean_build_dir)
 
@@ -415,9 +470,15 @@ class OneDoc:
         document_properties=None,
     ):
         """The DOCX exporter. ``main_tmpl`` / ``app_tmpl``: the templates the main part and the
-        appendix are composed into. ``document_properties``: ``{name: value}`` set as the document's
+        appendix are composed into. ``use_hyperlink_references`` has no effect: references are always
+        known by their labels, never searched for in the text. ``document_properties``: ``{name: value}`` set as the document's
         custom properties, and shown by every DOCPROPERTY field of the document -- e.g. a template's
-        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``."""
+        page header or title page: ``{ DOCPROPERTY DocumentNumber \\* MERGEFORMAT }``. A datetime is
+        shown in the field's date format, ``{ DOCPROPERTY Issued \\@ "d MMMM yyyy" \\* MERGEFORMAT }``,
+        with English names of days and months (Word uses the text's language when it updates the
+        field), and as ``MM/dd/yyyy`` when the field has none. The text switches Upper, Lower, FirstCap
+        and Caps are followed too. A field with another switch, or on a name that isn't given, keeps its
+        text, and a warning names it."""
         from paradoc.io.word.exporter import WordExporter
 
         return WordExporter(
@@ -470,7 +531,8 @@ class OneDoc:
                 "Back to docs" affordance without rebuilding the frontend.
 
         Returns:
-            True if successful, False otherwise
+            True. Raises :class:`~paradoc.exceptions.BuildFailed`, once everything that can be is written,
+            when a part of the document or of the export failed.
 
         Example:
             >>> one = OneDoc("my_report")
@@ -483,12 +545,15 @@ class OneDoc:
 
         # get_ast prepares the build directory and substitutes the variables.
         ast_exporter = self.get_ast(metadata_file=metadata_file)
-        return ast_exporter.export_to_static_files(
+        done = ast_exporter.export_to_static_files(
             output_dir=output_dir,
             embed_images=embed_images,
             include_frontend=include_frontend,
             header_links=list(header_links) if header_links is not None else None,
         )
+        if self.build_errors:
+            raise BuildFailed(self.build_errors)
+        return done
 
     def _reclaim_work_dir(self) -> None:
         """Take the work directory back when another document has been opened on it since this one was."""
@@ -505,16 +570,29 @@ class OneDoc:
         self._work.prepare()
 
     def _prep_compilation(self, metadata_file=None):
+        self.build_errors.clear()
         self._reclaim_work_dir()
         self.build_dir.mkdir(exist_ok=True, parents=True)
         self.dist_dir.mkdir(exist_ok=True, parents=True)
         before = set(self._copied_files)
         self._copied_files.clear()
+        self._files_left_out.clear()
         self._copy_source_files()
         # A file deleted since this object's last build must not stay beside its former neighbours.
         for gone in before - set(self._copied_files):
             (self.build_dir / gone.relative_to(self.source_dir)).unlink(missing_ok=True)
         self._set_metadata_file(metadata_file)
+
+    def _left_out(self, folder: pathlib.Path, path: str | pathlib.Path) -> bool:
+        """Whether ``path`` can't be written in the output ``folder``, as a link there leads out of it. Warns once
+        for each file in a build."""
+        if not leads_outside(folder, path):
+            return False
+        file = folder.resolve() / path
+        if file not in self._files_left_out:
+            self._files_left_out.add(file)
+            logger.warning(f'"{path}" is not copied to "{folder}": a link there leads out of it')
+        return True
 
     def _copy_source_files(self) -> None:
         """Copy the source files this preparation has not copied yet, or that changed since it did."""
@@ -548,13 +626,15 @@ class OneDoc:
             rel_path = fp.relative_to(self.source_dir)
             # Preserve relative structure; if there is only one segment, keep it
             rel_without_first = pathlib.Path(*rel_path.parts[1:]) if len(rel_path.parts) > 1 else rel_path
-            build_file = self.build_dir / rel_path
+            build_file = path_inside(self.build_dir, rel_path)
             os.makedirs(build_file.parent, exist_ok=True)
             shutil.copyfile(fp, build_file)  # without a read-only mode, which would stop the next build
 
             if fp.suffix.lower() in (".md",):
                 continue
 
+            if self._left_out(self.dist_dir, rel_without_first):
+                continue  # the exporters give an image that the document shows another name
             dist_file = self.dist_dir / rel_without_first
             os.makedirs(dist_file.parent, exist_ok=True)
             shutil.copyfile(fp, dist_file)
@@ -696,7 +776,11 @@ class OneDoc:
 
         if self.output_dir is not None:
             logger.info(f'Copying outputted document from "{dest_file}" to "{self.output_dir}"')
-            shutil.copy(dest_file, self.output_dir)
+            from paradoc.io.word.utils import explain_file_in_use
+
+            target = pathlib.Path(self.output_dir)
+            with explain_file_in_use(target / dest_file.name if target.is_dir() else target):
+                shutil.copy(dest_file, self.output_dir)
 
         if auto_open is True:
             from .open_file import open_file
@@ -919,16 +1003,16 @@ class OneDoc:
             if batch:
                 sizes = {"width": widths, "height": heights}
                 try:
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
                 except Exception:
                     # Fallback to ensure chrome is installed
                     from plotly.io._kaleido import get_chrome
 
                     get_chrome()
-                    pio.write_images(fig=figs, file=files, format="png", **sizes)
+                    draw(pio.write_images, fig=figs, file=files, format="png", **sizes)
             else:
                 for fig, file, width, height in zip(figs, files, widths, heights):
-                    fig.write_image(file, format="png", width=width, height=height)
+                    draw(fig.write_image, file, format="png", width=width, height=height)
             for (plot_data, width, height, png, _), file in zip(plots, files):
                 os.replace(file, png)
                 self._build_plots[self._plot_id(plot_data, width, height)] = png
@@ -1000,18 +1084,19 @@ class OneDoc:
 
         # Create images directory next to the markdown file
         images_dir_build = md_parent_dir / "images"
+        plot_path = path_inside(self.build_dir, images_dir_build / plot_filename)
         images_dir_build.mkdir(parents=True, exist_ok=True)
-        plot_path = images_dir_build / plot_filename
 
         # Also save to dist dir for final output
         dist_md_parent = self.dist_dir / md_rel_path.parent
         images_dir_dist = dist_md_parent / "images"
-        images_dir_dist.mkdir(parents=True, exist_ok=True)
         dist_plot_path = images_dir_dist / plot_filename
 
         # Copy from cache to output directories
         shutil.copy(cache_png, plot_path)
-        shutil.copy(cache_png, dist_plot_path)
+        if not leads_outside(self.dist_dir, dist_plot_path):  # else the exporters place it under another name
+            images_dir_dist.mkdir(parents=True, exist_ok=True)
+            shutil.copy(cache_png, dist_plot_path)
 
         # Build markdown reference with proper pandoc-crossref syntax
         caption = "" if (annotation and annotation.no_caption) else plot_data.caption
@@ -1134,11 +1219,20 @@ class OneDoc:
         # Reset table and plot key usage counters for each compilation
         self._table_key_usage_count.clear()
         self._plot_key_usage_count.clear()
-        self.build_errors.clear()
+        self._left.clear()
+        self._origins.clear()
+        self._without_value.clear()
         self._forget_generated()
 
-        # Discover filter instances from <source_dir>/filters.py once per build.
+        # Discover the filter instances, once for all builds.
         self._discover_filters_once()
+        if self._filters_error is not None:
+            self._add_build_error(
+                "filters",
+                self._filters_from,
+                f"could not be loaded, so no reference to its filters is resolved: {self._filters_error}; "
+                "correct the file",
+            )
 
         # Reset per-build figure-source key counters.
         self._fig_source_key_counter: Dict[str, int] = {}
@@ -1158,11 +1252,11 @@ class OneDoc:
             # Conditional text first: a dropped branch's substitutions and figure blocks are never resolved.
             conditioned = self._apply_conditions(original, mdf)
             after_figsrc = self._preprocess_figure_sources(conditioned, mdf)
-            desugared.append((mdf, self._desugar_new_syntax(after_figsrc, mdf)))
+            desugared.append((mdf, after_figsrc, self._desugar_new_syntax(after_figsrc, mdf)))
 
         # A filter called further down the document may have stored what an earlier reference names.
-        for mdf, pieces in desugared:
-            self._desugared_md_cache[mdf.path] = self._desugar_late_references(pieces, mdf)
+        for mdf, md_str, pieces in desugared:
+            self._desugared_md_cache[mdf.path] = self._desugar_late_references(md_str, pieces, mdf)
 
         # After every file's figure blocks and filters have run: what they registered stays.
         self.db_manager.drop_unregistered("figure block", self._work.source_db)
@@ -1175,16 +1269,31 @@ class OneDoc:
         # Pre-render all plots in parallel before substitution
         self._collect_and_render_plots_parallel()
 
+        built: list[str] = []
         for mdf in self.md_files_main + self.md_files_app:
             md_file = mdf.path
             os.makedirs(mdf.new_file.parent, exist_ok=True)
             md_str = self._desugared_md_cache[mdf.path]
             parts: list[str] = []
             last = 0
+            marked: list[_Left] = []  # what is left as written, by the number of its mark
+            left = iter([*self._left[mdf.path], _Left("", len(md_str), None)])
+            next_left = next(left)
+
+            def copy(start: int, end: int) -> None:
+                """Copy the text of the file, with a mark for each `${...}` that is left in it."""
+                nonlocal next_left
+                while next_left.pos < end:
+                    if next_left.pos >= start:
+                        parts.extend((md_str[start : next_left.pos], mark(len(marked), len(next_left.raw))))
+                        marked.append(next_left)
+                        start = next_left.pos + len(next_left.raw)
+                    next_left = next(left)
+                parts.append(md_str[start:end])
 
             for ref in self._find_references(md_str, mdf):
                 key_clean, full_reference = ref.name, ref.full
-                parts.append(md_str[last : ref.start])
+                copy(last, ref.start)
                 last = ref.start + len(ref.raw)
 
                 # Check database first for table/plot keys (keys with __ markers)
@@ -1233,20 +1342,37 @@ class OneDoc:
                 else:
                     logger.error(f'key "{key_clean}" located in {md_file} has not been substituted')
                     new_str = ref.raw
+                    if names_something(ref) and not is_escaped(md_str, ref.start):
+                        # In double braces as before: raw TeX can take them for its own.
+                        new_str = f"{{{{{mark(len(marked), len(ref.raw) - 4)}}}}}"
+                        fix = f"correct the name or write it as ${{ {ref.raw.strip('{} ').split('|')[0].strip('_ ')} }}"
+                        marked.append(_Left(ref.raw, ref.start, "nothing is found under this name", fix))
 
                 parts.append(new_str)
 
-            parts.append(md_str[last:])
+            copy(last, len(md_str))
             md_str = isolate_block_figures("".join(parts))
+            if marked:
+                md_str = self._replace_marks(md_str, marked, mdf)
+            built.append(md_str)
 
+        for mdf, md_str in zip(self.md_files_main + self.md_files_app, self._mark_img_tags(built)):
             with open(mdf.build_file, "w", encoding="utf-8") as f:
                 f.write(md_str)
 
         self._remove_unused_plots()
 
     def _find_references(self, md_str: str, mdf: MarkDownFile) -> Iterator[LegacyReference]:
-        """The `{{...}}` references of a desugared markdown file, not those in the values it got from `${...}`."""
-        return find_legacy_references(md_str, self._inserted_values.get(mdf.path, ()))
+        """The `{{...}}` references of a desugared markdown file, not those in the values it got from `${...}`.
+
+        One with a `${...}` in it that has no value, `{{__name__}}{tbl:filter:${ lost }}`, is none either: its
+        options are not what was meant, so all of it stays as written.
+        """
+        without_value = self._without_value.get(mdf.path, [])
+        for ref in find_legacy_references(md_str, self._inserted_values.get(mdf.path, ())):
+            i = bisect_left(without_value, ref.start)
+            if i == len(without_value) or without_value[i] >= ref.start + len(ref.full):
+                yield ref
 
     def _register_generated(self, registry: dict, key: str, entry: Table | Figure) -> None:
         """Enter a database table or plot in ``registry`` (`tables` or `figures`) for this preparation."""
@@ -1293,54 +1419,113 @@ class OneDoc:
                 return self.variables[ref]
             raise ConditionError(f"{ref!r} is neither a filter attribute (name.attr) nor a document variable")
 
-        return apply_conditions(md_str, evaluate, where=str(mdf.path))
+        return apply_conditions(md_str, evaluate, where=str(mdf.path), origins=self._new_origins(mdf))
 
-    def _desugar_new_syntax(self, md_str: str, mdf: MarkDownFile) -> list[tuple[Substitution | None, str | None]]:
+    def _desugar_new_syntax(self, md_str: str, mdf: MarkDownFile) -> list[_Piece]:
         """Translate `${...}` substitutions to legacy `{{...}}` form.
 
         Probes db tables, db plots, in-memory tables, equations, and variables
         in that order. Scalar variables with a `:fmt` spec are substituted
-        directly (with format applied). Returns the text in pieces, each a
-        substitution and its text: no substitution for text of the file, and
-        no text for a substitution that resolves to nothing yet, which
-        `_desugar_late_references` tries again.
+        directly (with format applied). Returns the text in pieces. A
+        substitution that resolves to nothing yet has no text, and
+        `_desugar_late_references` tries it again.
 
         This is a Phase 1 bridge: Phase 2 replaces it with a filter-aware
         resolver that handles `name.attr(args)` natively.
         """
-        from paradoc.substitution import find_substitutions
-
-        pieces: list[tuple[Substitution | None, str | None]] = []
+        scan = scan_substitutions(md_str)
+        pieces: list[_Piece] = []
         last = 0
-        for sub in find_substitutions(md_str):
-            pieces.append((None, md_str[last : sub.span[0]]))
-            # Not an error yet: it is tried again.
-            pieces.append((sub, self._desugar_one_substitution(sub, mdf, log=logger.debug)))
-            last = sub.span[1]
-        pieces.append((None, md_str[last:]))
+        # What is maths here stays maths: the next pass does not look at it again.
+        found = [(b.start, b.end, b) for b in scan.braces] + [(*span, None) for span in scan.maths_names]
+        for start, end, braces in sorted(found, key=lambda f: f[0]):
+            pieces.append(_Piece(last, md_str[last:start]))
+            if braces is None:
+                pieces.append(_Piece(start, md_str[start:end], is_maths=True))
+            else:
+                text = None
+                if braces.parsed is not None:
+                    # Not an error yet: it is tried again.
+                    text = self._desugar_one_substitution(braces.parsed, mdf, log=logger.debug)
+                pieces.append(_Piece(start, text, braces))
+            last = end
+        pieces.append(_Piece(last, md_str[last:]))
         return pieces
 
-    def _desugar_late_references(self, pieces: list[tuple[Substitution | None, str | None]], mdf: MarkDownFile) -> str:
+    def _desugar_late_references(self, md_str: str, pieces: list[_Piece], mdf: MarkDownFile) -> str:
         """The text of `_desugar_new_syntax`'s pieces, with the unresolved substitutions tried once more.
 
         Only those: text that came out of a substitution is not searched for further ones. What names nothing
-        now either is left as written so the legacy linter can surface it.
+        now either is left as written, which fails the build at its end (_replace_marks), and so is what can't
+        be read as a reference. ``md_str`` is the text the pieces are of.
         """
         out: list[str] = []
         length = 0
         inserted: list[tuple[int, int]] = []  # where the values are, see _find_references
-        for sub, text in pieces:
+        left = self._left[mdf.path] = []
+        without_value = self._without_value[mdf.path] = []
+        origins = Origins()
+        for piece in pieces:
+            text, braces = piece.text, piece.braces
+            if braces is None:
+                if piece.is_maths:
+                    inserted.append((length, length + len(text)))
+            else:
+                raw = md_str[braces.start : braces.end]
+                if text is None and braces.parsed is not None:
+                    text, reason = self._try_again(braces, mdf)
+                    if reason is not None and not braces.hidden:
+                        left.append(_Left(raw, length, reason))
+                elif text is None:
+                    reason = broken_reason(raw, braces.error) if raw[2:-1].strip() else None
+                    if not braces.hidden:
+                        left.append(_Left(raw, length, reason, "correct it", braces))
+                    inserted.append((length, length + len(raw)))
+                if text is not None:
+                    if braces.doubtful:
+                        self._warn_doubtful(raw, braces, mdf)
+                    if not isinstance(text, _ReferenceText):
+                        inserted.append((length, length + len(text)))
+            origins.add(length, piece.start, copied=braces is None)
             if text is None:
-                text = self._desugar_one_substitution(sub, mdf, log=logger.error)
-            if text is None:
-                logger.warning(f"Unresolved substitution ${{ {sub.reference} }} in {mdf.path}")
-                text = sub.raw
-            elif sub is not None and not isinstance(text, _ReferenceText):
-                inserted.append((length, length + len(text)))
+                text = raw
+                if raw[2:-1].strip():
+                    without_value.append(length)
             out.append(text)
             length += len(text)
         self._inserted_values[mdf.path] = inserted
+        self._origins.setdefault(mdf.path, []).append(origins)
         return "".join(out)
+
+    def _try_again(self, braces: Braces, mdf: MarkDownFile) -> tuple[str | None, str | None]:
+        """The text of a substitution that had none, or None and why. No reason: it is no error of its own."""
+        sub = braces.parsed
+        reasons: list[str] = []
+
+        def log(reason: str) -> None:
+            logger.error(f"${{ {sub.reference} }} in {mdf.path}: {reason}")
+            reasons.append(reason)
+
+        text = self._desugar_one_substitution(sub, mdf, log=log)
+        if text is not None or (braces.doubtful and not reasons):
+            return text, None
+        logger.warning(f"Unresolved substitution ${{ {sub.reference} }} in {mdf.path}")
+        no_filter = sub.attr is not None and self._filter_registry.get(sub.name) is None
+        if no_filter and self._filters_error:
+            # A filters.py that did not load is one error, not one for each of its references.
+            return None, None
+        unknown = (
+            f"no filter is named {sub.name!r}" if no_filter else "no table, plot, equation or variable has this name"
+        )
+        return None, reasons[0] if reasons else unknown
+
+    def _warn_doubtful(self, raw: str, braces: Braces, mdf: MarkDownFile) -> None:
+        body = raw[2:-1]
+        logger.warning(
+            f"{raw} in {self._source_name(mdf.path)}, line {self._source_line(mdf, braces.start)}, is replaced by its "
+            f"value, but could be the start of a formula. Write ${{ {body.strip()} }}, with a space after the brace, "
+            f"for the value, or ${{{{{body}}}}} for the formula."
+        )
 
     def _desugar_one_substitution(self, sub, mdf: MarkDownFile, log: Callable) -> Optional[str]:
         from paradoc.substitution import SubstitutionError, apply_fmtspec
@@ -1370,7 +1555,7 @@ class OneDoc:
             try:
                 return apply_fmtspec(value, sub.fmtspec)
             except SubstitutionError as exc:
-                log(f"{exc} for ${{ {name} }} in {mdf.path}")
+                log(str(exc))
                 return None
 
         return None
@@ -1469,13 +1654,156 @@ class OneDoc:
             logger.error(f"figure-source block {name!r} could not be parsed: {exc}")
             return self._record_block_error("figure-source block", name, exc)
 
-        return preprocess_markdown(md_text, render_block=_render_block, on_error=_on_error)
+        return preprocess_markdown(
+            md_text, render_block=_render_block, on_error=_on_error, origins=self._new_origins(mdf)
+        )
 
     def _record_block_error(self, kind: str, name: str, exc) -> str:
         """Collect a failed block and return the visible placeholder markdown for it."""
         message = str(exc) or type(exc).__name__
-        self.build_errors.append(BlockError(kind, name, message))
+        self._add_build_error(kind, name, message)
         return error_placeholder(kind, name, message)
+
+    def _add_build_error(self, kind: str, name: str, message: str) -> None:
+        """Collect an error of the current build, once however many passes find it."""
+        error = BlockError(kind, name, " ".join(message.split()))
+        if error not in self.build_errors:
+            self.build_errors.append(error)
+
+    def _add_web_error(self, name: str, exc) -> None:
+        if duplicate := re.search(r"pandoc-crossref: Duplicate label: (\S+)", str(exc)):
+            reason = self._describe_duplicate(duplicate[1])
+        else:
+            reason = f"{type(exc).__name__}: {exc}" if isinstance(exc, Exception) else str(exc)
+            reason += "; the log has the details"
+        self._add_build_error("web bundle", name, f"not written: {reason}")
+
+    def _describe_duplicate(self, label: str) -> str:
+        """What is wrong with a label that is there more than once, and where it is if every place is known."""
+        places: list[str] = []
+        count = in_output = 0
+        for mdf in [*self.md_files_main, *self.md_files_app]:
+            in_output += len(find_label(label, mdf.read_built_file()))
+            if found := find_label(label, self._desugared_md_cache[mdf.path]):
+                count += len(found)
+                places.append(f"{self._source_name(mdf.path)}, {self._name_lines(mdf, found)}")
+        # A stored table or plot brings its label only when it is put in, and that of a code block is not found.
+        if count < 2 or count != in_output:
+            how = "more than once"
+        else:
+            how = ("twice" if count == 2 else f"{count} times") + f", in {', and '.join(places)}"
+        return f"the label {label} is given {how}; give one of them another name"
+
+    def _add_missing_image(self, path: str, md_path: str | pathlib.Path) -> None:
+        """Make a build error of an image of the markdown file ``md_path`` that an output does not show.
+
+        ``path`` is a file's, not percent-encoded. One that names no file (``https:``, ``data:``, ``//host``) is
+        not looked up, so it is not missing.
+        """
+        if not path or re.match(r"[a-z][a-z0-9+.-]+:|//", path, re.IGNORECASE):  # `C:` is a drive
+            return
+        if any(e.kind == "reference" and e.name in path for e in self.build_errors):
+            return
+        path = posixpath.normpath(path)  # the outputs differ in whether they keep a leading "./"
+        where = self._source_name(md_path)
+        if path == NO_3D_IMAGE:
+            problem = f"a filter returned a ThreeDView without a picture, shown in {where}; set its image_path"
+        else:
+            problem = (
+                f"shown in {where}, but not found; put the file there, relative to this markdown file, or correct "
+                "the path"
+            )
+        self._add_build_error("image", path, problem)
+
+    def _mark_img_tags(self, texts: list[str]) -> list[str]:
+        """The built texts with a mark on each ``<img>`` tag that the exports make an image of, and a build error
+        of each that has no picture."""
+        self._html_only_pictures.clear()
+        built = []
+        for mdf, text, tags in zip([*self.md_files_main, *self.md_files_app], texts, mark_tags(texts)):
+            for tag in tags.without_src:
+                self._add_build_error(
+                    "image",
+                    tag.text,
+                    f"in {self._img_tag_place(mdf, text, tag)}: the tag has no src, so there is no picture to show; "
+                    "give it one, or mark it as raw HTML with {=html} if only the HTML needs it",
+                )
+            for tag in tags.enclosed:
+                problem = (
+                    f"in {self._img_tag_place(mdf, text, tag)}: the picture is inside raw HTML that only the HTML "
+                    "shows; put it outside of that"
+                )
+                self._html_only_pictures.append((tag.src, problem))
+            built.append(tags.marked)
+        return built
+
+    def _img_tag_place(self, mdf: MarkDownFile, text: str, tag: ImgTag) -> str:
+        """The source file of a tag in the built ``text``, and its line unless the build wrote or dropped some."""
+        name, source = self._source_name(mdf.path), self._pre_desugar_md_cache[mdf.path]
+        in_text, in_source = find_tags(text), find_tags(source)
+        if len(in_text) != len(in_source):
+            in_text, in_source = ([t for t in tags if t.text == tag.text] for tags in (in_text, in_source))
+            if len(in_text) != len(in_source):
+                return name
+        pos = in_source[[t.pos for t in in_text].index(tag.pos)].pos
+        return f"{name}, line {source.count(chr(10), 0, pos) + 1}"
+
+    def _add_html_only_pictures(self, remote: bool = True) -> None:
+        """Make a build error of each picture that only the HTML shows, for an output that lacks it. Without
+        ``remote``, only of those that are files."""
+        for src, problem in self._html_only_pictures:
+            if remote or not re.match(r"[a-z][a-z0-9+.-]+:|//", src, re.IGNORECASE):
+                self._add_build_error("image", src, problem)
+
+    def _source_name(self, md_path: str | pathlib.Path) -> str:
+        return pathlib.Path(md_path).relative_to(self.source_dir).as_posix()
+
+    def _new_origins(self, mdf: MarkDownFile) -> Origins:
+        """For the next step that rewrites the text of ``mdf``."""
+        origins = Origins()
+        self._origins.setdefault(mdf.path, []).append(origins)
+        return origins
+
+    def _source_line(self, mdf: MarkDownFile, pos: int) -> int:
+        """The line of the source file that ``pos`` of the text rewritten so far comes from."""
+        for origins in reversed(self._origins.get(mdf.path, [])):
+            pos = origins.source(pos)
+        return self._pre_desugar_md_cache[mdf.path].count("\n", 0, pos) + 1
+
+    def _name_lines(self, mdf: MarkDownFile, positions: Iterable[int]) -> str:
+        lines = sorted({self._source_line(mdf, pos) for pos in positions})
+        return f"line {lines[0]}" if len(lines) == 1 else f"lines {', '.join(map(str, lines))}"
+
+    def _replace_marks(self, md_str: str, marked: list[_Left], mdf: MarkDownFile) -> str:
+        """``md_str`` with what each mark stands for, and a build error of each reference the reader still sees."""
+        in_text, in_maths = find_marks(md_str)
+        lost: Dict[str, list[_Left]] = {}
+        for number in sorted(in_text | in_maths):
+            left = marked[number]
+            # `{{x}}` in maths is LaTeX. A `${...}` that starts maths is not marked.
+            if left.reason is not None and (number in in_text or left.raw.startswith("$")):
+                lost.setdefault(left.raw, []).append(left)
+        for raw, places in lost.items():
+            where = self._name_lines(mdf, (left.pos for left in places))
+            self._add_build_error(
+                "reference",
+                raw,
+                f"left as written in {self._source_name(mdf.path)}, {where}: {places[0].reason}; "
+                f"{places[0].fix}, or put it in backticks if it is no reference",
+            )
+
+        def written(m: re.Match) -> str:
+            before, number = m.group(1), int(m.group(2))
+            left = marked[number]
+            if left.raw.startswith("{{"):
+                return before + left.raw[2:-2]
+            if left.braces is None or left.braces.fixed_width or number not in in_text:
+                return before + left.raw
+            if left.braces.after_dollar:
+                return as_text(before + left.raw, md_str, m.end())
+            return before + as_text(left.raw, md_str, m.end())
+
+        return re.sub(rf"(\$?){MARK_RE.pattern}", written, md_str)
 
     def _allocate_figure_source_key(self, source_type: str) -> str:
         """Assign a unique key per (source_type, occurrence) within a build."""
@@ -1497,6 +1825,7 @@ class OneDoc:
         the same layout `S3DocStore` expects in object storage.
 
         The document must be prepared: this exports it as `compile()` prepared it.
+        A part that cannot be written is a build error.
         """
         from paradoc.camera.presets import export_presets_json, load_camera_presets
         from paradoc.docstore import write_manifest
@@ -1511,6 +1840,7 @@ class OneDoc:
             write_manifest(bundle_root, doc_id=doc_id, repo_root=self.source_dir)
         except Exception as exc:
             logger.error(f"failed to write manifest.json: {exc}")
+            self._add_web_error("manifest.json", exc)
 
         try:
             paradoc_toml = self.source_dir / "paradoc.toml"
@@ -1518,6 +1848,7 @@ class OneDoc:
             export_presets_json(presets, bundle_root / "assets" / "presets.json")
         except Exception as exc:
             logger.error(f"failed to write presets.json: {exc}")
+            self._add_web_error("assets/presets.json", exc)
 
         try:
             db_src = self.db_manager.db_path
@@ -1526,6 +1857,7 @@ class OneDoc:
                 shutil.copy(db_src, db_dst)
         except Exception as exc:
             logger.error(f"failed to copy paradoc.sqlite into bundle: {exc}")
+            self._add_web_error("paradoc.sqlite", exc)
 
         # REST-servable JSON layout. `include_frontend=False` because
         # the SPA shell is served by the host (paradoc-serve's
@@ -1538,6 +1870,7 @@ class OneDoc:
             )
         except Exception as exc:
             logger.error(f"failed to populate <bundle>/static/: {exc}")
+            self._add_web_error("static", exc)
 
         # Drop the static export's binary mirror of ``assets/`` —
         # ``_export_three_d_assets_for_static`` copies every GLB +
@@ -1558,15 +1891,43 @@ class OneDoc:
         except Exception as exc:
             logger.warning(f"failed to scrub <bundle>/static/assets/: {exc}")
 
+    def _discover_filters(self) -> None:
+        """Register the filters of `[filters] modules`, or else of the filters.py in the doc root and of the one
+        beside the markdown, which wins where both have a filter of one name."""
+        from paradoc.filters import FilterRegistry, discover_filters
+        from paradoc.tasks.config import load_filter_modules, tomllib
+
+        separate = self.source_dir.resolve() != self.doc_root.resolve()
+        self._filters_from = "[filters] modules"
+        try:
+            modules = load_filter_modules(self.doc_root / "paradoc.toml")
+        except tomllib.TOMLDecodeError:
+            if separate:
+                raise
+            modules = []  # the web bundle reads the same file for its camera presets, and reports it
+        if modules:
+            discover_filters(doc_root=self.doc_root, registry=self._filter_registry, explicit_modules=modules)
+            return
+        self._filters_from = "filters.py"
+        folders = [self.doc_root]
+        if separate:
+            folders.append(self.source_dir)
+        found = {}
+        for folder in folders:
+            registry = FilterRegistry()
+            discover_filters(doc_root=folder, registry=registry)
+            found.update({name: registry.get(name) for name in registry.known_names()})
+        for instance in found.values():
+            self._filter_registry.register(instance)
+
     def _discover_filters_once(self) -> None:
         if self._filters_discovered:
             return
-        from paradoc.filters import discover_filters
-
         try:
-            discover_filters(doc_root=self.source_dir, registry=self._filter_registry)
-        except Exception as exc:  # discovery failure should not crash the build
+            self._discover_filters()
+        except Exception as exc:  # the build goes on, and fails at its end
             logger.error(f"filter discovery failed: {exc}")
+            self._filters_error = f"{type(exc).__name__}: {exc}"
         if self.runner is not None:
             try:
                 from paradoc.tasks import bind_filter_handles
@@ -1589,7 +1950,7 @@ class OneDoc:
         try:
             result = self._filter_registry.call_attr(sub.name, sub.attr, sub.kwargs)
         except (KeyError, TypeError) as exc:
-            log(f"Failed to resolve ${{ {sub.reference} }} in {mdf.path}: {exc}")
+            log(str(exc))
             return None
 
         return self._render_view(result, sub, mdf, log)
@@ -1615,7 +1976,7 @@ class OneDoc:
                 fig_id = result.figure_id or f"fig:{sub.name}_{sub.attr}"
                 cap = result.caption
                 return f"![{cap}]({_md_image_path(result.image_path)}){{#{fig_id}}}"
-            log(f"FigureView from ${{ {sub.reference} }} has neither plot_key nor image_path")
+            log("its FigureView has neither plot_key nor image_path")
             return None
 
         if isinstance(result, ThreeDView):
@@ -1624,21 +1985,21 @@ class OneDoc:
             # will pick up once Phase 6 lands.
             fig_id = result.figure_id or f"fig:{sub.name}_{sub.attr}"
             cap = result.caption
-            img_path = _md_image_path(result.image_path) if result.image_path else "MISSING_3D_IMAGE.png"
+            img_path = _md_image_path(result.image_path) if result.image_path else NO_3D_IMAGE
             return f"![{cap}]({img_path}){{#{fig_id} data-3d-key={result.glb_key}}}"
 
         if isinstance(result, ScalarValue):
             try:
                 return apply_fmtspec(result.value, sub.fmtspec)
             except SubstitutionError as exc:
-                log(f"{exc} for ${{ {sub.reference} }} in {mdf.path}")
+                log(str(exc))
                 return None
 
         # Plain scalar return
         try:
             return apply_fmtspec(result, sub.fmtspec)
         except SubstitutionError as exc:
-            log(f"{exc} for ${{ {sub.reference} }} in {mdf.path}")
+            log(str(exc))
             return None
 
     def _warn_legacy_syntax(self, raw_match: str, full_md: str, mdf: MarkDownFile) -> None:

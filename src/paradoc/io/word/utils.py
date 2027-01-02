@@ -1,3 +1,5 @@
+import contextlib
+import errno
 import os
 import pathlib
 from typing import List
@@ -104,6 +106,19 @@ _SETTINGS_AFTER_UPDATE_FIELDS = (
 )  # fmt: skip
 
 
+@contextlib.contextmanager
+def explain_file_in_use(path):
+    """Say in a PermissionError for ``path`` that another program, such as Word, may have the file open."""
+    try:
+        yield
+    except PermissionError as e:
+        message = (
+            "Can't write the document. It is probably open in another program, such as Word: "
+            "close it there and export again"
+        )
+        raise PermissionError(e.errno or errno.EACCES, message, str(path)) from e
+
+
 def request_field_update_on_open(docx_path, request: bool = True) -> None:
     """Set ``w:updateFields`` so Word re-evaluates every field (SEQ, REF, TOC) when it opens the file.
 
@@ -115,13 +130,15 @@ def request_field_update_on_open(docx_path, request: bool = True) -> None:
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
-    doc = Document(str(docx_path))
+    with explain_file_in_use(docx_path):
+        doc = Document(str(docx_path))
     settings = doc.settings.element
     flag = settings.find(qn("w:updateFields"))
     if not request:
         if flag is not None:
             settings.remove(flag)
-            doc.save(str(docx_path))
+            with explain_file_in_use(docx_path):
+                doc.save(str(docx_path))
         return
     if flag is None:
         flag = OxmlElement("w:updateFields")
@@ -133,7 +150,8 @@ def request_field_update_on_open(docx_path, request: bool = True) -> None:
         else:
             successor.addprevious(flag)
     flag.set(qn("w:val"), "true")
-    doc.save(str(docx_path))
+    with explain_file_in_use(docx_path):
+        doc.save(str(docx_path))
 
 
 def delete_paragraph(paragraph):
@@ -227,7 +245,7 @@ def get_from_doc_by_index(index: int, doc: ProxyDocument):
             return block
 
 
-def add_to_composer(source_doc, md_files: List[MarkDownFile]) -> Composer:
+def add_to_composer(source_doc, md_files: List[MarkDownFile], keep_fields=()) -> Composer:
     from docx import Document
 
     composer_doc = Composer(Document(str(source_doc)))
@@ -236,7 +254,7 @@ def add_to_composer(source_doc, md_files: List[MarkDownFile]) -> Composer:
     for i, md in enumerate(md_files):
         doc_in = Document(str(md.new_file))
         doc_in.add_page_break()
-        composer_doc.append(doc_in, renumber=False)
+        composer_doc.append(doc_in, renumber=False, keep_fields=keep_fields)
         logger.info(f"Added {md.new_file}")
     composer_doc.renumber_ids()
     return composer_doc

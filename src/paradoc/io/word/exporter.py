@@ -6,12 +6,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pypandoc
 from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.oxml import serialize_part_xml
+from docx.oxml import parse_xml
+from docx.oxml.ns import qn
 from docx.table import Table as DocxTable
 
 from paradoc.common import MY_DOCX_TMPL, MY_DOCX_TMPL_BLANK, ExportFormats, TableFormat
 from paradoc.config import logger
 from paradoc.document import OneDoc
-from paradoc.io.word.com_api.com_utils import close_word_docs_by_name, docx_update
+from paradoc.io.images import pandoc_log, report_images_not_fetched
+from paradoc.io.img_tags import img_tag_filters
+from paradoc.io.word.com_api.com_utils import docx_update
 
 from .file_references import FileReferences, complete_fields
 from .formatting import fix_headers_after_compose, format_paragraphs_and_headings
@@ -20,6 +26,7 @@ from .pandoc_bookmarks import identifiers_in_markdown, restore_pandoc_bookmark_n
 from .reference_helper import ReferenceHelper
 from .utils import (
     add_to_composer,
+    explain_file_in_use,
     fix_bookmark_ids,
     get_from_doc_by_index,
     iter_block_items,
@@ -29,8 +36,6 @@ from .utils import (
 
 def _is_figure_layout_table(tbl: DocxTable) -> bool:
     """Pandoc lays out some figures as a one-cell table styled ``FigureTable``; that is not data."""
-    from docx.oxml.ns import qn
-
     tbl_pr = tbl._tbl.tblPr
     style = tbl_pr.find(qn("w:tblStyle")) if tbl_pr is not None else None
     return style is not None and style.get(qn("w:val")) == "FigureTable"
@@ -53,6 +58,7 @@ class WordExporter:
         self.app_tmpl = app_tmpl
         self.use_custom_docx_compile = use_custom_docx_compile
         self.enable_word_com_automation = enable_word_com_automation
+        # Without effect, kept for callers that set it: a reference is always known by its label.
         self.use_hyperlink_references = use_hyperlink_references
         self.ref_helper = ReferenceHelper()
 
@@ -70,11 +76,11 @@ class WordExporter:
         logger.info("[WordExporter] Initialized ReferenceHelper for cross-reference management")
 
         # Step 1: Convert individual markdown files to DOCX
-        file_references = self._convert_markdown_files_to_docx(one)
+        self._convert_markdown_files_to_docx(one)
 
         # Step 2: Compose main and appendix documents
-        composer_main = add_to_composer(self.main_tmpl, one.md_files_main)
-        composer_app = add_to_composer(self.app_tmpl, one.md_files_app)
+        composer_main = add_to_composer(self.main_tmpl, one.md_files_main, self.document_properties)
+        composer_app = add_to_composer(self.app_tmpl, one.md_files_app, self.document_properties)
 
         # Step 3: Extract and format all caption elements (tables, figures, equations)
         # This replaces the previous approach of calling format_tables/format_figures twice
@@ -84,12 +90,18 @@ class WordExporter:
         format_paragraphs_and_headings(composer_app.doc, one.appendix_heading_map, style_doc=composer_main.doc)
 
         # Step 5: Merge documents
+        # The merge turns fields on properties of the appendix template alone into plain text: look first. They
+        # are filled in at the end, as the formatting treats a paragraph with text unlike an empty one.
+        fields_left_alone = self._fill_property_fields(composer_app.doc, dry_run=True)
+        fields_left_alone = [field for field in fields_left_alone if field[-1] == "body"]  # the rest isn't merged
         composer_main.doc.add_page_break()
-        composer_main.append(composer_app.doc)
+        composer_main.append(composer_app.doc, keep_fields=self.document_properties)
         logger.info("[WordExporter] Merged main document and appendix")
 
         # Step 6: Update display numbers and convert cross-references
-        self._update_and_convert_references(composer_main.doc, file_references)
+        self._update_and_convert_references(composer_main.doc)
+
+        report_images_not_fetched(one)
 
         # Step 7: Format all paragraphs
         format_paragraphs_and_headings(composer_main.doc, one.paragraph_style_map)
@@ -99,7 +111,11 @@ class WordExporter:
         fix_bookmark_ids(composer_main.doc)
         complete_fields(composer_main.doc, self.ref_helper)
 
-        # Step 9: Save and optionally update with COM automation
+        # Step 9: Show the document properties: the fields' text, before Word updates them
+        fields_left_alone += self._fill_property_fields(composer_main.doc)
+        self._report_fields_left_alone(fields_left_alone)
+
+        # Step 10: Save and optionally update with COM automation
         self._save_document(composer_main, output_name, dest_file, check_open_docs)
 
     def _convert_markdown_files_to_docx(self, one_doc):
@@ -107,9 +123,6 @@ class WordExporter:
 
         Args:
             one_doc: The OneDoc instance containing markdown files
-
-        Returns:
-            The references between the files, which are placeholders in the converted files
         """
         logger.info("[WordExporter] Converting markdown files to DOCX")
 
@@ -128,10 +141,11 @@ class WordExporter:
                     "+RTS",
                     "-K64m",
                     "-RTS",
+                    f"--log={pandoc_log(mdf)}",
                     resource_paths,
                     f"--metadata-file={one_doc.metadata_file}",
                 ],
-                filters=filters,
+                filters=[*img_tag_filters(mdf.read_built_file()), *filters],
                 sandbox=False,
             )
             # pandoc >= 3.12 hashes ids like "eq:basic" into bookmark names; the steps below
@@ -146,7 +160,6 @@ class WordExporter:
                 list(pool.map(convert, files, chains, [references.labels] * len(files)))
 
         logger.info(f"[WordExporter] Converted {len(files)} markdown files")
-        return references
 
     def _extract_and_format_captions(self, main_doc, app_doc):
         """Extract and format all caption elements (tables, figures, equations) from both documents.
@@ -261,12 +274,11 @@ class WordExporter:
             f"{len(main_equations) + len(app_equations)} equations"
         )
 
-    def _update_and_convert_references(self, document, file_references: FileReferences):
+    def _update_and_convert_references(self, document):
         """Update display numbers and convert cross-references to REF fields.
 
         Args:
             document: The merged Word document
-            file_references: The references between the files, whose placeholders stay as they are
         """
         logger.info("[WordExporter] Updating display numbers in ReferenceHelper")
 
@@ -274,31 +286,41 @@ class WordExporter:
 
         ref_helper.update_display_numbers()
 
-        # Convert references using the configured method
-        if self.use_hyperlink_references:
-            # New method: Extract hyperlink references and convert them
-            logger.info("[WordExporter] Converting hyperlink-based cross-references to REF fields")
-            hyperlink_refs = ref_helper.extract_hyperlink_references(document)
-            logger.info(f"[WordExporter] Found {len(hyperlink_refs)} hyperlink references")
+        footnote_part = next((r.target_part for r in document.part.rels.values() if r.reltype == RT.FOOTNOTES), None)
+        footnotes = None if footnote_part is None else parse_xml(footnote_part.blob)
+        # The conversion changes links and marks only, and may leave neither a field nor a mark: look before it.
+        has_references = footnotes is not None and any(
+            True for _ in footnotes.iter(qn("w:hyperlink"), qn("w:instrText"))
+        )
 
-            if len(hyperlink_refs) == 0 and file_references.placed and file_references.links:
-                # Every reference became a placeholder: "Figure 1" in the text is the author's own.
-                logger.info("[WordExporter] All references are fields already")
-            elif len(hyperlink_refs) == 0:
-                # Fallback: No hyperlinks found (pandoc-crossref may have already evaluated references)
-                # Use pattern-based conversion instead
-                logger.warning("[WordExporter] No hyperlinks found - falling back to pattern-based conversion")
-                logger.info("[WordExporter] Converting text references to REF fields using pattern matching")
-                ref_helper.convert_all_references(document)
-            else:
-                ref_helper.convert_hyperlink_references(hyperlink_refs)
-        else:
-            # Old method: Use pattern-based conversion
-            logger.info("[WordExporter] Converting text references to REF fields using pattern matching")
-            ref_helper.convert_all_references(document)
+        # A reference is known by the label in its link. Text that only looks like one is the author's.
+        references = ref_helper.extract_hyperlink_references(document, footnotes, number_fields=True)
+        ref_helper.convert_hyperlink_references(references)
+
+        if has_references:
+            footnote_part._blob = serialize_part_xml(footnotes)
 
         # Print registry for debugging
         ref_helper.print_registry()
+
+    def _fill_property_fields(self, doc, dry_run=False):
+        """Show the document properties in the document's fields, and return the fields that were left alone."""
+        if not self.document_properties:
+            return []
+        from paradoc.io.word.compose.properties import CustomProperties
+
+        return CustomProperties(doc).fill_fields(self.document_properties, dry_run)
+
+    @staticmethod
+    def _report_fields_left_alone(fields):
+        """One warning for each name and reason, with the places. ``fields``: ``(name, reason, place)`` each."""
+        found = {}
+        for name, reason, place in fields:
+            _, places = found.setdefault((name.lower(), reason), (name, set()))
+            places.add(place)
+        for (_, reason), (name, places) in found.items():
+            where = ", ".join(place for place in ("header", "footer", "body") if place in places)
+            logger.warning(f"[WordExporter] DOCPROPERTY field '{name}' ({where}) keeps its text: {reason}")
 
     def _save_document(self, composer, output_name, dest_file, check_open_docs):
         """Save the document and optionally update with COM automation.
@@ -307,21 +329,15 @@ class WordExporter:
             composer: The Composer instance with the final document
             output_name: Name of the output file
             dest_file: Destination file path
-            check_open_docs: Whether to check and close open Word documents
+            check_open_docs: Has no effect: documents open in the user's Word are left alone
         """
-        logger.info("Close Existing Word documents")
-        if check_open_docs and self.enable_word_com_automation:
-            close_word_docs_by_name([output_name, f"{output_name}.docx"])
-
         if self.document_properties:
             from paradoc.io.word.compose.properties import CustomProperties
 
-            props = CustomProperties(composer.doc)
-            props.set_properties(self.document_properties)
-            for name, value in self.document_properties.items():
-                props.update(name, value)  # the fields' text, before Word updates them
+            CustomProperties(composer.doc).set_properties(self.document_properties)
         print(f'Saving Composed Document to "{dest_file}"')
-        composer.save(dest_file)
+        with explain_file_in_use(dest_file):
+            composer.save(dest_file)
 
         # Only attempt Word COM automation if explicitly enabled
         # This is disabled by default to avoid fatal COM errors in test/CI environments
@@ -427,5 +443,5 @@ class WordExporter:
                 f"--metadata-file={one.metadata_file}",
                 # f"--reference-doc={MY_DOCX_TMPL}",
             ],
-            filters=["pandoc-crossref"],
+            filters=[*img_tag_filters(combined_str), "pandoc-crossref"],
         )

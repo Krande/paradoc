@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import pathlib
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -72,7 +73,7 @@ class Folder:
 
 
 class Objects:
-    """Documents in an object store. Counts the requests, and calls the hooks a test sets."""
+    """Documents in an object store. Counts the requests for the database, and calls the hooks a test sets."""
 
     KEY = f"shared/{DOC}/paradoc.sqlite"
 
@@ -103,13 +104,12 @@ class Objects:
         return meta
 
     def get(self, key):
+        if key != self.KEY:
+            return self.memory.get(key)
         self.gets += 1
         got = self.memory.get(key)
         self.after_get()
-        return _Got(self._meta(got.meta), got.bytes())
-
-    def get_range(self, key, **kwargs):
-        return self.memory.get_range(key, **kwargs)
+        return _Got(self._meta(got.meta), got)
 
     def add_file(self, rel: str, data: bytes) -> None:
         self.memory.put(f"shared/{DOC}/{rel}", data)
@@ -125,12 +125,9 @@ class Objects:
 
 
 class _Got:
-    def __init__(self, meta, data):
+    def __init__(self, meta, got):
         self.meta = meta
-        self._data = data
-
-    def bytes(self):
-        return self._data
+        self.stream = got.stream
 
 
 @pytest.fixture
@@ -596,6 +593,63 @@ def test_uploads_with_a_claim_and_deletes_at_once_do_not_wait_for_each_other(
     own(0)
     assert text(steady_readers) == "v1"
     assert sorted(p.name for p in folder.bundle.iterdir()) == [UPLOAD_CLAIM_FILE, "paradoc.sqlite"]
+
+
+@pytest.fixture
+def claimed(folder, database):
+    """A store with a document of two files and the claim of its upload."""
+    folder.replace(database("one"))
+    (folder.bundle / "static").mkdir()
+    (folder.bundle / "static" / "a.txt").write_text("a")
+    (folder.bundle / UPLOAD_CLAIM_FILE).write_text("{}")
+    return folder.open()
+
+
+@pytest.fixture
+def refused_claim(monkeypatch):
+    """Refuse to remove the claim file so many times, as Windows does while a request reads it."""
+    from paradoc.docstore import local
+
+    def _refuse(times, meanwhile=lambda: None):
+        refusals = []
+        unlink = os.unlink
+
+        def refusing(path, *args, **kwargs):
+            # `rmtree` gives the name in an open folder on Linux, and the whole path on Windows.
+            if os.path.basename(os.fspath(path)) == UPLOAD_CLAIM_FILE and len(refusals) < times:
+                refusals.append(path)
+                meanwhile()
+                raise PermissionError(13, "Access is denied", os.fspath(path))
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", refusing)
+        monkeypatch.setattr(local.time, "sleep", lambda seconds: None)
+        return refusals
+
+    return _refuse
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_delete_goes_on_when_the_claim_is_refused_for_a_moment(claimed, folder, refused_claim, times):
+    refusals = refused_claim(times)
+    assert claimed.delete_doc(DOC) == 2
+    assert len(refusals) == times
+    assert not folder.bundle.exists()
+
+
+def test_a_delete_is_done_when_another_process_removes_the_refused_folder(claimed, folder, refused_claim):
+    refusals = refused_claim(1, meanwhile=lambda: shutil.rmtree(folder.bundle))
+    assert claimed.delete_doc(DOC) == 2
+    assert len(refusals) == 1
+    assert not folder.bundle.exists()
+
+
+def test_a_delete_fails_when_the_claim_stays_refused(claimed, folder, refused_claim):
+    refusals = refused_claim(1000)
+    with pytest.raises(PermissionError):
+        claimed.delete_doc(DOC)
+    assert 1 < len(refusals) < 1000
+    assert (folder.bundle / UPLOAD_CLAIM_FILE).exists()
 
 
 def test_an_upload_waits_for_a_read_and_holds_back_only_its_document(windows_rule, folder, database, held_read):
