@@ -103,8 +103,21 @@ if not success:
     print(f"Failed: {message}")
 ```
 
+## A Word That Is Already Open
+
+paradoc always starts a Word instance of its own and quits only that one. A Word you have open keeps its
+windows, settings and documents. This also holds for the field update after a DOCX export.
+
+- An export can't replace a document that is open in Word. It stops with a `PermissionError` that names the
+  file: close the document and export again.
+- When the field update fails, the reason is in the log and the document is kept; Word then offers to update
+  the fields when the document is opened.
+- When the field update takes too long it is given up. The hidden Word it started may then still run, and the
+  log says so.
+
 ## Implementation Details
 
+- Word is started with `DispatchEx`: `Dispatch` and `EnsureDispatch` would connect to a running Word
 - Uses Python's `multiprocessing` with `spawn` context for clean separation
 - Operations are serialized and deserialized using dataclasses
 - CaptionReference objects are preserved across process boundaries

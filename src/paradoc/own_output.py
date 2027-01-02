@@ -85,7 +85,9 @@ class OwnOutput:
         """Whether the file or folder is output, or lies in a folder that is."""
         path = pathlib.Path(path)
         # A link to a file is judged by where it is: it can be a file of the document that shows a result.
-        place = path.resolve() if path.is_dir() else _place(path)
+        # Asked of os.path, not of Path: on Windows a folder that is just being deleted refuses every look, and
+        # Path.is_dir() raises that. It counts as not there.
+        place = path.resolve() if os.path.isdir(path) else _place(path)
         if self._is_file(place):
             return True
         for folder in (place, *place.parents):
@@ -138,4 +140,4 @@ def _place(path: pathlib.Path) -> pathlib.Path:
 def _is_left_build(folder: pathlib.Path) -> bool:
     if folder.name not in ("_build", "_dist"):
         return False
-    return (folder.parent / MARKER).is_file() or (folder.parent / PLOT_CACHE).is_dir()
+    return os.path.isfile(folder.parent / MARKER) or os.path.isdir(folder.parent / PLOT_CACHE)
