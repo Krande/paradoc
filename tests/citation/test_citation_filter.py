@@ -916,7 +916,8 @@ def test_mixed_group_fallback_preserves_rich_inline_ast_nodes():
     assert len(cites_math) == 1
     assert _find_nodes(cites_math[0]["c"][1], "Math") == [{"t": "Math", "c": [{"t": "InlineMath"}, "E=mc^2"]}]
     html_math = _norm_ws(pypandoc.convert_text(json.dumps(out_math), "html", format="json"))
-    assert 'class="math inline"' in html_math
+    assert 'class="math inline"' in html_math or ("<math " in html_math and 'display="inline"' in html_math)
+    assert "$E=mc^2$" not in html_math
     assert 'href="https://shelf.example.test/items/alpha"' in html_math
 
     # Link in suffix
