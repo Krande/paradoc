@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import mimetypes
-import os
 import pathlib
 import re
 import shutil
@@ -12,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Tuple
 
 import pypandoc
 
-from paradoc.citation import FILTER_PATH as SHELF_CITATION_FILTER
+from paradoc.citation import citation_args, citation_filters
 from paradoc.config import logger
 from paradoc.docstore.static_plots import (
     PLOT_DIR,
@@ -28,35 +26,6 @@ from paradoc.utils import ImageNames, path_inside
 
 if TYPE_CHECKING:
     from paradoc import OneDoc
-
-
-@contextlib.contextmanager
-def _shelf_citation_env(one: "OneDoc"):
-    """Set env vars consumed by the shelf-citation pandoc filter.
-
-    Mirrors HTMLExporter's helper — kept inline rather than shared so
-    the two exporters' contracts stay independent.
-    """
-    keys = ("PARADOC_BIBLIOGRAPHY", "PARADOC_SHELF_BASE_URL")
-    prior = {k: os.environ.get(k) for k in keys}
-    bib = getattr(one, "bibliography_file", None)
-    if bib is not None:
-        os.environ["PARADOC_BIBLIOGRAPHY"] = str(bib)
-    else:
-        os.environ.pop("PARADOC_BIBLIOGRAPHY", None)
-    shelf_url = getattr(one, "shelf_base_url", "")
-    if shelf_url:
-        os.environ["PARADOC_SHELF_BASE_URL"] = shelf_url
-    else:
-        os.environ.pop("PARADOC_SHELF_BASE_URL", None)
-    try:
-        yield
-    finally:
-        for k, v in prior.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 def _reset_kaleido_scope():
@@ -255,27 +224,29 @@ class ASTExporter:
 
         combined_str, text_format = join_with_own_names([md_file.read_built_file() for md_file in md_files], join)
 
-        with _shelf_citation_env(one):
-            ast_json = pypandoc.convert_text(
-                combined_str,
-                to="json",
-                format=text_format,
-                extra_args=[
-                    "-M2GB",
-                    "+RTS",
-                    "-K64m",
-                    "-RTS",
-                    f"--metadata-file={one.metadata_file}",
-                    *crossref_args(one.chapter_numbering),
-                ],
-                # Shelf citation filter appended after pandoc-crossref;
-                # it's a no-op when bibliography_file is unset.
-                filters=[
-                    *img_tag_filters(combined_str),
-                    *crossref_filters(one.chapter_numbering),
-                    str(SHELF_CITATION_FILTER),
-                ],
-            )
+        bib = getattr(one, "bibliography_file", None)
+        shelf_url = getattr(one, "shelf_base_url", "")
+        ast_json = pypandoc.convert_text(
+            combined_str,
+            to="json",
+            format=text_format,
+            extra_args=[
+                "-M2GB",
+                "+RTS",
+                "-K64m",
+                "-RTS",
+                f"--metadata-file={one.metadata_file}",
+                *crossref_args(one.chapter_numbering),
+                *citation_args(bib, shelf_url),
+            ],
+            # Shelf citation filter appended after pandoc-crossref;
+            # omitted when bibliography_file is unset.
+            filters=[
+                *img_tag_filters(combined_str),
+                *crossref_filters(one.chapter_numbering),
+                *citation_filters(bib),
+            ],
+        )
         one._add_html_only_pictures(remote=False)  # the files of those are not in the bundle
         try:
             ast = json.loads(ast_json)

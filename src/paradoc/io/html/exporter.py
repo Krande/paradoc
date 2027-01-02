@@ -1,6 +1,4 @@
-import contextlib
 import html
-import os
 import pathlib
 import re
 import shutil
@@ -9,7 +7,7 @@ import urllib.parse
 import pypandoc
 
 from paradoc import OneDoc
-from paradoc.citation import FILTER_PATH as SHELF_CITATION_FILTER
+from paradoc.citation import citation_args, citation_filters
 from paradoc.io.images import FILE_COMMENT, ImageFinder, join_files_with_own_names
 from paradoc.io.img_tags import img_tag_filters
 from paradoc.numbering import crossref_args, crossref_filters
@@ -50,35 +48,6 @@ def appendix_start_text(one: OneDoc) -> str:
     return ""
 
 
-@contextlib.contextmanager
-def _shelf_citation_env(one: OneDoc):
-    """Set the env vars the shelf-citation pandoc filter consumes.
-
-    pypandoc inherits the parent env when it spawns pandoc, which in
-    turn inherits when it spawns the `--filter` subprocess. We restore
-    the original env on exit so a long-running process (test runner,
-    notebook) doesn't accumulate stale state.
-    """
-    keys = ("PARADOC_BIBLIOGRAPHY", "PARADOC_SHELF_BASE_URL")
-    prior = {k: os.environ.get(k) for k in keys}
-    if one.bibliography_file is not None:
-        os.environ["PARADOC_BIBLIOGRAPHY"] = str(one.bibliography_file)
-    else:
-        os.environ.pop("PARADOC_BIBLIOGRAPHY", None)
-    if one.shelf_base_url:
-        os.environ["PARADOC_SHELF_BASE_URL"] = one.shelf_base_url
-    else:
-        os.environ.pop("PARADOC_SHELF_BASE_URL", None)
-    try:
-        yield
-    finally:
-        for k, v in prior.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
 THIS_DIR = pathlib.Path(__file__).parent
 
 
@@ -102,24 +71,24 @@ class HTMLExporter:
             "-RTS",
             f"--metadata-file={one.metadata_file}",
             *crossref_args(one.chapter_numbering),
+            *citation_args(one.bibliography_file, one.shelf_base_url),
             *extra_pandoc_args,
         ]
         # Shelf citation filter is appended after pandoc-crossref so
         # cross-references are already resolved by the time we walk
-        # Cite nodes. The filter no-ops when its env vars are unset.
+        # Cite nodes. Omitted when no bibliography is configured.
         filters = [
             *img_tag_filters(combined_str),
             *crossref_filters(one.chapter_numbering),
-            str(SHELF_CITATION_FILTER),
+            *citation_filters(one.bibliography_file),
         ]
-        with _shelf_citation_env(one):
-            html_str = pypandoc.convert_text(
-                combined_str,
-                one.FORMATS.HTML,
-                format=text_format,
-                extra_args=extra_args,
-                filters=filters,
-            )
+        html_str = pypandoc.convert_text(
+            combined_str,
+            one.FORMATS.HTML,
+            format=text_format,
+            extra_args=extra_args,
+            filters=filters,
+        )
         return self._place_images(html_str, pathlib.Path(dest_dir or one.dist_dir))
 
     def _place_images(self, body: str, dest_dir: pathlib.Path) -> str:
