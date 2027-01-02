@@ -296,6 +296,7 @@ def test_load_bibliography_valid_empty_cases(tmp_path):
     assert citation_filter._load_bibliography("") == {}
     assert citation_filter._load_bibliography(str(tmp_path / "does_not_exist.yaml")) == {}
 
+    pytest.importorskip("yaml")
     for name, text in [
         ("empty.yaml", ""),
         ("comments.yaml", "# only comments\n\n"),
@@ -320,6 +321,7 @@ def test_load_bibliography_valid_empty_cases(tmp_path):
     ],
 )
 def test_malformed_bibliography_yaml_fails_cleanly(tmp_path, filename, content, expected_fragment):
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / filename, content)
 
     with pytest.raises(Exception) as exc_info:
@@ -335,6 +337,7 @@ def test_malformed_bibliography_yaml_fails_cleanly(tmp_path, filename, content, 
 
 
 def test_unreadable_bibliography_fails_cleanly(tmp_path):
+    pytest.importorskip("yaml")
     # Invalid UTF-8 bytes
     bad_utf8 = tmp_path / "bad_utf8.yaml"
     bad_utf8.write_bytes(b"\xff\xfe\x00\x80")
@@ -376,6 +379,7 @@ def test_missing_pyyaml_fails_when_bibliography_exists(tmp_path, monkeypatch):
 
 
 def test_malformed_bibliography_fails_html_and_ast_export(tmp_path):
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "broken.yaml", "references: [unclosed\n")
     one = _make_doc(
         tmp_path,
@@ -400,7 +404,6 @@ def test_malformed_bibliography_fails_html_and_ast_export(tmp_path):
 
 
 def test_unset_shelf_base_url_fails_for_cited_placeholder_entry(tmp_path):
-    bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     ast = _md_to_ast("See [@alpha].")
 
     with pytest.raises(Exception) as exc_info:
@@ -409,6 +412,8 @@ def test_unset_shelf_base_url_fails_for_cited_placeholder_entry(tmp_path):
     assert "alpha" in msg
     assert "shelf_base_url" in msg
 
+    pytest.importorskip("yaml")
+    bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     proc = _run_filter_cli(ast, env={"PARADOC_BIBLIOGRAPHY": str(bib)})
     assert proc.returncode == 2
     assert "alpha" in proc.stderr
@@ -425,6 +430,7 @@ def test_unset_shelf_base_url_fails_inside_grouped_citation():
 
 
 def test_unset_shelf_base_url_allows_absolute_url_and_uncited_placeholder(tmp_path):
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     # SAMPLE_BIB_YAML has alpha/beta with {shelf_base_url}, but only gamma (absolute URL) is cited.
     one = _make_doc(
@@ -485,6 +491,7 @@ def test_citation_helpers_contract(tmp_path):
 
 
 def test_filter_reads_meta_variants_and_strips_internal_keys(tmp_path):
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
 
     # MetaString
@@ -540,6 +547,7 @@ def test_filter_reads_meta_variants_and_strips_internal_keys(tmp_path):
 
 
 def test_standalone_cli_env_var_fallback(tmp_path):
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     ast = _md_to_ast("See [@alpha; @beta, p. 9].")
     proc = _run_filter_cli(
@@ -581,6 +589,7 @@ def test_exporters_do_not_mutate_env_or_leak_meta_or_ambient_vars(tmp_path, monk
 
     # 2. Export with explicit bibliography_file and empty shelf_base_url="" must NOT
     #    pick up ambient PARADOC_SHELF_BASE_URL (must fail for placeholder citation).
+    pytest.importorskip("yaml")
     one_empty_url = _make_doc(
         tmp_path,
         "doc_empty_url",
@@ -630,6 +639,7 @@ def test_exporters_do_not_mutate_os_environ_during_pandoc_call(tmp_path, monkeyp
     assert not hasattr(html_mod, "_shelf_citation_env")
     assert not hasattr(ast_mod, "_shelf_citation_env")
 
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     monkeypatch.setenv("PARADOC_BIBLIOGRAPHY", "sentinel-bib")
     monkeypatch.setenv("PARADOC_SHELF_BASE_URL", "sentinel-url")
@@ -658,6 +668,7 @@ def test_exporters_do_not_mutate_os_environ_during_pandoc_call(tmp_path, monkeyp
 
 
 def test_standalone_pandoc_html_does_not_leak_internal_meta_keys(tmp_path):
+    pytest.importorskip("yaml")
     from paradoc.citation import citation_args, citation_filters
 
     for name, content in [("full.yaml", SAMPLE_BIB_YAML), ("empty.yaml", "references: []\n")]:
@@ -674,6 +685,7 @@ def test_standalone_pandoc_html_does_not_leak_internal_meta_keys(tmp_path):
 
 
 def test_onedoc_compile_html_end_to_end(tmp_path):
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     root = tmp_path / "compile_ok"
     (root / "00-main").mkdir(parents=True)
@@ -721,6 +733,7 @@ def test_onedoc_compile_html_end_to_end(tmp_path):
 
 
 def test_concurrent_exports_are_isolated(tmp_path):
+    pytest.importorskip("yaml")
     bib_a = _write_bib(
         tmp_path / "bib_a.yaml",
         'references:\n  - id: item\n    title: Doc A\n    URL: "{shelf_base_url}/a"\n',
@@ -876,6 +889,7 @@ def test_resolved_citations_preserve_prefixes_unit_and_exporters(tmp_path):
     assert replaced[2]["t"] == "Link"
 
     # End-to-end HTMLExporter and ASTExporter.
+    pytest.importorskip("yaml")
     bib = _write_bib(tmp_path / "refs.yaml", SAMPLE_BIB_YAML)
     one = _make_doc(
         tmp_path,
