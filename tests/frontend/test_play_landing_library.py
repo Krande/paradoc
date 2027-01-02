@@ -8,13 +8,11 @@
 
 from __future__ import annotations
 
-import socket
-import threading
-import time
-
 import pytest
 
 from paradoc.docstore import LocalDocStore, write_manifest
+
+from .servers import uvicorn_server
 
 ME = "11111111-2222-3333-4444-555555555555"
 PROJECT = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -24,14 +22,6 @@ DOCS = {
     f"users/{ME}": ["draft-notes"],
     f"projects/{PROJECT}": ["quay-foundation-loads", "beam-strength-check"],
 }
-
-
-def _free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 def _write_store(root):
@@ -59,7 +49,7 @@ def _write_store(root):
 @pytest.fixture
 def library_site(tmp_path, monkeypatch):
     pytest.importorskip("fastapi")
-    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("uvicorn")
 
     from paradoc import OneDoc
     from paradoc.frontend.frontend_handler import FrontendHandler
@@ -110,21 +100,8 @@ def library_site(tmp_path, monkeypatch):
     assert fh.ensure_frontend_extracted()
     app = create_app(doc_store=LocalDocStore(root), static_dir=fh.resources_dir)
     app.dependency_overrides[auth_module.current_user] = lambda: user
-    server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=_free_port(), log_level="warning", access_log=False)
-    )
-    thread = threading.Thread(target=server.run, daemon=True, name="library-serve")
-    thread.start()
-    deadline = time.time() + 10
-    while not getattr(server, "started", False):
-        if time.time() > deadline:
-            pytest.fail("paradoc-serve did not start")
-        time.sleep(0.05)
-    try:
-        yield f"http://127.0.0.1:{server.config.port}", root
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
+    with uvicorn_server(app) as base:
+        yield base, root
 
 
 def test_landing_search_and_recents(page, library_site):

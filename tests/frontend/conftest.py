@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
+from .servers import stop_server
+
 
 @pytest.fixture(scope="session", autouse=True)
 def ensure_playwright_installed():
@@ -169,6 +171,7 @@ def ws_server():
     import logging
     import threading
 
+    from paradoc.frontend import ws_server as ws
     from paradoc.frontend.ws_server import ping_ws_server, run_server
 
     logger = logging.getLogger("paradoc.ws_server")
@@ -187,28 +190,29 @@ def ws_server():
     server_thread = threading.Thread(
         target=run_server,
         args=(host, port),
-        daemon=True,  # Daemon thread will be killed when main thread exits
+        daemon=True,
         name="WebSocketServerThread",
     )
     server_thread.start()
 
-    # Wait for the server to become responsive
-    max_wait = 10.0  # seconds
-    start_time = time.time()
-    server_ready = False
+    try:
+        # Wait for the server to become responsive
+        max_wait = 10.0  # seconds
+        start_time = time.time()
+        server_ready = False
 
-    while time.time() - start_time < max_wait:
-        if ping_ws_server(host=host, port=port, timeout=1.0):
-            server_ready = True
-            logger.info(f"Test fixture: WebSocket server is ready on {host}:{port}")
-            break
-        time.sleep(0.2)
+        while time.time() - start_time < max_wait:
+            if ping_ws_server(host=host, port=port, timeout=1.0):
+                server_ready = True
+                logger.info(f"Test fixture: WebSocket server is ready on {host}:{port}")
+                break
+            time.sleep(0.2)
 
-    if not server_ready:
-        pytest.fail(f"Failed to start WebSocket server on {host}:{port} after {max_wait}s")
+        if not server_ready:
+            pytest.fail(f"Failed to start WebSocket server on {host}:{port} after {max_wait}s")
 
-    yield {"host": host, "port": port}
-
-    # Note: We don't explicitly shut down the server as it's a daemon thread
-    # and will be cleaned up when the test process exits
-    logger.info("Test fixture: WebSocket server session completed")
+        yield {"host": host, "port": port}
+    finally:
+        # What a "shutdown" message sets too, without needing a connection.
+        stop_server(server_thread, lambda: setattr(ws, "SHUTDOWN_REQUESTED", True), "The WebSocket server")
+        ws.SHUTDOWN_REQUESTED = False

@@ -5,12 +5,12 @@ from __future__ import annotations
 import functools
 import http.server
 import shutil
-import threading
-import time
 
 import pytest
 
 from paradoc import OneDoc
+
+from .servers import http_server, uvicorn_server
 
 Image = pytest.importorskip("PIL.Image")
 
@@ -57,16 +57,14 @@ def one(tmp_path):
 def static_site(one, tmp_path):
     assert one.export_static(tmp_path / "site")
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path / "site"))
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as httpd:
-        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
-        httpd.shutdown()
+    with http_server(http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)) as base:
+        yield f"{base}/index.html"
 
 
 @pytest.fixture
 def served_site(one, tmp_path):
     pytest.importorskip("fastapi")
-    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("uvicorn")
     from paradoc.docstore import LocalDocStore
     from paradoc.frontend.frontend_handler import FrontendHandler
     from paradoc.serve.app import create_app
@@ -76,16 +74,8 @@ def served_site(one, tmp_path):
     assert handler.ensure_frontend_extracted()
     shutil.copytree(tmp_path / "work" / "_build", tmp_path / "store" / "shared" / "Doc")
     app = create_app(doc_store=LocalDocStore(tmp_path / "store"), static_dir=handler.resources_dir)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.time() + 10
-    while not server.started:
-        assert time.time() < deadline, "the server did not start"
-        time.sleep(0.05)
-    yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/?doc=Doc"
-    server.should_exit = True
-    thread.join(timeout=5)
+    with uvicorn_server(app) as base:
+        yield f"{base}/?doc=Doc"
 
 
 @pytest.mark.parametrize("page_view", ["1", "0"], ids=["page-view", "scroll-view"])

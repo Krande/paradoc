@@ -2,15 +2,17 @@
 
 import json
 import re
+from contextlib import ExitStack
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
 
 import pandas as pd
 import pytest
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_plot_data
+
+from .servers import http_server
 
 Image = pytest.importorskip("PIL.Image")
 
@@ -29,7 +31,6 @@ def open_site(tmp_path, monkeypatch, page):
             Image.new("RGB", (400, 200), "blue").save(path)
 
     monkeypatch.setattr("plotly.io.write_images", write_images)
-    servers = []
 
     def _open(text):
         main = tmp_path / "doc" / "00-main"
@@ -41,17 +42,14 @@ def open_site(tmp_path, monkeypatch, page):
             one.db_manager.add_plot(dataframe_to_plot_data(key=key, df=df, plot_type="line", caption=f"Plot {key}"))
         site = tmp_path / "site"
         assert one.export_static(site)
-        servers.append(ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(site))))
-        Thread(target=servers[0].serve_forever, daemon=True).start()
-        page.goto(f"http://127.0.0.1:{servers[0].server_port}/index.html")
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(site)))
+        page.goto(f"{servers.enter_context(http_server(httpd))}/index.html")
         page.locator("[data-search-root] h1").first.wait_for(timeout=30000)
         index = json.loads((site / "plots_index.json").read_text(encoding="utf-8"))
         return {entry["file"].rsplit("/", 1)[-1]: key for key, entry in index.items()}
 
-    yield _open
-    for server in servers:
-        server.shutdown()
-        server.server_close()
+    with ExitStack() as servers:
+        yield _open
 
 
 @pytest.mark.parametrize(
