@@ -9,8 +9,6 @@ from __future__ import annotations
 import http.server
 import re
 import socketserver
-import threading
-from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
@@ -19,6 +17,8 @@ from playwright.sync_api import expect
 
 from paradoc import OneDoc
 from paradoc.db import dataframe_to_table_data
+
+from .servers import http_server
 
 FILLER = "Filler paragraph with enough words in it to wrap across a line or two of the page.\n\n" * 30
 
@@ -30,7 +30,6 @@ def _write(test_dir: Path, text: str) -> Path:
     return test_dir
 
 
-@contextmanager
 def _serve(directory: Path):
     class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -41,14 +40,7 @@ def _serve(directory: Path):
 
     httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _QuietHandler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=2.0)
+    return http_server(httpd)
 
 
 @pytest.fixture

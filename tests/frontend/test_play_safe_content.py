@@ -13,14 +13,15 @@ import json
 import re
 import shutil
 import struct
-import threading
-import time
+from contextlib import ExitStack
 
 import pytest
 from playwright.sync_api import expect
 
 from paradoc import OneDoc
 from paradoc.db import PlotData, TableData, ThreeDData, dataframe_to_table_data
+
+from .servers import http_server, uvicorn_server
 
 Image = pytest.importorskip("PIL.Image")
 pd = pytest.importorskip("pandas")
@@ -141,19 +142,16 @@ def write_doc(tmp_path):
 @pytest.fixture
 def start(tmp_path):
     """Serve a document one way or the other; returns the reader's address."""
-    stop = []
 
     def _static(one: OneDoc) -> str:
         assert one.export_static(tmp_path / "site")
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(tmp_path / "site"))
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-        stop.append(httpd.shutdown)
-        return f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
+        return f"{servers.enter_context(http_server(httpd))}/index.html"
 
     def _served(one: OneDoc) -> str:
         pytest.importorskip("fastapi")
-        uvicorn = pytest.importorskip("uvicorn")
+        pytest.importorskip("uvicorn")
         from paradoc.docstore import LocalDocStore
         from paradoc.frontend.frontend_handler import FrontendHandler
         from paradoc.serve.app import create_app
@@ -163,19 +161,10 @@ def start(tmp_path):
         assert handler.ensure_frontend_extracted()
         shutil.copytree(tmp_path / "work" / "_build", tmp_path / "store" / "shared" / "Doc")
         app = create_app(doc_store=LocalDocStore(tmp_path / "store"), static_dir=handler.resources_dir)
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
-        thread = threading.Thread(target=server.run, daemon=True)
-        thread.start()
-        stop.append(lambda: (setattr(server, "should_exit", True), thread.join(timeout=5)))
-        deadline = time.time() + 10
-        while not server.started:
-            assert time.time() < deadline, "the server did not start"
-            time.sleep(0.05)
-        return f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/?doc=Doc"
+        return f"{servers.enter_context(uvicorn_server(app))}/?doc=Doc"
 
-    yield {"static": _static, "served": _served}
-    for end in stop:
-        end()
+    with ExitStack() as servers:
+        yield {"static": _static, "served": _served}
 
 
 def _open(context, url: str):

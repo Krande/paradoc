@@ -23,7 +23,6 @@ from __future__ import annotations
 import hashlib
 import http.server
 import socketserver
-import threading
 from pathlib import Path
 from typing import Literal
 
@@ -33,6 +32,8 @@ from paradoc import OneDoc
 from paradoc.figure_sources import models as figmod
 from paradoc.figure_sources.filters import register_filter
 from paradoc.figure_sources.filters.base import FigureSourceFilter, RenderResult
+
+from .servers import http_server
 
 #: A mounted 3D viewer: the WebGPU canvas, or -- where the browser has no WebGPU (a CI runner) -- the
 #: poster / note the ada-viewer embed shows instead (its `ada-viewer-fallback` element).
@@ -103,7 +104,7 @@ def _patch_create_figure_source(monkeypatch):
     monkeypatch.setattr(preproc, "create_figure_source", _patched_create)
 
 
-def _serve_dir(directory: Path) -> tuple[str, threading.Thread, socketserver.TCPServer]:
+def _serve_dir(directory: Path):
     """Spin up a threading HTTP server rooted at `directory`. Chromium
     blocks `fetch()` over `file://` (security restriction), so the
     static bundle must be served over HTTP — matches how the bundle
@@ -118,13 +119,7 @@ def _serve_dir(directory: Path) -> tuple[str, threading.Thread, socketserver.TCP
             super().__init__(*args, directory=str(directory), **kwargs)
 
     # Port 0 → let the OS pick a free port.
-    httpd = socketserver.TCPServer(("127.0.0.1", 0), _QuietHandler)
-    port = httpd.server_address[1]
-    thread = threading.Thread(
-        target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True, name="static-bundle-http"
-    )
-    thread.start()
-    return f"http://127.0.0.1:{port}", thread, httpd
+    return http_server(socketserver.TCPServer(("127.0.0.1", 0), _QuietHandler))
 
 
 @pytest.fixture
@@ -169,13 +164,8 @@ def static_bundle(tmp_path):
     assert one.export_static(out_dir), "export_static failed"
     assert (out_dir / "index.html").exists(), "static export missing index.html"
 
-    base_url, thread, httpd = _serve_dir(out_dir)
-    try:
+    with _serve_dir(out_dir) as base_url:
         yield base_url
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=2.0)
 
 
 def _attach_recorders(page):
