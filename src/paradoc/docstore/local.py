@@ -625,8 +625,16 @@ class LocalDocStore(VersionedStore):
                 self._remove_file(folder / self.db_filename)
             for folder in versions:
                 self._remove_file(folder / "manifest.json")
-            shutil.rmtree(bundle_root)
+            _when_allowed(lambda: self._remove_folder(bundle_root))
             return len([p for p in files if p != bundle_root / UPLOAD_CLAIM_FILE] or files)
+
+    @staticmethod
+    def _remove_folder(folder: Path) -> None:
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            if folder.exists():
+                raise  # else: another process has removed it
 
     def _remove_file(self, path: Path) -> None:
         def remove() -> None:

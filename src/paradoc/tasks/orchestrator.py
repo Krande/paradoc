@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from paradoc.exceptions import BuildFailed
 
@@ -97,6 +97,7 @@ def build_document(
     pdf_overrides: Optional[dict] = None,
     fail_on_block_errors: bool = True,
     preview_dir: Optional[Path] = None,
+    also: Iterable[Any] = (),
 ):
     """Run the task DAG and compile the document.
 
@@ -137,7 +138,9 @@ def build_document(
         output is written; pass False to get the result back anyway (the errors are on `OneDoc.build_errors`).
     preview_dir : Path | None
         Export the web page with its reader into this folder, whatever the profile's `outputs`, `target` and
-        `include_frontend` say. It takes the place of the `"static"` output; the other outputs are still built.
+        `include_frontend` say, and none of the profile's outputs.
+    also : Iterable[ExportFormats | str]
+        With `preview_dir`: the formats to build beside the web page.
 
     Returns
     -------
@@ -260,7 +263,7 @@ def build_document(
 
         static_cfg = config.static
         if preview_dir is not None:
-            formats = [fmt for fmt in formats if fmt != "static"] + ["static"]
+            formats = [*also, "static"]
             shown = {"target": str(Path(preview_dir).resolve()), "include_frontend": True}
             static_cfg = (static_cfg or StaticExportConfig()).model_copy(update=shown)
 
