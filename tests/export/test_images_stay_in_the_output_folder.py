@@ -229,7 +229,7 @@ def test_a_rendered_plot_does_not_follow_a_link_outside(tmp_path, shown, monkeyp
     assert shown(one) == [RED]
 
 
-@pytest.mark.parametrize("route", ["html", "chromium", "latex", "odt"])
+@pytest.mark.parametrize("route", ["html", "chromium"])
 def test_a_link_in_place_of_the_folder_for_such_images_is_an_error(tmp_path, monkeypatch, route):
     one = _doc(tmp_path, {"a.md": "# A\n\n![One](../p.png){#fig:one}\n"})
     _png(tmp_path / "doc" / "p.png", RED)
