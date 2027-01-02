@@ -359,12 +359,15 @@ def test_a_width_of_nothing_counts_as_none_in_a_paragraph(tmp_path):
 
 @needs_pandoc
 def test_numbers_the_document_sets_itself_win(tmp_path):
+    # figPrefix: pandoc-crossref's own "fig." has an "fi", which some fonts, such as Cambria on Windows, set as a
+    # ligature that is read from the PDF as another character.
     metadata = (
+        "figPrefix: Figure\n"
         "header-includes:\n"
         "  - '\\usepackage{subcaption}'\n"
         "  - '\\labelformat{subfigure}{\\thefigure/#1}'\n"
         "  - '\\AtBeginDocument{\\renewcommand{\\thecodelisting}{L\\arabic{codelisting}}}'\n"
     )
     text = _pdf_text(_document(tmp_path, MAIN, None, metadata))
-    assert squeezed("fig. 1.1/b and lst. L1.") in squeezed(text), text
+    assert squeezed("Figure 1.1/b and lst. L1.") in squeezed(text), text
     assert squeezed("Listing L1 Some code") in squeezed(text), text
